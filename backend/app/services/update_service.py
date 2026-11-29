@@ -1121,9 +1121,13 @@ def apply_update(restore_snapshot: bool = False) -> dict:
         # ShellExecuteW with the "runas" verb raises the UAC prompt. subprocess
         # cannot launch an elevation-required exe (fails with error 740).
         SW_HIDE = 0
+        # Tell the installer which folder to upgrade, so it never falls back
+        # to the fresh-install pages when its registry key is missing.
+        app_dir = os.path.dirname(sys.executable)
         rc = ctypes.windll.shell32.ShellExecuteW(
             None, "runas", installer_path,
-            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", None, SW_HIDE,
+            f'/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="{app_dir}" /KTAPPDIR="{app_dir}"',
+            None, SW_HIDE,
         )
     except Exception:
         _abort_version_change(swapped, current)

@@ -1158,6 +1158,9 @@ begin
   LicenseValid := False;
   UsersCsvOk := False;
   LastAutoDataDir := '';
+  // Upgrade in place: install over the folder we found, not the default.
+  if IsUpgrade and (ExistingAppDir <> '') then
+    WizardForm.DirEdit.Text := ExistingAppDir;
 end;
 
 // ----------------------------------------------------------------------------
@@ -1182,6 +1185,50 @@ begin
   begin
     IsUpgrade := True;
     ExistingAppDir := RemoveBackslash(Loc);
+  end;
+
+  // No uninstall key (copied install, cleaned registry, or a key written in
+  // another view). The in-app updater names its own folder with /KTAPPDIR;
+  // otherwise look for the program in the default folders. Without this the
+  // wizard falls into the fresh-install pages and stops at
+  // "Hospital name is required".
+  if not IsUpgrade then
+  begin
+    Loc := RemoveBackslash(ExpandConstant('{param:KTAPPDIR|}'));
+    if (Loc <> '') and FileExists(AddBackslash(Loc) + '{#AppExeName}') then
+    begin
+      IsUpgrade := True;
+      ExistingAppDir := Loc;
+    end;
+  end;
+  // Older in-app updaters pass no folder, but they download this installer
+  // to <app>\data\updates\, so the program sits two folders above it.
+  if not IsUpgrade then
+  begin
+    Loc := ExtractFileDir(ExtractFileDir(ExtractFileDir(ExpandConstant('{srcexe}'))));
+    if (Loc <> '') and FileExists(AddBackslash(Loc) + '{#AppExeName}') then
+    begin
+      IsUpgrade := True;
+      ExistingAppDir := Loc;
+    end;
+  end;
+  if (not IsUpgrade) and IsWin64 then
+  begin
+    Loc := ExpandConstant('{commonpf64}\KTHEALTHERP');
+    if FileExists(AddBackslash(Loc) + '{#AppExeName}') then
+    begin
+      IsUpgrade := True;
+      ExistingAppDir := Loc;
+    end;
+  end;
+  if not IsUpgrade then
+  begin
+    Loc := ExpandConstant('{commonpf32}\KTHEALTHERP');
+    if FileExists(AddBackslash(Loc) + '{#AppExeName}') then
+    begin
+      IsUpgrade := True;
+      ExistingAppDir := Loc;
+    end;
   end;
 end;
 
@@ -1281,6 +1328,9 @@ var
   Output: String;
 begin
   Result := True;
+  // Upgrades skip every custom page; never validate their empty fields.
+  if IsUpgrade then
+    Exit;
 
   if CurPageID = DataFolderPage.ID then
   begin
