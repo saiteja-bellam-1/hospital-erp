@@ -612,11 +612,21 @@ def outstanding_by_module(db: Session, hospital_id: int, d_from: date, d_to: dat
 
 
 def _purchase_taxable_and_gst(item) -> tuple:
+    """Taxable value + (sgst, cgst, igst) amounts for a purchase line.
+
+    Honours the purchase's tax_mode: on tax-inclusive purchases the rate
+    already contains GST, so the taxable value is back-calculated.
+    """
+    from app.utils.pharmacy_pricing import compute_line_tax
+    from app.utils.purchase_gst import normalized_line_pcts
+
     base = float(item.quantity or 0) * float(item.purchase_rate or 0)
-    taxable = base * (1 - float(item.discount_pct or 0) / 100.0)
-    sgst, cgst, igst = split_gst_amounts(
-        taxable, item.sgst_pct, item.cgst_pct, item.igst_pct,
-    )
+    gross = base * (1 - float(item.discount_pct or 0) / 100.0)
+    s_pct, c_pct, i_pct = normalized_line_pcts(item.sgst_pct, item.cgst_pct, item.igst_pct)
+    purchase = getattr(item, "purchase", None)
+    tax_mode = (getattr(purchase, "tax_mode", None) or "exclusive") if purchase is not None else "exclusive"
+    taxable, _tax, _total = compute_line_tax(gross, s_pct + c_pct + i_pct, tax_mode=tax_mode)
+    sgst, cgst, igst = split_gst_amounts(taxable, s_pct, c_pct, i_pct)
     return taxable, sgst, cgst, igst
 
 

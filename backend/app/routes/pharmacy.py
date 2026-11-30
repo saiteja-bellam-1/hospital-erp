@@ -92,6 +92,9 @@ from app.services.pharmacy_stock import (
     credit_batch_stock,
     sale_has_sale_ledger_rows,
 )
+from app.utils.purchase_gst import (
+    GST_NONE, normalized_line_pcts, purchase_line_gst, purchase_treatment, supplier_gst_treatment,
+)
 from app.utils.pharmacy_pricing import (
     medicine_sale_rate,
     is_free_text_medicine,
@@ -605,7 +608,7 @@ class SupplierIn(BaseModel):
     narco_sch_h_billing: str = "allow_all"
     bill_import: str = "mobile"
     ledger_category: str = "OTHERS"
-    ledger_type: str = "unregistered"
+    ledger_type: str = "registered"
     color_tag: str = "normal"
     is_hidden: bool = False
     is_active: bool = True
@@ -2754,6 +2757,9 @@ class PurchaseItemOut(PurchaseItemIn):
     id: int
     tax_amount: float
     line_total: float
+    sgst_pct: float = 0.0
+    cgst_pct: float = 0.0
+    igst_pct: float = 0.0
     inventory_id: Optional[int] = None
     medicine_name: Optional[str] = None
 
@@ -2798,6 +2804,7 @@ class PurchaseOut(BaseModel):
     payment_type: str
     purchase_type: Optional[str] = None
     tax_mode: str = "exclusive"
+    gst_treatment: str = "intra"   # intra (CGST+SGST) | inter (IGST) | none
     status: str
     subtotal: float
     total_discount: float
@@ -2888,19 +2895,19 @@ def _hsn_row_for_purchase_item(db: Session, item) -> Optional[PharmacyHSN]:
 
 
 def _compute_item_line(
-    item: dict, hsn_row: Optional[PharmacyHSN], *, tax_mode: str = "exclusive",
+    item: dict, tax_pct: float, *, tax_mode: str = "exclusive",
 ) -> dict:
     """Returns line_total, tax_amount, discount_amount for a purchase item.
 
     Formula: base = qty × p_rate; discount applied first; tax per tax_mode.
-    Free quantity is non-billable but tracked for inventory.
+    Free quantity is non-billable but tracked for inventory. `tax_pct` is 0
+    for suppliers that cannot charge GST (see app/utils/purchase_gst.py).
     """
     qty = float(item.get("quantity") or 0)
     rate = float(item.get("purchase_rate") or 0)
     disc = float(item.get("discount_pct") or 0)
     base = qty * rate
     base_after_disc = base * (1 - disc / 100.0)
-    tax_pct = _hsn_total_tax_pct(hsn_row)
     _taxable, tax_amt, line_total = compute_line_tax(
         base_after_disc, tax_pct, tax_mode=tax_mode,
     )
@@ -2917,18 +2924,21 @@ def _recompute_purchase_totals(purchase: PharmacyPurchase, db: Session) -> None:
     tax = 0.0
     grand = 0.0
     tax_mode = getattr(purchase, "tax_mode", None) or "exclusive"
+    treatment = purchase_treatment(purchase)
     for it in purchase.items:
         hsn_row = _hsn_row_for_purchase_item(db, it)
+        tax_pct, sgst_pct, cgst_pct, igst_pct = purchase_line_gst(hsn_row, treatment)
         comp = _compute_item_line({
             "quantity": it.quantity, "purchase_rate": it.purchase_rate, "discount_pct": it.discount_pct,
-        }, hsn_row, tax_mode=tax_mode)
+        }, tax_pct, tax_mode=tax_mode)
         it.tax_amount = comp["tax_amount"]
         it.line_total = comp["line_total"]
-        # P2.1: snapshot per-component HSN rates so historical reports don't
-        # drift when the HSN master is edited later.
-        it.sgst_pct = (hsn_row.sgst_pct or 0) if hsn_row else 0.0
-        it.cgst_pct = (hsn_row.cgst_pct or 0) if hsn_row else 0.0
-        it.igst_pct = (hsn_row.igst_pct if hsn_row else 0.0) or (it.sgst_pct + it.cgst_pct)
+        # P2.1: snapshot per-component rates so historical reports don't drift
+        # when the HSN master or the supplier's GST type is edited later.
+        # Either CGST+SGST or IGST is set, never both.
+        it.sgst_pct = sgst_pct
+        it.cgst_pct = cgst_pct
+        it.igst_pct = igst_pct
         subtotal += (it.quantity or 0) * (it.purchase_rate or 0)
         disc += comp["discount_amount"]
         tax += comp["tax_amount"]
@@ -3276,6 +3286,10 @@ def _shape_purchase(p: PharmacyPurchase, db: Session) -> PurchaseOut:
             discount_pct=it.discount_pct or 0.0,
             hsn_id=it.hsn_id, tax_amount=it.tax_amount or 0.0,
             line_total=it.line_total or 0.0, inventory_id=it.inventory_id,
+            **dict(zip(
+                ("sgst_pct", "cgst_pct", "igst_pct"),
+                normalized_line_pcts(it.sgst_pct, it.cgst_pct, it.igst_pct),
+            )),
         ))
     return PurchaseOut(
         id=p.id, purchase_number=p.purchase_number, entry_date=p.entry_date,
@@ -3283,6 +3297,7 @@ def _shape_purchase(p: PharmacyPurchase, db: Session) -> PurchaseOut:
         invoice_number=p.invoice_number, bill_date=p.bill_date,
         payment_type=p.payment_type, purchase_type=p.purchase_type,
         tax_mode=getattr(p, "tax_mode", None) or "exclusive",
+        gst_treatment=purchase_treatment(p),
         status=p.status,
         subtotal=p.subtotal or 0.0, total_discount=p.total_discount or 0.0,
         total_tax=p.total_tax or 0.0, grand_total=p.grand_total or 0.0,
@@ -3355,6 +3370,7 @@ def create_purchase(
         invoice_number=data.invoice_number, bill_date=data.bill_date,
         payment_type=data.payment_type, purchase_type=data.purchase_type,
         tax_mode=data.tax_mode or "exclusive",
+        gst_treatment=supplier_gst_treatment(sup),
         status="draft", notes=data.notes,
         bill_discount_amount=data.bill_discount_amount or 0.0,
         bill_discount_pct=data.bill_discount_pct or 0.0,
@@ -3469,6 +3485,7 @@ def edit_purchase(
     purchase.payment_type = data.payment_type
     purchase.purchase_type = data.purchase_type
     purchase.tax_mode = data.tax_mode or "exclusive"
+    purchase.gst_treatment = supplier_gst_treatment(sup)
     purchase.notes = data.notes
     purchase.bill_discount_amount = data.bill_discount_amount or 0.0
     purchase.bill_discount_pct = data.bill_discount_pct or 0.0
@@ -3578,6 +3595,8 @@ def confirm_purchase(
     )
     purchase.store_id = purchase_store_id
 
+    # Drafts follow the supplier's current GST type up to the moment of confirm.
+    purchase.gst_treatment = supplier_gst_treatment(purchase.supplier)
     _recompute_purchase_totals(purchase, db)  # safety re-calc
 
     for item in purchase.items:
@@ -6725,6 +6744,12 @@ def _pharmacy_hospital_info_for_pdf(db: Session, hospital_id: int) -> dict:
         "email": (cfg.get("provider_email") or "").strip() or (getattr(h, "email", "") if h else ""),
         "logo_url": (cfg.get("provider_logo") or "").strip() or (getattr(h, "logo_url", "") if h else ""),
         "gstin": _pharmacy_report_gstin(cfg, h),
+        # Settings → Pharmacy → Registration & License. Falls back to the
+        # generic "License Number" field on the same form.
+        "drug_license_number": (
+            (cfg.get("drug_license_number") or "").strip()
+            or (cfg.get("license_number") or "").strip()
+        ),
     }
 
 
@@ -6801,20 +6826,32 @@ def _split_sale_sgst_cgst(shaped: dict) -> tuple:
     return round(sgst_total, 2), round(cgst_total, 2)
 
 
-def _split_purchase_sgst_cgst(shaped: dict) -> tuple:
-    """Return (sgst_tax, cgst_tax) by splitting each line's tax_amount by snapshotted %."""
+def _split_purchase_gst(shaped: dict) -> tuple:
+    """Return (sgst_tax, cgst_tax, igst_tax) by splitting each line's tax_amount by snapshotted %."""
     sgst_total = 0.0
     cgst_total = 0.0
+    igst_total = 0.0
     for it in shaped.get("items") or []:
         tax_amt = float(it.get("tax_amount") or 0)
         sgst = float(it.get("sgst_pct") or 0)
         cgst = float(it.get("cgst_pct") or 0)
-        denom = sgst + cgst
-        if tax_amt <= 0 or denom <= 0:
+        igst = float(it.get("igst_pct") or 0)
+        if tax_amt <= 0:
             continue
-        sgst_total += tax_amt * (sgst / denom)
-        cgst_total += tax_amt * (cgst / denom)
-    return round(sgst_total, 2), round(cgst_total, 2)
+        denom = sgst + cgst
+        if denom > 0:
+            sgst_total += tax_amt * (sgst / denom)
+            cgst_total += tax_amt * (cgst / denom)
+        elif igst > 0:
+            igst_total += tax_amt
+    return round(sgst_total, 2), round(cgst_total, 2), round(igst_total, 2)
+
+
+_SUPPLIER_GST_LABELS = {
+    "registered": "Registered",
+    "unregistered": "Unregistered",
+    "composition": "Composition",
+}
 
 
 def _enrich_purchase_invoice_payload(purchase: PharmacyPurchase, shaped: dict, db: Session) -> dict:
@@ -6828,10 +6865,13 @@ def _enrich_purchase_invoice_payload(purchase: PharmacyPurchase, shaped: dict, d
         shaped["supplier_phone"] = (
             (getattr(sup, "mobile", None) or getattr(sup, "phone", None) or "").strip()
         )
+        reg = (getattr(sup, "ledger_type", None) or "registered").strip().lower()
+        shaped["supplier_gst_type"] = _SUPPLIER_GST_LABELS.get(reg, reg.title())
     else:
         shaped["supplier_gstin"] = ""
         shaped["supplier_address"] = ""
         shaped["supplier_phone"] = ""
+        shaped["supplier_gst_type"] = ""
 
     prepared = "PHARMACY"
     if getattr(purchase, "created_by", None):
@@ -6856,17 +6896,20 @@ def _enrich_purchase_invoice_payload(purchase: PharmacyPurchase, shaped: dict, d
         if not ei["hsn_code"] and getattr(row, "hsn_id", None):
             hsn = db.query(PharmacyHSN).filter(PharmacyHSN.id == row.hsn_id).first()
             ei["hsn_code"] = (hsn.code if hsn else "") or ""
-        ei["sgst_pct"] = float(getattr(row, "sgst_pct", None) or 0)
-        ei["cgst_pct"] = float(getattr(row, "cgst_pct", None) or 0)
+        ei["sgst_pct"], ei["cgst_pct"], ei["igst_pct"] = normalized_line_pcts(
+            getattr(row, "sgst_pct", None), getattr(row, "cgst_pct", None), getattr(row, "igst_pct", None),
+        )
         qty = float(it.get("quantity") or 0)
         free = float(it.get("free_quantity") or 0)
         ei["qty_display"] = f"{qty:g}+{free:g}" if free > 0 else f"{qty:g}"
         enriched_items.append(ei)
     shaped["items"] = enriched_items
 
-    sgst_tax, cgst_tax = _split_purchase_sgst_cgst(shaped)
+    sgst_tax, cgst_tax, igst_tax = _split_purchase_gst(shaped)
     shaped["sgst_tax"] = sgst_tax
     shaped["cgst_tax"] = cgst_tax
+    shaped["igst_tax"] = igst_tax
+    shaped["gst_treatment"] = purchase_treatment(purchase)
 
     line_sum = sum(float(it.get("line_total") or 0) for it in shaped.get("items") or [])
     shaped["total_amt"] = round(line_sum, 2) if line_sum else round(

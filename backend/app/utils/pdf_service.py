@@ -6073,7 +6073,20 @@ class PDFService:
         def lv(label, value):
             return Paragraph(f"<b>{esc(label)} :</b> {esc(value)}", cell)
 
-        # ── Header (pharmacy letterhead + CASH/CREDIT BILL + GSTIN) ───────
+        # ── Header (pharmacy letterhead + CASH/CREDIT BILL + GSTIN + D.L. No) ─
+        gstin = hospital_info.get('gstin') or ''
+        dl_no = (hospital_info.get('drug_license_number') or '').strip()
+
+        def reg_line(always_gstin):
+            parts = []
+            # Keep the legacy "GSTINNO :" placeholder only when nothing else
+            # would show on this line.
+            if gstin or (always_gstin and not dl_no):
+                parts.append(f"GSTINNO : {esc(gstin)}")
+            if dl_no:
+                parts.append(f"D.L. No : {esc(dl_no)}")
+            return "&nbsp;&nbsp;|&nbsp;&nbsp;".join(parts)
+
         if include_header:
             name = (hospital_info.get('name') or 'PHARMACY').upper()
             elements.append(Paragraph(esc(name), center_title))
@@ -6085,16 +6098,15 @@ class PDFService:
                 elements.append(Paragraph(f"Phone No : {esc(phone)}", center_sub))
             elements.append(_spacer(1, 1))
             elements.append(Paragraph("<u>CASH/CREDIT BILL</u>", center_bill))
-            gstin = hospital_info.get('gstin') or ''
-            elements.append(Paragraph(f"GSTINNO : {esc(gstin)}", center_sub))
+            elements.append(Paragraph(reg_line(True), center_sub))
             elements.append(_spacer(1, 2))
             elements.append(_hr_flowable(width="100%", thickness=0.75, color=colors.black))
         else:
             elements.append(_spacer(1, letterhead_gap_pt))
             elements.append(Paragraph("<u>CASH/CREDIT BILL</u>", center_bill))
-            gstin = hospital_info.get('gstin') or ''
-            if gstin:
-                elements.append(Paragraph(f"GSTINNO : {esc(gstin)}", center_sub))
+            line = reg_line(False)
+            if line:
+                elements.append(Paragraph(line, center_sub))
             elements.append(_hr_flowable(width="100%", thickness=0.75, color=colors.black))
 
         elements.append(_spacer(1, 2))
@@ -6315,9 +6327,12 @@ class PDFService:
                    expiry_date, hsn_code, sgst_pct, cgst_pct, quantity,
                    free_quantity, qty_display, purchase_rate, mrp,
                    discount_pct, line_total}],
-          sgst_tax, cgst_tax, subtotal, total_discount, bill_discount_amount,
+          sgst_tax, cgst_tax, igst_tax, subtotal, total_discount, bill_discount_amount,
           total_tax, total_amt, net_amt, prepared_by, printed_by, notes,
-          revoke_reason
+          revoke_reason,
+          gst_treatment ('intra' CGST+SGST | 'inter' IGST | 'none' — no GST
+          columns or totals, for unregistered/composition suppliers),
+          supplier_gst_type ('Registered' / 'Unregistered' / 'Composition')
         """
         buffer = BytesIO()
         page = landscape(A5)
@@ -6352,6 +6367,15 @@ class PDFService:
 
         def lv(label, value):
             return Paragraph(f"<b>{esc(label)} :</b> {esc(value)}", cell)
+
+        gst_treatment = (purchase_data.get('gst_treatment') or 'intra').lower()
+        supplier_gst_type = purchase_data.get('supplier_gst_type') or ''
+        if gst_treatment == 'none':
+            gst_type_label = f"{supplier_gst_type or 'Unregistered'} (No GST)"
+        elif gst_treatment == 'inter':
+            gst_type_label = f"{supplier_gst_type or 'Registered'} · IGST"
+        else:
+            gst_type_label = f"{supplier_gst_type or 'Registered'} · CGST+SGST"
 
         # ── Header (pharmacy letterhead + PURCHASE / GOODS RECEIPT + GSTIN) ─
         if include_header:
@@ -6397,8 +6421,9 @@ class PDFService:
              lv("Purchase Type", purchase_data.get('purchase_type') or '—'),
              lv("Status", (purchase_data.get('status') or '—').upper())],
             [lv("Store", purchase_data.get('store_name') or ''),
-             lv("Tax Mode", (purchase_data.get('tax_mode') or 'exclusive').upper()),
-             lv("Category", (purchase_data.get('payment_type') or 'CASH').upper())],
+             lv("Tax Mode", (purchase_data.get('tax_mode') or 'exclusive').upper())
+             if gst_treatment != 'none' else Paragraph('', cell),
+             lv("Supplier GST", gst_type_label)],
         ]
         meta = Table(meta_rows, colWidths=[left_w, mid_w, right_w])
         meta.setStyle(_table_style([
@@ -6413,12 +6438,21 @@ class PDFService:
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
         elements.append(_spacer(1, 2))
 
-        # ── Items: 12 columns matching sale invoice ─────────────────────────
-        col_ws = [22, 108, 58, 22, 48, 42, 38, 32, 32, 32, 42, 50]
+        # ── Items: matches the sale invoice; GST % columns follow the
+        # supplier's GST treatment (SGST%+CGST% / IGST% / none) ───────────
+        if gst_treatment == 'none':
+            gst_cols = []
+        elif gst_treatment == 'inter':
+            gst_cols = [("IGST%", 32)]
+        else:
+            gst_cols = [("SGST%", 32), ("CGST%", 32)]
+        name_w = 108 + (64 - sum(w for _, w in gst_cols))
+        col_ws = [22, name_w, 58, 22, 48, 42, 38] + [w for _, w in gst_cols] + [32, 42, 50]
         col_sum = sum(col_ws)
         if abs(col_sum - page_width) > 0.5:
             scale = page_width / col_sum
             col_ws = [w * scale for w in col_ws]
+        first_num_col = 7  # GST % (if any), Qty, P-Rate, Total are right-aligned
 
         rows = [[
             Paragraph("SNo", header_p),
@@ -6428,8 +6462,7 @@ class PDFService:
             Paragraph("Batchno", header_p),
             Paragraph("Exp.Date", header_p),
             Paragraph("Hsn", header_p),
-            Paragraph("SGST%", header_p),
-            Paragraph("CGST%", header_p),
+            *[Paragraph(label, header_p) for label, _ in gst_cols],
             Paragraph("Qty", header_p),
             Paragraph("P-Rate", header_p),
             Paragraph("Total Amt", header_p),
@@ -6456,6 +6489,13 @@ class PDFService:
                 qty_text = f"{qty:g}+{free:g}" if free > 0 else f"{qty:g}"
             sgst = float(it.get('sgst_pct') or 0)
             cgst = float(it.get('cgst_pct') or 0)
+            igst = float(it.get('igst_pct') or 0) or (sgst + cgst)
+            if gst_treatment == 'none':
+                gst_cells = []
+            elif gst_treatment == 'inter':
+                gst_cells = [Paragraph(f"{igst:g}", cell_sm)]
+            else:
+                gst_cells = [Paragraph(f"{sgst:g}", cell_sm), Paragraph(f"{cgst:g}", cell_sm)]
             rate = float(it.get('purchase_rate') or it.get('rate') or 0)
             rows.append([
                 Paragraph(str(i), cell_sm),
@@ -6465,8 +6505,7 @@ class PDFService:
                 Paragraph(esc(it.get('batch_number') or ''), cell_sm),
                 Paragraph(esc(_fmt_exp(it.get('expiry_date'))), cell_sm),
                 Paragraph(esc(it.get('hsn_code') or ''), cell_sm),
-                Paragraph(f"{sgst:g}", cell_sm),
-                Paragraph(f"{cgst:g}", cell_sm),
+                *gst_cells,
                 Paragraph(str(qty_text), cell_sm),
                 Paragraph(f"{rate:.2f}", cell_sm),
                 Paragraph(f"{float(it.get('line_total') or 0):.2f}", cell_sm),
@@ -6479,7 +6518,7 @@ class PDFService:
             ('LINEBELOW', (0, -1), (-1, -1), 0.5, colors.black),
             ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
             ('ALIGN', (0, 1), (0, -1), 'CENTER'),
-            ('ALIGN', (7, 1), (-1, -1), 'RIGHT'),
+            ('ALIGN', (first_num_col, 1), (-1, -1), 'RIGHT'),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
             ('LEFTPADDING', (0, 0), (-1, -1), 1),
             ('RIGHTPADDING', (0, 0), (-1, -1), 1),
@@ -6502,9 +6541,21 @@ class PDFService:
         bill_disc = float(purchase_data.get('bill_discount_amount') or 0)
         line_disc = max(0.0, float(purchase_data.get('total_discount') or 0) - bill_disc)
 
+        igst_tax = float(purchase_data.get('igst_tax') or 0)
+        if gst_treatment == 'none':
+            gst_lines = [Paragraph(
+                f"<i>GST not applicable — {esc((supplier_gst_type or 'unregistered').lower())} supplier</i>",
+                cell,
+            )]
+        elif gst_treatment == 'inter':
+            gst_lines = [Paragraph(f"<b>IGST TAX :</b> {igst_tax:.2f}", cell)]
+        else:
+            gst_lines = [
+                Paragraph(f"<b>SGST TAX :</b> {sgst_tax:.2f}", cell),
+                Paragraph(f"<b>CGST TAX :</b> {cgst_tax:.2f}", cell),
+            ]
         left_tot = [
-            Paragraph(f"<b>SGST TAX :</b> {sgst_tax:.2f}", cell),
-            Paragraph(f"<b>CGST TAX :</b> {cgst_tax:.2f}", cell),
+            *gst_lines,
             _spacer(1, 2),
             Paragraph(f"<b>Prepared By :</b> {esc(prepared)}", cell),
             Paragraph(f"<b>Printed By :</b> {esc(printed)}", cell),
@@ -6517,7 +6568,7 @@ class PDFService:
         if bill_disc > 0:
             right_lines.append(Paragraph(f"<b>Bill Discount :</b> {bill_disc:.2f}", cell))
         total_tax = float(purchase_data.get('total_tax') or 0)
-        if total_tax > 0 and (sgst_tax + cgst_tax) < 0.01:
+        if gst_treatment != 'none' and total_tax > 0 and (sgst_tax + cgst_tax + igst_tax) < 0.01:
             right_lines.append(Paragraph(f"<b>Tax :</b> {total_tax:.2f}", cell))
         right_lines.extend([
             Paragraph(f"<b>Total Amt :</b> {total_amt:.2f}", cell),

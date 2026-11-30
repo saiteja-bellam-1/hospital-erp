@@ -95,7 +95,9 @@ class PharmacySupplier(Base):
     narco_sch_h_billing = Column(String(20), default="allow_all")  # allow_all | restrict | block
     bill_import = Column(String(20), default="mobile")
     ledger_category = Column(String(60), default="OTHERS")
-    ledger_type = Column(String(30), default="unregistered")  # registered | unregistered | composition
+    # GST registration — drives purchase GST (see app/utils/purchase_gst.py):
+    # unregistered / composition suppliers carry no GST on purchases.
+    ledger_type = Column(String(30), default="registered")  # registered | unregistered | composition
     color_tag = Column(String(20), default="normal")
     is_hidden = Column(Boolean, default=False)             # "Hide"
 
@@ -400,6 +402,9 @@ class PharmacyPurchase(Base):
     bill_discount_amount = Column(Float, default=0.0)
     bill_discount_pct = Column(Float, default=0.0)
     tax_mode = Column(String(20), default="exclusive")  # exclusive | inclusive
+    # Snapshot of the supplier's GST treatment: intra (CGST+SGST) | inter (IGST)
+    # | none (unregistered/composition — no GST). NULL on legacy rows = intra.
+    gst_treatment = Column(String(10))
     notes = Column(Text)
 
     created_by = Column(Integer, ForeignKey("users.id"))

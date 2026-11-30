@@ -12,6 +12,7 @@ import { useToast } from '../../../hooks/use-toast';
 import { ArrowLeft, Plus, Trash2, Save, CheckCircle2, ScanLine, Pill, ChevronDown, ChevronUp, FileText, Pencil, Printer } from 'lucide-react';
 import { computeLineTax, formatHsnOption, hsnTotalTaxPct } from '../../../utils/pharmacyHsnTax';
 import PharmacyMasterSelectWithCreate from '../../../components/pharmacy/PharmacyMasterSelectWithCreate';
+import { supplierGstTreatment } from '../../../components/pharmacy/SupplierFormFields';
 import PharmacyMedicinePicker from '../../../components/pharmacy/PharmacyMedicinePicker';
 import QuickMedicineDialog from '../../../components/pharmacy/QuickMedicineDialog';
 import PurchaseHistoryPanel from '../../../components/pharmacy/PurchaseHistoryPanel';
@@ -555,10 +556,17 @@ export default function PurchaseEntry() {
     return hsnList.find((h) => h.id === hsnId) || null;
   };
 
+  // GST follows the supplier master: unregistered / composition / exempt
+  // suppliers carry no GST (backend: app/utils/purchase_gst.py).
+  const selectedSupplier = suppliers.find((s) => s.id === header.supplier_id) || null;
+  const gstTreatment = supplierGstTreatment(selectedSupplier);
+  const noGst = !!selectedSupplier && gstTreatment === 'none';
+  const gstLabel = gstTreatment === 'inter' ? 'IGST' : 'CGST + SGST';
+
   const calcLine = (ln, hsn) => {
     const base = roundMoney((ln.quantity || 0) * (ln.purchase_rate || 0));
     const afterDisc = roundMoney(base * (1 - (ln.discount_pct || 0) / 100));
-    const taxPct = hsnTotalTaxPct(hsn);
+    const taxPct = noGst ? 0 : hsnTotalTaxPct(hsn);
     const { tax, total } = computeLineTax(afterDisc, taxPct, header.tax_mode);
     return { base, afterDisc, tax, total };
   };
@@ -828,6 +836,10 @@ export default function PurchaseEntry() {
   const setH = (k, v) => {
     setHeader((s) => {
       const next = { ...s, [k]: v };
+      if (k === 'supplier_id' && v && ['', 'local', 'interstate'].includes(next.purchase_type || '')) {
+        const sup = suppliers.find((x) => x.id === v);
+        next.purchase_type = supplierGstTreatment(sup) === 'inter' ? 'interstate' : 'local';
+      }
       if (
         k === 'supplier_id'
         && v
@@ -865,11 +877,11 @@ export default function PurchaseEntry() {
       ? `Edit Draft ${purchaseNumber || `#${draftId}`}`
       : 'New Purchase';
 
-  const supplierName = suppliers.find((s) => s.id === header.supplier_id)?.name || '';
+  const supplierName = selectedSupplier?.name || '';
   const headerSummary = [
     supplierName || 'No supplier',
     header.payment_type,
-    header.tax_mode === 'inclusive' ? 'tax incl.' : 'tax excl.',
+    noGst ? 'no GST' : (header.tax_mode === 'inclusive' ? 'tax incl.' : 'tax excl.'),
   ].join(' · ');
 
   const compactInput = 'h-8 text-sm';
@@ -952,6 +964,13 @@ export default function PurchaseEntry() {
                 onOptionsChange={setSuppliers}
                 placeholder="Pick supplier"
               />
+              {selectedSupplier && (
+                <p className={`text-[11px] mt-0.5 ${noGst ? 'text-amber-700' : 'text-gray-500'}`}>
+                  {noGst
+                    ? `${selectedSupplier.ledger_type === 'composition' || selectedSupplier.gst_heading === 'composition' ? 'Composition' : selectedSupplier.gst_heading === 'exempt' ? 'Exempt' : 'Unregistered'} supplier — no GST on this bill`
+                    : `GST registered · ${gstLabel}`}
+                </p>
+              )}
             </div>
             <div><Label className="text-xs">Invoice #</Label><Input className={compactInput} value={header.invoice_number} onChange={e => setH('invoice_number', e.target.value)} /></div>
             <div><Label className="text-xs">Bill Date</Label><Input className={compactInput} type="date" value={header.bill_date} onChange={e => setH('bill_date', e.target.value)} /></div>
@@ -967,7 +986,7 @@ export default function PurchaseEntry() {
             </div>
             <div>
               <Label className="text-xs">Tax on rates</Label>
-              <Select value={header.tax_mode} onValueChange={v => setH('tax_mode', v)}>
+              <Select value={header.tax_mode} onValueChange={v => setH('tax_mode', v)} disabled={noGst}>
                 <SelectTrigger className={compactInput}><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="exclusive">Tax Exclude</SelectItem>
@@ -1034,12 +1053,19 @@ export default function PurchaseEntry() {
                 <span className="tabular-nums">−₹{totals.billDisc.toFixed(2)}</span>
               </div>
             )}
-            <div className="flex justify-between gap-3 text-gray-600">
-              <span>Tax ({header.tax_mode === 'inclusive' ? 'incl.' : 'added'})</span>
-              <span className="tabular-nums">
-                {header.tax_mode === 'inclusive' ? '' : '+'}₹{totals.tax.toFixed(2)}
-              </span>
-            </div>
+            {noGst ? (
+              <div className="flex justify-between gap-3 text-amber-700 text-xs">
+                <span>GST</span>
+                <span>Not applicable</span>
+              </div>
+            ) : (
+              <div className="flex justify-between gap-3 text-gray-600">
+                <span>{gstLabel} ({header.tax_mode === 'inclusive' ? 'incl.' : 'added'})</span>
+                <span className="tabular-nums">
+                  {header.tax_mode === 'inclusive' ? '' : '+'}₹{totals.tax.toFixed(2)}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between gap-3 font-bold border-t pt-1.5 text-base">
               <span>Grand Total</span>
               <span className="tabular-nums">₹{totals.grand.toFixed(2)}</span>

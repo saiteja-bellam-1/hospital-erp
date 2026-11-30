@@ -240,6 +240,8 @@ NEW_COLUMNS = [
     ("pharmacy_purchases", "tax_mode", "VARCHAR(20) DEFAULT 'exclusive'"),
     ("pharmacy_purchases", "bill_discount_amount", "FLOAT DEFAULT 0.0"),
     ("pharmacy_purchases", "bill_discount_pct", "FLOAT DEFAULT 0.0"),
+    # Supplier GST treatment snapshot: intra | inter | none (NULL = intra)
+    ("pharmacy_purchases", "gst_treatment", "VARCHAR(10)"),
     ("pharmacy_sales", "tax_mode", "VARCHAR(20) DEFAULT 'exclusive'"),
     ("pharmacy_sales", "bill_discount_amount", "FLOAT DEFAULT 0.0"),
     # Phase 3 pharmacy settings — per-hospital void window + tax-on-free toggle.
@@ -452,9 +454,31 @@ def _ensure_inpatient_integrity_indexes(conn):
             print(f"  Note (index {name}): {e}")
 
 
+def _backfill_supplier_gst_registration(conn):
+    """One-time: mark existing suppliers as GST-registered.
+
+    `ledger_type` defaulted to 'unregistered' but had no effect on purchases
+    until purchase GST started following it. Flip the old default to
+    'registered' so existing suppliers keep charging GST; operators then mark
+    the genuinely unregistered ones. Runs only in the migration that adds
+    pharmacy_purchases.gst_treatment, so later choices are never overwritten.
+    """
+    from sqlalchemy import text
+    updated = conn.execute(text(
+        "UPDATE pharmacy_suppliers SET ledger_type = 'registered' "
+        "WHERE ledger_type IS NULL OR ledger_type = '' OR ledger_type = 'unregistered'"
+    ))
+    if updated.rowcount:
+        print(f"  Marked {updated.rowcount} existing supplier(s) as GST-registered")
+
+
 def migrate():
     from sqlalchemy import text
     with engine.connect() as conn:
+        purchase_cols = {
+            row[1] for row in conn.execute(text("PRAGMA table_info(pharmacy_purchases)")).fetchall()
+        }
+        needs_supplier_gst_backfill = bool(purchase_cols) and "gst_treatment" not in purchase_cols
         for table, col, col_type in NEW_COLUMNS:
             # Get existing columns for this table
             result = conn.execute(text(f"PRAGMA table_info({table})"))
@@ -489,6 +513,12 @@ def migrate():
                     print(f"  Copied logo_url → app_logo_url for {copied.rowcount} hospital(s)")
         except Exception as e:
             print(f"  Note (app_logo_url backfill): {e}")
+
+        if needs_supplier_gst_backfill:
+            try:
+                _backfill_supplier_gst_registration(conn)
+            except Exception as e:
+                print(f"  Note (supplier GST backfill): {e}")
 
         _migrate_appointments_time_nullable(conn)
 

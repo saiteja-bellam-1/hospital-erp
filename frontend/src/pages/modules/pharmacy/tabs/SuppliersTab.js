@@ -174,7 +174,7 @@ export default function SuppliersTab() {
                       <td className="py-2 pr-4 text-xs">{s.dl_expiry || '—'}</td>
                       <td className="py-2 pr-4 text-xs">{s.state_code ? `${s.state_code}-${s.state || ''}` : (s.state || '—')}</td>
                       <td className="py-2 pr-4">
-                        <Badge variant="outline" className="text-[10px]">{s.ledger_type || 'unregistered'}</Badge>
+                        <Badge variant="outline" className="text-[10px]">{s.ledger_type || 'registered'}</Badge>
                       </td>
                       <td className="py-2 pr-4">
                         {!s.is_active && <Badge variant="outline" className="text-xs text-gray-400">Deleted</Badge>}

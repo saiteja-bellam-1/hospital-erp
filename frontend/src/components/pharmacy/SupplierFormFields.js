@@ -38,9 +38,31 @@ export const EMPTY_SUPPLIER_FORM = {
   extra_license_no: '', extra_license_expiry: '',
   pan_number: '',
   narco_sch_h_billing: 'allow_all', bill_import: 'mobile',
-  ledger_category: 'OTHERS', ledger_type: 'unregistered',
+  ledger_category: 'OTHERS', ledger_type: 'registered',
   color_tag: 'normal', is_hidden: false, is_active: true,
 };
+
+/**
+ * How GST applies to purchases from this supplier. Mirrors
+ * backend/app/utils/purchase_gst.py::supplier_gst_treatment.
+ * Returns 'intra' (CGST+SGST) | 'inter' (IGST) | 'none'.
+ */
+export function supplierGstTreatment(supplier) {
+  if (!supplier) return 'intra';
+  const reg = String(supplier.ledger_type || 'registered').toLowerCase();
+  const heading = String(supplier.gst_heading || 'local').toLowerCase();
+  if (reg === 'unregistered' || reg === 'composition') return 'none';
+  if (heading === 'composition' || heading === 'exempt') return 'none';
+  if (heading === 'interstate') return 'inter';
+  return 'intra';
+}
+
+function supplierGstNote(form) {
+  const t = supplierGstTreatment(form);
+  if (t === 'none') return 'Purchases from this supplier carry no GST — the GST component is hidden on the purchase bill.';
+  if (t === 'inter') return 'Purchases from this supplier are taxed as IGST.';
+  return 'Purchases from this supplier are taxed as CGST + SGST.';
+}
 
 const DATE_KEYS = [
   'ledger_date', 'freeze_upto', 'gstin_date', 'dl_expiry', 'vat_expiry',
@@ -162,14 +184,17 @@ export default function SupplierFormFields({ form, onChange, activeStep = 0 }) {
         <div className="space-y-3">
           <Section title="GST & Licenses">
             <Grid>
-              <F label="GST Heading">
-                <Sel value={form.gst_heading} onChange={(v) => set('gst_heading', v)}
-                  options={[['local', 'Local'], ['interstate', 'Interstate'], ['composition', 'Composition'], ['exempt', 'Exempt']]} />
-              </F>
-              <F label="Ledger Type">
+              <F label="GST Registration">
                 <Sel value={form.ledger_type} onChange={(v) => set('ledger_type', v)}
                   options={[['registered', 'Registered'], ['unregistered', 'Unregistered'], ['composition', 'Composition']]} />
               </F>
+              <F label="GST Type">
+                <Sel value={form.gst_heading} onChange={(v) => set('gst_heading', v)}
+                  options={[['local', 'Local (CGST + SGST)'], ['interstate', 'Interstate (IGST)'], ['composition', 'Composition'], ['exempt', 'Exempt']]} />
+              </F>
+              <div className="col-span-2 md:col-span-4 text-xs text-gray-500 -mt-1">
+                {supplierGstNote(form)}
+              </div>
               <F label="GSTIN No."><Input value={form.gstin_no} onChange={(e) => set('gstin_no', e.target.value)} /></F>
               <F label="GSTIN Date"><Input type="date" value={form.gstin_date || ''} onChange={(e) => set('gstin_date', e.target.value)} /></F>
               <F label="D.L. No."><Input value={form.dl_number} onChange={(e) => set('dl_number', e.target.value)} /></F>
