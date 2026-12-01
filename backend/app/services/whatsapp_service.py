@@ -24,8 +24,10 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -227,10 +229,21 @@ def render_message(
 # --------------------------------------------------------------------------- #
 _proc_lock = threading.Lock()
 _proc: Optional[subprocess.Popen] = None
+_logf = None  # sidecar.log handle owned by the running process
+_last_spawn_mono: Optional[float] = None
+# Process history for the admin "service" panel.
+_svc: dict[str, Any] = {"spawns": 0, "last_spawn_at": None, "last_exit_code": None,
+                        "last_exit_at": None, "last_error": None}
+RESPAWN_MIN_INTERVAL_S = 10   # don't relaunch a crashing sidecar on every UI poll
+EXIT_PORT_IN_USE = 98         # index.js exits with this on EADDRINUSE
 
 
 def _token_path() -> str:
     return os.path.join(get_state_dir(), "whatsapp", ".sidecar_token")
+
+
+def _log_path() -> str:
+    return os.path.join(get_state_dir(), "whatsapp", "sidecar.log")
 
 
 def _get_token() -> str:
@@ -269,22 +282,71 @@ def _find_node() -> Optional[str]:
     return os.environ.get("WHATSAPP_NODE_BIN") or shutil.which("node")
 
 
+def _close_log() -> None:
+    global _logf
+    if _logf is not None:
+        try:
+            _logf.close()
+        except OSError:
+            pass
+        _logf = None
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _reap() -> None:
+    """Record the exit of a sidecar that died on its own. Caller holds the lock."""
+    global _proc
+    if _proc is None or _proc.poll() is None:
+        return
+    code = _proc.returncode
+    _svc["last_exit_code"] = code
+    _svc["last_exit_at"] = _now_iso()
+    if code == EXIT_PORT_IN_USE:
+        _svc["last_error"] = (f"Port {SIDECAR_PORT} is already used by another program, so the WhatsApp "
+                              "service cannot start. Close that program or set WHATSAPP_SIDECAR_PORT.")
+    elif code not in (0, None):
+        tail = log_tail(5)
+        _svc["last_error"] = f"WhatsApp service exited with code {code}." + (f" Last log: {tail[-1]}" if tail else "")
+    logger.warning("WhatsApp sidecar exited with code %s", code)
+    _proc = None
+    _close_log()
+
+
 def ensure_sidecar_running() -> tuple[bool, str]:
     """Start the sidecar if it isn't answering. Returns (ok, message)."""
-    global _proc
-    if _ping():
+    global _proc, _logf, _last_spawn_mono
+    probe = _probe()
+    if probe == "ok":
         return True, "running"
+    if probe == "unauthorized":
+        msg = (f"Port {SIDECAR_PORT} is answered by another program or an old WhatsApp service "
+               "(token mismatch). Restart the computer or free the port.")
+        _svc["last_error"] = msg
+        return False, msg
     with _proc_lock:
-        if _proc is not None and _proc.poll() is None:
+        _reap()
+        if _proc is not None:
             return True, "starting"
+        if _last_spawn_mono is not None and time.monotonic() - _last_spawn_mono < RESPAWN_MIN_INTERVAL_S:
+            # Crashed recently: wait before relaunching instead of a tight loop.
+            return (False, _svc["last_error"]) if _svc["last_error"] else (True, "starting")
         node = _find_node()
         if not node:
-            return False, "Node.js was not found. Install Node 20+ (22 LTS recommended) or set WHATSAPP_NODE_BIN."
+            msg = "Node.js was not found. Install Node 20+ (22 LTS recommended) or set WHATSAPP_NODE_BIN."
+            _svc["last_error"] = msg
+            return False, msg
         sdir = _sidecar_dir()
         if not os.path.isfile(os.path.join(sdir, "index.js")):
-            return False, f"WhatsApp sidecar not found at {sdir}"
+            msg = f"WhatsApp sidecar not found at {sdir}"
+            _svc["last_error"] = msg
+            return False, msg
         if not os.path.isdir(os.path.join(sdir, "node_modules")):
-            return False, f"Run 'npm install' in {sdir} first."
+            msg = f"Run 'npm install' in {sdir} first."
+            _svc["last_error"] = msg
+            return False, msg
         auth_dir = os.path.join(get_state_dir(), "whatsapp", "auth")
         os.makedirs(auth_dir, exist_ok=True)
         env = dict(os.environ)
@@ -301,21 +363,28 @@ def ensure_sidecar_running() -> tuple[bool, str]:
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
             kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-        log_path = os.path.join(get_state_dir(), "whatsapp", "sidecar.log")
-        logf = open(log_path, "ab")
+        _close_log()
+        _logf = open(_log_path(), "ab")
+        _svc["spawns"] += 1
+        _svc["last_spawn_at"] = _now_iso()
+        _last_spawn_mono = time.monotonic()
         try:
             _proc = subprocess.Popen(
                 [node, "index.js"], cwd=sdir, env=env,
-                stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, **kwargs,
+                stdout=_logf, stderr=_logf, stdin=subprocess.DEVNULL, **kwargs,
             )
         except OSError as exc:
             logger.exception("Failed to start WhatsApp sidecar")
-            return False, f"Could not start sidecar: {exc}"
+            _close_log()
+            msg = f"Could not start sidecar: {exc}"
+            _svc["last_error"] = msg
+            return False, msg
+        _svc["last_error"] = None
         return True, "starting"
 
 
 def stop_sidecar() -> None:
-    global _proc
+    global _proc, _last_spawn_mono
     with _proc_lock:
         if _proc is not None and _proc.poll() is None:
             _proc.terminate()
@@ -324,6 +393,48 @@ def stop_sidecar() -> None:
             except subprocess.TimeoutExpired:
                 _proc.kill()
         _proc = None
+        _close_log()
+        _last_spawn_mono = None  # a manual restart should not be throttled
+
+
+def restart_sidecar() -> tuple[bool, str]:
+    stop_sidecar()
+    _svc["last_error"] = None
+    return ensure_sidecar_running()
+
+
+def log_tail(lines: int = 40) -> list[str]:
+    """Last lines of sidecar.log (for the admin diagnostics panel)."""
+    try:
+        with open(_log_path(), "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 64 * 1024))
+            data = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return [ln for ln in data.splitlines() if ln.strip()][-lines:]
+
+
+def service_diagnostics() -> dict:
+    """Where the sidecar lives and what happened to it, from the ERP's side."""
+    with _proc_lock:
+        _reap()
+        running_pid = _proc.pid if _proc is not None else None
+    node = _find_node()
+    sdir = _sidecar_dir()
+    return {
+        "port": SIDECAR_PORT,
+        "managed_pid": running_pid,
+        "node_path": node,
+        "node_found": bool(node and os.path.isfile(node)) if node else False,
+        "sidecar_dir": sdir,
+        "sidecar_installed": os.path.isfile(os.path.join(sdir, "index.js")),
+        "dependencies_installed": os.path.isdir(os.path.join(sdir, "node_modules")),
+        "data_dir": os.path.join(get_state_dir(), "whatsapp"),
+        "log_path": _log_path(),
+        **_svc,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -363,19 +474,27 @@ def _request(method: str, path: str, body: Optional[dict] = None, timeout: float
         raise WhatsAppError("WhatsApp service is not running") from exc
 
 
-def _ping() -> bool:
+def _probe() -> str:
+    """'ok' | 'unauthorized' (something else on the port) | 'down'."""
     try:
         _request("GET", "/status", timeout=1.5)
-        return True
-    except WhatsAppError:
-        return False
+        return "ok"
+    except WhatsAppError as exc:
+        if exc.status in (401, 403, 404):
+            return "unauthorized"
+        return "down"
+
+
+def _ping() -> bool:
+    return _probe() == "ok"
 
 
 def get_connection() -> dict:
     """Primary state at top level plus ``sessions`` for every slot.
 
     {state: stopped|starting|qr|connecting|connected|off, qr?, phone?,
-     sessions: {slot: {slot, state, qr, phone}}}
+     sessions: {slot: {slot, state, qr, phone, attempts, last_error, ...}},
+     service?: {pid, node_version, baileys_version, wa_version, ...}}
     """
     try:
         conn = _request("GET", "/status")
@@ -386,6 +505,13 @@ def get_connection() -> dict:
     for s in SLOTS:
         conn["sessions"].setdefault(s, {"slot": s, "state": "off"})
     return conn
+
+
+def reconnect(slot: str = PRIMARY, reset_session: bool = False) -> dict:
+    """Retry a slot now (skipping the backoff); optionally discard its saved login."""
+    if slot not in SLOTS:
+        raise WhatsAppError(f"Unknown WhatsApp slot {slot}", 422)
+    return _request("POST", "/reconnect", {"slot": slot, "reset_session": bool(reset_session)}, timeout=20)
 
 
 def connected_slots(conn: Optional[dict] = None) -> list[str]:

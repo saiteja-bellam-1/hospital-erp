@@ -96,11 +96,69 @@ def connection(admin: User = Depends(require_hospital_admin_or_above), db: Sessi
     conn = wa.get_connection()
     if conn.get("state") == "stopped":
         conn["state"] = "starting" if ok else "unavailable"
-        conn["message"] = msg
+        if not ok:
+            conn["message"] = msg
         for sess in conn["sessions"].values():
             sess["state"] = conn["state"]
     conn["slots"] = list(wa.SLOTS)
+    # Service health: what the sidecar reports about itself plus what the ERP
+    # knows about the process (spawns, exit codes, paths).
+    conn["service"] = {
+        "running": "version" in conn,
+        **(conn.get("service") or {}),
+        "host": wa.service_diagnostics(),
+    }
     return conn
+
+
+@router.get("/diagnostics")
+def diagnostics(lines: int = 80, admin: User = Depends(require_hospital_admin_or_above),
+                db: Session = Depends(get_db)):
+    """Everything needed to debug a stuck connection, including the sidecar log tail."""
+    conn = wa.get_connection()
+    sessions = {
+        slot: {k: v for k, v in (sess or {}).items() if k != "qr"}
+        for slot, sess in (conn.get("sessions") or {}).items()
+    }
+    return {
+        "enabled": wa.is_enabled(db),
+        "running": "version" in conn,
+        "sidecar": conn.get("service"),
+        "sessions": sessions,
+        "host": wa.service_diagnostics(),
+        "log": wa.log_tail(max(1, min(lines, 500))),
+    }
+
+
+@router.post("/service/restart")
+def restart_service(admin: User = Depends(require_hospital_admin_or_above), db: Session = Depends(get_db)):
+    """Stop and relaunch the WhatsApp sidecar. Linked numbers stay linked."""
+    if not wa.is_enabled(db):
+        raise HTTPException(status_code=403, detail="Enable WhatsApp first")
+    ok, msg = wa.restart_sidecar()
+    log_action(db, admin, "whatsapp_service_restart", "settings", "whatsapp", None,
+               f"WhatsApp service restarted ({msg})")
+    if not ok:
+        raise HTTPException(status_code=502, detail=msg)
+    return {"ok": True, "message": msg}
+
+
+@router.post("/connection/{slot}/reconnect")
+def reconnect_slot(slot: str, reset_session: bool = False,
+                   admin: User = Depends(require_hospital_admin_or_above), db: Session = Depends(get_db)):
+    """Retry a number now; ``reset_session`` discards its saved login so a fresh QR is shown."""
+    _slot_or_422(slot)
+    if not wa.is_enabled(db):
+        raise HTTPException(status_code=403, detail="Enable WhatsApp first")
+    try:
+        result = wa.reconnect(slot, reset_session)
+    except wa.WhatsAppError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if reset_session:
+        label = wa.SLOT_LABELS.get(slot, slot)
+        log_action(db, admin, "whatsapp_reset_session", "settings", "whatsapp", None,
+                   f"WhatsApp {label} saved session reset")
+    return result
 
 
 def _slot_or_422(slot: str) -> str:

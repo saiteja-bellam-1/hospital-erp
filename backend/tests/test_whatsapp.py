@@ -214,3 +214,97 @@ def test_slot_endpoints_validate(client, auth_headers, fake_sidecar, monkeypatch
     assert seen["start"] == "secondary"
     assert client.post("/api/whatsapp/logout?slot=tertiary", headers=auth_headers).status_code == 422
     assert client.post("/api/whatsapp/connection/nope/start", headers=auth_headers).status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# Service status / diagnostics
+# --------------------------------------------------------------------------- #
+def test_connection_reports_service_and_last_error(client, auth_headers, fake_sidecar, monkeypatch):
+    client.put("/api/whatsapp/settings", json={"enabled": True}, headers=auth_headers)
+    err = {"code": 405, "message": "Connection Failure", "hint": "WhatsApp rejected the client version."}
+    monkeypatch.setattr(wa, "get_connection", lambda: {
+        "state": "connecting", "version": 3, "last_error": err,
+        "sessions": {"primary": {"state": "connecting", "last_error": err, "attempts": 3},
+                     "secondary": {"state": "off"}},
+        "service": {"pid": 42, "wa_version": "2.3000.1", "wa_version_source": "cache"},
+    })
+    body = client.get("/api/whatsapp/connection", headers=auth_headers).json()
+    assert body["sessions"]["primary"]["last_error"]["code"] == 405
+    assert body["service"]["running"] is True
+    assert body["service"]["pid"] == 42
+    assert "port" in body["service"]["host"]
+    assert "message" not in body  # "starting"/"running" is not an error to show
+
+
+def test_connection_unavailable_message(client, auth_headers, fake_sidecar, monkeypatch):
+    client.put("/api/whatsapp/settings", json={"enabled": True}, headers=auth_headers)
+    monkeypatch.setattr(wa, "ensure_sidecar_running", lambda: (False, "Port 9100 is already used"))
+    monkeypatch.setattr(wa, "get_connection", lambda: {
+        "state": "stopped", "sessions": {s: {"slot": s, "state": "stopped"} for s in wa.SLOTS}})
+    body = client.get("/api/whatsapp/connection", headers=auth_headers).json()
+    assert body["state"] == "unavailable"
+    assert body["message"] == "Port 9100 is already used"
+    assert body["service"]["running"] is False
+
+
+def test_diagnostics_hides_qr_and_includes_log(client, auth_headers, fake_sidecar, monkeypatch):
+    client.put("/api/whatsapp/settings", json={"enabled": True}, headers=auth_headers)
+    monkeypatch.setattr(wa, "get_connection", lambda: {
+        "state": "qr", "version": 3, "sessions": {"primary": {"state": "qr", "qr": "data:image/png;base64,AAA"}},
+        "service": {"pid": 1}})
+    monkeypatch.setattr(wa, "log_tail", lambda n=40: ["line one", "primary closed code=405"])
+    body = client.get("/api/whatsapp/diagnostics", headers=auth_headers).json()
+    assert "qr" not in body["sessions"]["primary"]
+    assert body["log"][-1] == "primary closed code=405"
+    assert body["running"] is True and body["sidecar"]["pid"] == 1
+
+
+def test_restart_and_reconnect_endpoints(client, auth_headers, fake_sidecar, monkeypatch):
+    client.put("/api/whatsapp/settings", json={"enabled": True}, headers=auth_headers)
+    seen = {}
+    monkeypatch.setattr(wa, "restart_sidecar", lambda: seen.setdefault("restart", True) and (True, "starting"))
+    monkeypatch.setattr(wa, "reconnect", lambda slot, reset=False: seen.setdefault("reconnect", (slot, reset)) and {"slot": slot, "state": "connecting"})
+    assert client.post("/api/whatsapp/service/restart", headers=auth_headers).status_code == 200
+    assert seen["restart"]
+    r = client.post("/api/whatsapp/connection/primary/reconnect?reset_session=true", headers=auth_headers)
+    assert r.status_code == 200 and seen["reconnect"] == ("primary", True)
+    assert client.post("/api/whatsapp/connection/nope/reconnect", headers=auth_headers).status_code == 422
+    monkeypatch.setattr(wa, "restart_sidecar", lambda: (False, "Node.js was not found."))
+    r = client.post("/api/whatsapp/service/restart", headers=auth_headers)
+    assert r.status_code == 502 and "Node.js" in r.json()["detail"]
+
+
+def test_sidecar_port_in_use_is_reported_and_throttled(tmp_path, monkeypatch):
+    """A sidecar that exits with 98 (EADDRINUSE) is reported, not relaunched every poll."""
+    import sys
+    sdir = tmp_path / "whatsapp-sidecar"
+    (sdir / "node_modules").mkdir(parents=True)
+    # Stand-in for node: run the "index.js" with Python, which exits like a port clash.
+    (sdir / "index.js").write_text("import sys; print('cannot listen: EADDRINUSE'); sys.exit(98)\n")
+    monkeypatch.setattr(wa, "_find_node", lambda: sys.executable)
+    monkeypatch.setattr(wa, "_sidecar_dir", lambda: str(sdir))
+    monkeypatch.setattr(wa, "_probe", lambda: "down")
+    monkeypatch.setattr(wa, "get_state_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(wa, "_svc", {"spawns": 0, "last_spawn_at": None, "last_exit_code": None,
+                                     "last_exit_at": None, "last_error": None})
+    monkeypatch.setattr(wa, "_proc", None)
+    monkeypatch.setattr(wa, "_last_spawn_mono", None)
+    try:
+        assert wa.ensure_sidecar_running() == (True, "starting")
+        wa._proc.wait(timeout=10)
+        ok, msg = wa.ensure_sidecar_running()  # within the throttle window
+        assert ok is False and "already used" in msg
+        diag = wa.service_diagnostics()
+        assert diag["spawns"] == 1 and diag["last_exit_code"] == 98
+        assert any("EADDRINUSE" in ln for ln in wa.log_tail())
+    finally:
+        wa.stop_sidecar()
+
+
+def test_probe_detects_foreign_process(monkeypatch):
+    def boom(*a, **k):
+        raise wa.WhatsAppError("unauthorized", 401)
+    monkeypatch.setattr(wa, "_request", boom)
+    assert wa._probe() == "unauthorized"
+    ok, msg = wa.ensure_sidecar_running()
+    assert ok is False and "token mismatch" in msg

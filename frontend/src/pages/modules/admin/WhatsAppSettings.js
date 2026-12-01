@@ -8,7 +8,7 @@ import { Label } from '../../../components/ui/label';
 import { Textarea } from '../../../components/ui/textarea';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../../../components/ui/tabs';
 import { useToast } from '../../../hooks/use-toast';
-import { MessageCircle, Link2, BarChart3, FileText, RotateCcw, Save } from 'lucide-react';
+import { MessageCircle, Link2, BarChart3, FileText, RotateCcw, Save, RefreshCw, Server, ClipboardCopy, AlertTriangle } from 'lucide-react';
 
 const KIND_LABELS = {
   consultation_confirmation: 'Consultation confirmation',
@@ -84,9 +84,10 @@ const SLOT_INFO = {
 const SLOTS = ['primary', 'secondary'];
 
 // One linked-number slot: status, phone, QR to scan, link / unlink.
-function SlotCard({ slot, session, onUnlink, onStart, busy }) {
+function SlotCard({ slot, session, onUnlink, onStart, onReconnect, busy }) {
   const info = SLOT_INFO[slot] || { title: slot, hint: '' };
   const st = session?.state || 'off';
+  const lastErr = session?.last_error;
   return (
     <Card className={st === 'connected' ? 'border-green-300' : ''}>
       <CardHeader className="pb-2">
@@ -132,10 +133,152 @@ function SlotCard({ slot, session, onUnlink, onStart, busy }) {
         )}
         {['starting', 'connecting', 'stopped', 'unavailable', 'loggedout'].includes(st) && (
           <p className="py-4 text-center text-sm text-gray-500">
-            {st === 'unavailable' ? (session?.message || 'The WhatsApp service is unavailable.') : 'A QR code will appear here when the service is ready…'}
+            {st === 'unavailable' ? (session?.message || 'The WhatsApp service is unavailable.')
+              : st === 'connecting' && lastErr ? 'Could not reach WhatsApp yet — retrying automatically.'
+              : 'A QR code will appear here when the service is ready…'}
           </p>
         )}
+        {lastErr && st !== 'connected' && st !== 'qr' && (
+          <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            <div className="flex items-start gap-1.5 font-medium">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{lastErr.hint || lastErr.message}</span>
+            </div>
+            <div className="mt-1 text-red-700/80">
+              Code {lastErr.code ?? '—'} · {lastErr.message}
+              {session.attempts ? ` · ${session.attempts} failed attempt${session.attempts > 1 ? 's' : ''}` : ''}
+              {session.next_retry_at ? ` · next retry ${fmtTime(session.next_retry_at)}` : ''}
+            </div>
+          </div>
+        )}
         {session?.message && st !== 'unavailable' && <p className="text-xs text-red-600">{session.message}</p>}
+        {['connecting', 'loggedout'].includes(st) && onReconnect && (
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => onReconnect(slot, false)} disabled={busy}>
+              <RefreshCw className="mr-1 h-4 w-4" /> Retry now
+            </Button>
+            {session.has_saved_session && (
+              <Button size="sm" variant="ghost" onClick={() => onReconnect(slot, true)} disabled={busy}>
+                Reset session &amp; show new QR
+              </Button>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+const fmtTime = (iso) => {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString();
+};
+const fmtUptime = (s) => {
+  if (s == null) return '—';
+  const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60);
+  return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+};
+const VERSION_SOURCE = {
+  'web.whatsapp.com': 'live from web.whatsapp.com',
+  'baileys-github': 'from Baileys (GitHub)',
+  cache: 'cached — live lookup failed',
+  env: 'manual override (WA_VERSION)',
+  'baileys-default': 'built-in default — live lookup failed',
+};
+
+// Health of the background WhatsApp service (Node sidecar) + debugging tools.
+function ServiceCard({ service, connState, connMessage, onRestart, busy, toast }) {
+  const [diag, setDiag] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const host = service?.host || {};
+  const running = !!service?.running;
+  const problem = !running ? (connMessage || host.last_error) : null;
+  const versionWarn = running && service?.wa_version_source && !['web.whatsapp.com', 'env'].includes(service.wa_version_source);
+
+  const loadDiag = async () => {
+    setLoading(true);
+    try {
+      setDiag((await axios.get('/api/whatsapp/diagnostics', { params: { lines: 120 } })).data);
+    } catch (e) {
+      toast({ title: 'Error', description: errText(e, 'Could not load diagnostics'), variant: 'destructive' });
+    } finally {
+      setLoading(false);
+    }
+  };
+  const copyDiag = async () => {
+    try {
+      const data = diag || (await axios.get('/api/whatsapp/diagnostics', { params: { lines: 120 } })).data;
+      await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+      toast({ title: 'Diagnostics copied', description: 'Paste it to your support contact.' });
+    } catch (e) {
+      toast({ title: 'Error', description: errText(e, 'Could not copy diagnostics'), variant: 'destructive' });
+    }
+  };
+
+  const rows = [
+    ['Process', running ? `Running (PID ${service.pid ?? '—'}, up ${fmtUptime(service.uptime_s)})` : (connState === 'starting' ? 'Starting…' : 'Not running')],
+    ['WhatsApp Web version', service?.wa_version ? `${service.wa_version} (${VERSION_SOURCE[service.wa_version_source] || service.wa_version_source})` : (running ? 'Library default' : '—')],
+    ['Node.js / Baileys', running ? `${service.node_version || '—'} / ${service.baileys_version || '—'}` : (host.node_found ? host.node_path : 'Node.js not found')],
+    ['Starts since ERP launch', host.spawns ?? 0],
+    ['Last exit', host.last_exit_code != null ? `code ${host.last_exit_code} at ${fmtTime(host.last_exit_at)}` : '—'],
+    ['Port', host.port ?? '—'],
+    ['Log file', host.log_path || '—'],
+  ];
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-gray-600" />
+            <CardTitle className="text-base">WhatsApp service</CardTitle>
+          </div>
+          <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${
+            running ? 'bg-green-100 text-green-800' : connState === 'starting' ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-700'}`}>
+            {running ? 'Running' : connState === 'starting' ? 'Starting…' : 'Not running'}
+          </span>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {problem && (
+          <div className="flex items-start gap-1.5 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> <span>{problem}</span>
+          </div>
+        )}
+        {versionWarn && (
+          <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              Could not read the current WhatsApp Web version{service.wa_version_error ? ` (${service.wa_version_error})` : ''}.
+              If no QR appears, check that this computer can open https://web.whatsapp.com.
+            </span>
+          </div>
+        )}
+        <dl className="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_1fr]">
+          {rows.map(([k, v]) => (
+            <React.Fragment key={k}>
+              <dt className="text-gray-500">{k}</dt>
+              <dd className="break-all font-medium text-gray-800">{String(v)}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={onRestart} disabled={busy}>
+            <RotateCcw className="mr-1 h-4 w-4" /> Restart service
+          </Button>
+          <Button size="sm" variant="outline" onClick={loadDiag} disabled={loading}>
+            <FileText className="mr-1 h-4 w-4" /> {diag ? 'Refresh log' : 'Show log'}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={copyDiag}>
+            <ClipboardCopy className="mr-1 h-4 w-4" /> Copy diagnostics
+          </Button>
+        </div>
+        {diag && (
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-md bg-gray-900 p-3 text-[11px] leading-relaxed text-gray-100">
+            {diag.log?.length ? diag.log.join('\n') : 'Log is empty.'}
+          </pre>
+        )}
       </CardContent>
     </Card>
   );
@@ -255,6 +398,32 @@ const WhatsAppSettings = () => {
     }
   };
 
+  const reconnectSlot = async (slot, reset) => {
+    const label = SLOT_INFO[slot]?.title || slot;
+    if (reset && !window.confirm(`Discard the saved login for the ${label.toLowerCase()} and show a new QR code?`)) return;
+    setSlotBusy(true);
+    try {
+      await axios.post(`/api/whatsapp/connection/${slot}/reconnect`, null, { params: { reset_session: reset } });
+      toast({ title: reset ? `${label}: session reset` : `${label}: retrying now` });
+    } catch (e) {
+      toast({ title: 'Error', description: errText(e, 'Could not reconnect'), variant: 'destructive' });
+    } finally {
+      setSlotBusy(false);
+    }
+  };
+
+  const restartService = async () => {
+    setSlotBusy(true);
+    try {
+      await axios.post('/api/whatsapp/service/restart');
+      toast({ title: 'WhatsApp service restarting' });
+    } catch (e) {
+      toast({ title: 'Error', description: errText(e, 'Could not restart the WhatsApp service'), variant: 'destructive' });
+    } finally {
+      setSlotBusy(false);
+    }
+  };
+
   const dirtyKinds = useMemo(() => {
     if (!settings) return new Set();
     return new Set(Object.keys(KIND_LABELS).filter((k) => (draft[k] || '') !== (settings.templates[k] || '')));
@@ -341,10 +510,19 @@ const WhatsAppSettings = () => {
                     }}
                     onUnlink={unlink}
                     onStart={startSlot}
+                    onReconnect={conn.service?.running ? reconnectSlot : null}
                     busy={slotBusy}
                   />
                 ))}
               </div>
+              <ServiceCard
+                service={conn.service}
+                connState={conn.state}
+                connMessage={conn.message}
+                onRestart={restartService}
+                busy={slotBusy}
+                toast={toast}
+              />
             </div>
           )}
         </TabsContent>
