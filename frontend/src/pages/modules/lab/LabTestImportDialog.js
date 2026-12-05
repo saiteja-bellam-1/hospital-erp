@@ -78,6 +78,7 @@ export default function LabTestImportDialog({ open, onOpenChange, onImported, sh
       fd.append('on_duplicate', onDuplicate);
       const res = await axios.post('/api/lab/tests/import', fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       });
       if (dryRun) {
         setSummary(res.data);

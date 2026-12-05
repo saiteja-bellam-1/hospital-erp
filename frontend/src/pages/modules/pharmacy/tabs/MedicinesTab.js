@@ -6,7 +6,9 @@ import { Input } from '../../../../components/ui/input';
 import { Badge } from '../../../../components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../../components/ui/select';
 import { useToast } from '../../../../hooks/use-toast';
-import { Plus, Pencil, Trash2, RefreshCw, Search, Upload, Download, Loader2, ChevronDown, FileSpreadsheet, List } from 'lucide-react';
+import { Plus, Pencil, Trash2, RefreshCw, Search, Upload, Download, Loader2, ChevronDown, FileSpreadsheet, List, BarChart3 } from 'lucide-react';
+import MedicineInsightsDialog from '../../../../components/pharmacy/MedicineInsightsDialog';
+import { usePharmacyPermissions } from '../../../../hooks/usePharmacyPermissions';
 import PharmacyImportDialog, { downloadPharmacyBlob } from '../../../../components/pharmacy/PharmacyImportDialog';
 import MappedImportDialog, { MEDICINE_MAP_FIELDS } from '../../../../components/pharmacy/MappedImportDialog';
 import {
@@ -40,6 +42,9 @@ export default function MedicinesTab() {
   const [form, setForm] = useState(EMPTY_MEDICINE_FORM);
   const [activeStep, setActiveStep] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [insightsFor, setInsightsFor] = useState(null);
+  const { hasPerm } = usePharmacyPermissions();
+  const canViewInsights = hasPerm('view_reports');
 
   const { masters, setMasters, reload: loadMasters } = usePharmacyMedicineMasters(true);
   const { categories } = masters;
@@ -254,7 +259,18 @@ export default function MedicinesTab() {
                   <tr key={m.id} className="border-b hover:bg-gray-50">
                     <td className="py-2 pr-4 font-mono text-xs">{m.medicine_code}</td>
                     <td className="py-2 pr-4">
-                      <div className="font-medium">{m.name}</div>
+                      {canViewInsights ? (
+                        <button
+                          type="button"
+                          className="font-medium text-left hover:text-indigo-700 hover:underline"
+                          title="View sales, purchase and margin insights"
+                          onClick={() => setInsightsFor(m)}
+                        >
+                          {m.name}
+                        </button>
+                      ) : (
+                        <div className="font-medium">{m.name}</div>
+                      )}
                       {m.generic_name && <div className="text-xs text-gray-500">{m.generic_name}</div>}
                     </td>
                     <td className="py-2 pr-4 text-xs">{m.dosage_form} {m.strength}</td>
@@ -273,7 +289,11 @@ export default function MedicinesTab() {
                       {m.is_active && m.is_hidden && <Badge variant="outline" className="text-xs text-gray-500">Hidden</Badge>}
                       {m.is_active && !m.is_hidden && <Badge variant="outline" className="text-xs">Active</Badge>}
                     </td>
-                    <td className="py-2 text-right">
+                    <td className="py-2 text-right whitespace-nowrap">
+                      {canViewInsights && (
+                        <Button size="sm" variant="ghost" title="Insights — sales, purchases, margin, stock"
+                          onClick={() => setInsightsFor(m)}><BarChart3 className="h-3 w-3 text-indigo-600" /></Button>
+                      )}
                       {m.is_active && (
                         <Button size="sm" variant="ghost" title="Edit"
                           onClick={() => openEdit(m)}><Pencil className="h-3 w-3" /></Button>
@@ -322,6 +342,12 @@ export default function MedicinesTab() {
         showDuplicateSelect
         detailsHelp="Upload a vendor catalog. Map columns on the next steps. Category, company, salt, rack, UoM, and HSN are created automatically when the mapped values are new."
         importHelp="Preview the catalog rows, then import. Existing medicine codes are skipped or updated based on your choice."
+      />
+
+      <MedicineInsightsDialog
+        open={!!insightsFor}
+        onOpenChange={(v) => { if (!v) setInsightsFor(null); }}
+        medicine={insightsFor}
       />
 
       <PharmacyFormDialog

@@ -261,6 +261,7 @@ export default function MappedImportDialog({
       }
       const res = await axios.post(inspectUrl, fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       });
       setInspect(res.data);
       if (!preserveRows) {
@@ -369,6 +370,7 @@ export default function MappedImportDialog({
       fd.append('dry_run', dryRun ? 'true' : 'false');
       const res = await axios.post(importUrl, fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       });
       if (dryRun) {
         setSummary(res.data);

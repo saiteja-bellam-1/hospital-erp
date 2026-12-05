@@ -9,11 +9,13 @@ import { Label } from '../../components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { useToast } from '../../hooks/use-toast';
 import { useAuth } from '../../contexts/AuthContext';
-import { Printer, Save, ArrowLeft, Eye, ChevronUp, ChevronDown, Receipt, FileText, LayoutTemplate, Users, Tag, Palette, RotateCcw } from 'lucide-react';
+import { Printer, Save, ArrowLeft, Eye, ChevronUp, ChevronDown, Receipt, FileText, LayoutTemplate, Users, Tag, Palette, RotateCcw, Minus, Plus, Crosshair } from 'lucide-react';
 import { invalidatePdfPrintSettingsCache, resolveIncludeHeaderForReport, resolveIncludeFooterForReport } from '../../hooks/usePdfPrintSettings';
 import PrintSettingsPreviewDialog from '../../components/PrintSettingsPreviewDialog';
 import LabelSettingsFields from '../../components/LabelSettingsFields';
 import { forgetLabelPrintLayout } from '../../utils/labelPrintLayout';
+import { printPdfFromUrl } from '../../utils/printPdf';
+import PdfLayoutDiagram from '../../components/PdfLayoutDiagram';
 
 const MODULE_ORDER = ['outpatient', 'laboratory', 'billing', 'inpatient', 'pharmacy'];
 const FOOTER_MODULE_ORDER = ['outpatient', 'laboratory'];
@@ -87,6 +89,10 @@ const DEFAULT_PDF_LAYOUT = {
   line_spacing: 'standard',
   title_align: 'center',
   body_align: 'left',
+  number_align: 'right',
+  offset_x_mm: 0,
+  offset_y_mm: 0,
+  continuation_top_mm: 0,
   sections: {
     bill: {
       phone: true, address: true, referral: true, token: true, item_code: true, amount_in_words: true,
@@ -149,6 +155,13 @@ const PDF_LAYOUT_CATALOG = {
     { value: 'center', label: 'Centre' },
     { value: 'right', label: 'Right' },
   ],
+  number_aligns: [
+    { value: 'right', label: 'Right', description: 'Amounts line up on the decimal point.' },
+    { value: 'center', label: 'Centre' },
+    { value: 'left', label: 'Left' },
+  ],
+  offset_limit_mm: 20,
+  continuation_top_limit_mm: 80,
   sections: [
     {
       group: 'bill',
@@ -209,6 +222,15 @@ const PDF_LAYOUT_CATALOG = {
   ],
 };
 
+// Round to 0.1 mm and clamp; blanks and junk become 0 (same as the server).
+function clampMm(value, low, high) {
+  const n = parseFloat(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.min(Math.max(n, low), high) * 10) / 10;
+}
+
+const NUMBER_ALIGNS = ['left', 'center', 'right'];
+
 function mergePdfLayout(raw) {
   const sections = {};
   Object.entries(DEFAULT_PDF_LAYOUT.sections).forEach(([group, fields]) => {
@@ -225,6 +247,10 @@ function mergePdfLayout(raw) {
     line_spacing: raw?.line_spacing || DEFAULT_PDF_LAYOUT.line_spacing,
     title_align: raw?.title_align || DEFAULT_PDF_LAYOUT.title_align,
     body_align: raw?.body_align || DEFAULT_PDF_LAYOUT.body_align,
+    number_align: NUMBER_ALIGNS.includes(raw?.number_align) ? raw.number_align : DEFAULT_PDF_LAYOUT.number_align,
+    offset_x_mm: clampMm(raw?.offset_x_mm, -20, 20),
+    offset_y_mm: clampMm(raw?.offset_y_mm, -20, 20),
+    continuation_top_mm: clampMm(raw?.continuation_top_mm, 0, 80),
     sections,
   };
 }
@@ -460,6 +486,8 @@ const PrintSettingsPage = () => {
   ));
   const [savingLabelKey, setSavingLabelKey] = useState(null);
   const [pdfLayout, setPdfLayout] = useState(DEFAULT_PDF_LAYOUT);
+  const [savedPdfLayout, setSavedPdfLayout] = useState(DEFAULT_PDF_LAYOUT);
+  const [calibrating, setCalibrating] = useState(false);
   const [layoutCatalog, setLayoutCatalog] = useState(PDF_LAYOUT_CATALOG);
 
   const roles = user?.roles || [user?.role];
@@ -480,7 +508,7 @@ const PrintSettingsPage = () => {
     footerGapMm,
     overrides,
     footerOverrides,
-    pdfLayout,
+    pdfLayout: mergePdfLayout(pdfLayout),
     resolveIncludeHeader: (reportType) =>
       resolveIncludeHeaderForReport(
         { include_header_on_pdfs: includeHeaderOnPdfs, report_header_overrides: overrides },
@@ -539,6 +567,7 @@ const PrintSettingsPage = () => {
         setOverrides(res.data.report_header_overrides || {});
         setFooterOverrides(res.data.report_footer_overrides || {});
         setPdfLayout(mergePdfLayout(res.data.pdf_layout));
+        setSavedPdfLayout(mergePdfLayout(res.data.pdf_layout));
         if (res.data.pdf_layout_catalog) setLayoutCatalog(res.data.pdf_layout_catalog);
         setLabelSettings((prev) => {
           const next = { ...prev };
@@ -706,6 +735,7 @@ const PrintSettingsPage = () => {
       return;
     }
     setSaving(true);
+    const layoutToSave = mergePdfLayout(pdfLayout);
     try {
       await axios.put('/api/hospital/print-settings', {
         include_header_on_pdfs: includeHeaderOnPdfs,
@@ -719,11 +749,13 @@ const PrintSettingsPage = () => {
         footer_gap_mm: footerGap,
         report_header_overrides: overrides,
         report_footer_overrides: footerOverrides,
-        pdf_layout: pdfLayout,
+        pdf_layout: layoutToSave,
         patient_file_label_settings: labelSettings.patient_file_label_settings,
         lab_label_settings: labelSettings.lab_label_settings,
         pharmacy_label_settings: labelSettings.pharmacy_label_settings,
       });
+      setPdfLayout(layoutToSave);
+      setSavedPdfLayout(layoutToSave);
       LABEL_SIZE_SECTIONS.forEach((section) => forgetLabelPrintLayout(section.kind));
       invalidatePdfPrintSettingsCache();
       queryClient.invalidateQueries({ queryKey: ['hospital-vitals-config'] });
@@ -742,6 +774,59 @@ const PrintSettingsPage = () => {
 
   const setLayoutField = (key, value) => {
     setPdfLayout((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const offsetLimit = Number(layoutCatalog.offset_limit_mm) || 20;
+  const continuationLimit = Number(layoutCatalog.continuation_top_limit_mm) || 80;
+  const layoutDirty = JSON.stringify(mergePdfLayout(pdfLayout)) !== JSON.stringify(savedPdfLayout);
+
+  const nudgeOffset = (key, delta) => {
+    setPdfLayout((prev) => ({
+      ...prev,
+      [key]: clampMm(clampMm(prev[key], -offsetLimit, offsetLimit) + delta, -offsetLimit, offsetLimit),
+    }));
+  };
+
+  const commitMm = (key, low, high) => {
+    setPdfLayout((prev) => ({ ...prev, [key]: clampMm(prev[key], low, high) }));
+  };
+
+  const printCalibrationPage = async () => {
+    setCalibrating(true);
+    const onError = (message) => toast({
+      variant: 'destructive',
+      title: 'Could not open test page',
+      description: typeof message === 'string' ? message : 'Failed to generate the alignment test page',
+    });
+    try {
+      const res = await axios.post(
+        '/api/hospital/print-settings/calibration',
+        {
+          pdf_layout: mergePdfLayout(pdfLayout),
+          include_header_on_pdfs: includeHeaderOnPdfs,
+          letterhead_gap_mm: clampMm(letterheadGapMm, 0, 80),
+          footer_gap_mm: clampMm(footerGapMm, 0, 80),
+        },
+        { responseType: 'blob' }
+      );
+      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+      await printPdfFromUrl(url, { onError });
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+      }, 60_000);
+    } catch (err) {
+      let message = 'Failed to generate the alignment test page';
+      const data = err.response?.data;
+      if (data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await data.text());
+          if (typeof parsed.detail === 'string') message = parsed.detail;
+        } catch (_) { /* ignore */ }
+      }
+      onError(message);
+    } finally {
+      setCalibrating(false);
+    }
   };
 
   const setLayoutSection = (group, key, checked) => {
@@ -953,7 +1038,7 @@ const PrintSettingsPage = () => {
                 <CardContent className="space-y-6">
                   <p className="text-sm text-muted-foreground">
                     Gap between blocks, padding inside tables, line spacing, and how titles and body text line up.
-                    Amounts stay right-aligned. Letterhead space on the Letterhead tab is unchanged.
+                    Amount columns and print position are in Alignment and position below. Letterhead space on the Letterhead tab is unchanged.
                   </p>
                   {[
                     ['spacing', 'Space between blocks', layoutCatalog.spacings],
@@ -1019,6 +1104,205 @@ const PrintSettingsPage = () => {
                       })}
                     </div>
                   </section>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-lg flex flex-wrap items-center gap-2">
+                    Alignment and position
+                    {layoutDirty ? (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-normal text-amber-800">
+                        Unsaved changes
+                      </span>
+                    ) : null}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-6">
+                  <p className="text-sm text-muted-foreground">
+                    Line amounts up in tables and move the whole print to fit your stationery or a printer that feeds off-centre.
+                    The sketch updates as you change settings.
+                  </p>
+                  <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_260px]">
+                    <div className="space-y-6 min-w-0">
+                      <section className="space-y-3">
+                        <p className="text-sm font-medium">Amount and number columns</p>
+                        <div className="flex flex-wrap gap-2">
+                          {(layoutCatalog.number_aligns || PDF_LAYOUT_CATALOG.number_aligns).map((opt) => {
+                            const selected = pdfLayout.number_align === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => setLayoutField('number_align', opt.value)}
+                                className={`rounded-lg border px-3 py-2 text-sm ${
+                                  selected ? 'border-primary/50 bg-muted/40' : 'border-border hover:bg-muted/20'
+                                }`}
+                                aria-pressed={selected}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Right keeps amounts lined up on the decimal point. Applies to amount, rate, and quantity columns.
+                        </p>
+                      </section>
+
+                      <section className="space-y-3">
+                        <div>
+                          <p className="text-sm font-medium">Print offset</p>
+                          <p className="text-xs text-muted-foreground mt-0.5">
+                            Shifts everything on the page. Up to {offsetLimit} mm each way, in 0.5 mm steps.
+                          </p>
+                        </div>
+                        {[
+                          ['offset_x_mm', 'Horizontal', 'Move right', 'Move left'],
+                          ['offset_y_mm', 'Vertical', 'Move down', 'Move up'],
+                        ].map(([key, title, plusWord, minusWord]) => {
+                          const value = clampMm(pdfLayout[key], -offsetLimit, offsetLimit);
+                          let meaning = 'No shift';
+                          if (value > 0) meaning = `${plusWord} ${value} mm`;
+                          if (value < 0) meaning = `${minusWord} ${Math.abs(value)} mm`;
+                          return (
+                            <div key={key} className="flex flex-wrap items-center gap-2">
+                              <Label htmlFor={`pdf-${key}`} className="w-20 shrink-0 text-sm">{title}</Label>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-9 w-9 p-0"
+                                onClick={() => nudgeOffset(key, -0.5)}
+                                disabled={value <= -offsetLimit}
+                                aria-label={`${minusWord} 0.5 mm`}
+                                title={`${minusWord} 0.5 mm`}
+                              >
+                                <Minus className="h-4 w-4" />
+                              </Button>
+                              <Input
+                                id={`pdf-${key}`}
+                                type="number"
+                                step="0.5"
+                                min={-offsetLimit}
+                                max={offsetLimit}
+                                className="w-24 h-9"
+                                value={pdfLayout[key]}
+                                onChange={(e) => setLayoutField(key, e.target.value)}
+                                onBlur={() => commitMm(key, -offsetLimit, offsetLimit)}
+                              />
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-9 w-9 p-0"
+                                onClick={() => nudgeOffset(key, 0.5)}
+                                disabled={value >= offsetLimit}
+                                aria-label={`${plusWord} 0.5 mm`}
+                                title={`${plusWord} 0.5 mm`}
+                              >
+                                <Plus className="h-4 w-4" />
+                              </Button>
+                              <span className="text-sm text-muted-foreground">mm</span>
+                              <span className="text-xs text-muted-foreground">· {meaning}</span>
+                            </div>
+                          );
+                        })}
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setPdfLayout((prev) => ({ ...prev, offset_x_mm: 0, offset_y_mm: 0 }))}
+                            disabled={!clampMm(pdfLayout.offset_x_mm, -offsetLimit, offsetLimit)
+                              && !clampMm(pdfLayout.offset_y_mm, -offsetLimit, offsetLimit)}
+                          >
+                            <RotateCcw className="h-4 w-4 mr-2" />
+                            Reset offset
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={printCalibrationPage}
+                            disabled={calibrating}
+                          >
+                            <Crosshair className="h-4 w-4 mr-2" />
+                            {calibrating ? 'Preparing…' : 'Print alignment test page'}
+                          </Button>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Print the test page at actual size on your stationery, measure the corner marks with a ruler,
+                          adjust the offset, and print again. It uses these settings before you save.
+                        </p>
+                      </section>
+
+                      <section className="space-y-3">
+                        <p className="text-sm font-medium">Top margin on page 2 onwards</p>
+                        <div className="flex flex-wrap gap-2">
+                          {[
+                            ['auto', 'Auto'],
+                            ['custom', 'Custom'],
+                          ].map(([mode, label]) => {
+                            const isAuto = Number(pdfLayout.continuation_top_mm) === 0 && pdfLayout.continuation_top_mm !== '';
+                            const selected = mode === 'auto' ? isAuto : !isAuto;
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => {
+                                  if (mode === 'auto') setLayoutField('continuation_top_mm', 0);
+                                  else if (isAuto) setLayoutField('continuation_top_mm', 15);
+                                }}
+                                className={`rounded-lg border px-3 py-2 text-sm ${
+                                  selected ? 'border-primary/50 bg-muted/40' : 'border-border hover:bg-muted/20'
+                                }`}
+                                aria-pressed={selected}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {Number(pdfLayout.continuation_top_mm) !== 0 || pdfLayout.continuation_top_mm === '' ? (
+                          <div className="flex flex-wrap items-center gap-3 max-w-md">
+                            <input
+                              type="range"
+                              min="1"
+                              max={continuationLimit}
+                              step="1"
+                              className="flex-1 min-w-[10rem]"
+                              value={clampMm(pdfLayout.continuation_top_mm, 0, continuationLimit)}
+                              onChange={(e) => setLayoutField('continuation_top_mm', Number(e.target.value))}
+                              aria-label="Page 2 top margin in mm"
+                            />
+                            <Input
+                              type="number"
+                              step="1"
+                              min="0"
+                              max={continuationLimit}
+                              className="w-20 h-9"
+                              value={pdfLayout.continuation_top_mm}
+                              onChange={(e) => setLayoutField('continuation_top_mm', e.target.value)}
+                              onBlur={() => commitMm('continuation_top_mm', 0, continuationLimit)}
+                              aria-label="Page 2 top margin in mm"
+                            />
+                            <span className="text-sm text-muted-foreground">mm</span>
+                          </div>
+                        ) : null}
+                        <p className="text-xs text-muted-foreground">
+                          Auto leaves the letterhead gap on pre-printed stationery, otherwise about 10 mm.
+                          Custom sets the gap above the content on every page after the first (up to {continuationLimit} mm).
+                        </p>
+                      </section>
+                    </div>
+                    <PdfLayoutDiagram
+                      layout={pdfLayout}
+                      includeHeader={includeHeaderOnPdfs}
+                      letterheadGapMm={letterheadGapMm}
+                      footerGapMm={footerGapMm}
+                    />
+                  </div>
                 </CardContent>
               </Card>
 

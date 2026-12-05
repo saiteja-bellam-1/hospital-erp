@@ -78,6 +78,7 @@ class AppointmentResponse(BaseModel):
     notes: Optional[str]
     patient_name: Optional[str] = None
     patient_uuid: Optional[str] = None
+    patient_mrn: Optional[str] = None
     doctor_name: Optional[str] = None
 
     # Queue / check-in fields
@@ -438,6 +439,7 @@ def _enrich_appointment_dict(apt: Appointment) -> dict:
             f"{patient.first_name} {patient.last_name}" if patient else None
         ),
         "patient_uuid": patient.patient_id if patient else None,
+        "patient_mrn": patient.mrn if patient else None,
         "doctor_name": (
             f"Dr. {doctor.first_name} {doctor.last_name}"
             if doctor else None
@@ -816,6 +818,7 @@ async def get_doctor_appointments(
             "created_at": apt.created_at,
             "patient_name": f"{apt.patient.first_name} {apt.patient.last_name}",
             "patient_uuid": apt.patient.patient_id if apt.patient else None,
+            "patient_mrn": apt.patient.mrn if apt.patient else None,
             "doctor_name": f"Dr. {doctor.first_name} {doctor.last_name}",
             # Queue / check-in fields
             "token_number": apt.token_number,

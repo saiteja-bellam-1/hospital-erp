@@ -273,7 +273,7 @@ const NurseDashboard = () => {
                                   </p>
                                   <p className="flex items-center gap-1">
                                     <User className="h-3 w-3" />
-                                    ID: {patient.patient_id}
+                                    {patient.mrn ? 'MRN' : 'ID'}: {patient.mrn || patient.patient_id}
                                   </p>
                                 </div>
                               </div>
@@ -388,7 +388,7 @@ const NurseDashboard = () => {
                           </td>
                           <td className="py-2">
                             <div className="font-medium text-sm">{appointment.patient_name}</div>
-                            <div className="text-xs text-gray-500">{appointment.patient_uuid}</div>
+                            <div className="text-xs text-gray-500">{appointment.patient_mrn || appointment.patient_uuid}</div>
                           </td>
                           <td className="py-2 text-sm">{appointment.doctor_name}</td>
                           <td className="py-2 text-sm text-gray-600">{appointment.reason || '—'}</td>

@@ -30,6 +30,12 @@ DEFAULT_PADDING = "standard"
 DEFAULT_LINE_SPACING = "standard"
 DEFAULT_TITLE_ALIGN = "center"
 DEFAULT_BODY_ALIGN = "left"
+DEFAULT_NUMBER_ALIGN = "right"
+# Print offsets nudge everything on the page to line up with pre-printed
+# stationery or a printer that feeds slightly off-centre. Millimetres.
+OFFSET_LIMIT_MM = 20.0
+# 0 = automatic: letterhead gap on pre-printed stationery, else a standard top margin.
+CONTINUATION_TOP_LIMIT_MM = 80.0
 
 FONT_SCALE = {"compact": 0.9, "standard": 1.0, "large": 1.15}
 MARGIN_FACTOR = {"compact": 0.75, "standard": 1.0, "wide": 1.35}
@@ -37,6 +43,7 @@ SPACING_FACTOR = {"tight": 0.55, "standard": 1.0, "roomy": 1.7}
 PADDING_FACTOR = {"tight": 0.55, "standard": 1.0, "roomy": 1.6}
 LINE_FACTOR = {"tight": 0.9, "standard": 1.0, "open": 1.35}
 ALIGN_TO_TA = {"left": 0, "center": 1, "right": 2}
+MM_TO_PT = 72.0 / 25.4
 ACCENT_HEX = {
     "navy": "#1B3A4B",
     "teal": "#0E6B6B",
@@ -146,6 +153,13 @@ PDF_LAYOUT_CATALOG: dict[str, Any] = {
         {"value": "center", "label": "Centre"},
         {"value": "right", "label": "Right"},
     ],
+    "number_aligns": [
+        {"value": "right", "label": "Right", "description": "Amounts line up on the decimal point."},
+        {"value": "center", "label": "Centre"},
+        {"value": "left", "label": "Left"},
+    ],
+    "offset_limit_mm": OFFSET_LIMIT_MM,
+    "continuation_top_limit_mm": CONTINUATION_TOP_LIMIT_MM,
     "sections": [
         {
             "group": "bill",
@@ -227,6 +241,10 @@ class PdfLayout:
     line_spacing: str = DEFAULT_LINE_SPACING
     title_align: str = DEFAULT_TITLE_ALIGN
     body_align: str = DEFAULT_BODY_ALIGN
+    number_align: str = DEFAULT_NUMBER_ALIGN
+    offset_x_mm: float = 0.0
+    offset_y_mm: float = 0.0
+    continuation_top_mm: float = 0.0
     sections: dict[str, dict[str, bool]] | None = None
 
     def __post_init__(self) -> None:
@@ -292,6 +310,18 @@ class PdfLayout:
     def align_is_default(self) -> bool:
         return self.title_align == DEFAULT_TITLE_ALIGN and self.body_align == DEFAULT_BODY_ALIGN
 
+    @property
+    def offset_x_pt(self) -> float:
+        return float(self.offset_x_mm or 0) * MM_TO_PT
+
+    @property
+    def offset_y_pt(self) -> float:
+        return float(self.offset_y_mm or 0) * MM_TO_PT
+
+    @property
+    def continuation_top_pt(self) -> float:
+        return float(self.continuation_top_mm or 0) * MM_TO_PT
+
     def section_on(self, group: str, key: str) -> bool:
         group_map = (self.sections or {}).get(group) or {}
         if key not in group_map:
@@ -310,6 +340,10 @@ class PdfLayout:
             "line_spacing": self.line_spacing,
             "title_align": self.title_align,
             "body_align": self.body_align,
+            "number_align": self.number_align,
+            "offset_x_mm": self.offset_x_mm,
+            "offset_y_mm": self.offset_y_mm,
+            "continuation_top_mm": self.continuation_top_mm,
             "sections": {
                 group: {key: bool((self.sections or {}).get(group, {}).get(key, _section_default(group, key)))
                         for key in keys}
@@ -328,6 +362,16 @@ def _choice(value: Any, allowed: frozenset[str], fallback: str) -> str:
         if cleaned in allowed:
             return cleaned
     return fallback
+
+
+def _clamped_mm(value: Any, low: float, high: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if num != num:  # NaN
+        return 0.0
+    return round(min(max(num, low), high), 1)
 
 
 def normalize_pdf_layout(payload: Any) -> PdfLayout:
@@ -359,6 +403,10 @@ def normalize_pdf_layout(payload: Any) -> PdfLayout:
         line_spacing=_choice(payload.get("line_spacing"), LINE_SPACINGS, DEFAULT_LINE_SPACING),
         title_align=_choice(payload.get("title_align"), ALIGNS, DEFAULT_TITLE_ALIGN),
         body_align=_choice(payload.get("body_align"), ALIGNS, DEFAULT_BODY_ALIGN),
+        number_align=_choice(payload.get("number_align"), ALIGNS, DEFAULT_NUMBER_ALIGN),
+        offset_x_mm=_clamped_mm(payload.get("offset_x_mm"), -OFFSET_LIMIT_MM, OFFSET_LIMIT_MM),
+        offset_y_mm=_clamped_mm(payload.get("offset_y_mm"), -OFFSET_LIMIT_MM, OFFSET_LIMIT_MM),
+        continuation_top_mm=_clamped_mm(payload.get("continuation_top_mm"), 0.0, CONTINUATION_TOP_LIMIT_MM),
         sections=sections,
     )
 

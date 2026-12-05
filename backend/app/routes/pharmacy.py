@@ -73,6 +73,7 @@ from app.models.pharmacy import (
     PharmacySale,
     PharmacySaleItem,
     PharmacySaleReturn,
+    PharmacySaleReturnItem,
     PharmacyStore,
     PharmacyTransferItem,
     Prescription,
@@ -5997,24 +5998,112 @@ def dashboard_summary(
 
 
 class SalesReportRow(BaseModel):
-    bucket: str          # date string or medicine/doctor name or payment-type
+    bucket: str          # date / medicine / doctor / payment-type / patient / manufacturer / category / store
     sales_count: int
     items_count: int
     subtotal: float
     discount_total: float
     tax_total: float
-    grand_total: float
+    grand_total: float   # GROSS sales (before sale returns) — unchanged meaning
+    # Confirmed sale returns dated inside the period, bucketed by the same
+    # dimension. net_total = grand_total - returns_total.
+    returns_count: int = 0
+    returns_total: float = 0.0
+    returns_tax_total: float = 0.0
+    net_total: float = 0.0
+
+
+SALES_REPORT_GROUP_PATTERN = "^(day|medicine|doctor|payment_type|patient|manufacturer|category|store)$"
+_SALES_ITEM_LEVEL_GROUPS = {"medicine", "manufacturer", "category"}
+
+
+def _patient_bucket_label(name: Optional[str], phone: Optional[str], ip_id: Optional[str]) -> str:
+    name = (name or "").strip()
+    phone = (phone or "").strip()
+    ip_id = (ip_id or "").strip()
+    if not (name or phone or ip_id):
+        return "(walk-in)"
+    label = name or ip_id or phone
+    if phone and phone != label:
+        label = f"{label} ({phone})"
+    return label
+
+
+def _medicine_dimension_map(db: Session, med_ids: set, group_by: str) -> dict:
+    """medicine_id -> bucket label for item-level group modes."""
+    out: dict = {}
+    if not med_ids:
+        return out
+    if group_by == "medicine":
+        for mid, name in db.query(Medicine.id, Medicine.name).filter(Medicine.id.in_(med_ids)).all():
+            out[mid] = name
+    elif group_by == "manufacturer":
+        for mid, legacy, cname in db.query(
+            Medicine.id, Medicine.manufacturer, PharmacyCompany.name,
+        ).outerjoin(PharmacyCompany, PharmacyCompany.id == Medicine.company_id).filter(
+            Medicine.id.in_(med_ids),
+        ).all():
+            out[mid] = (cname or legacy or "").strip() or "(unknown manufacturer)"
+    elif group_by == "category":
+        for mid, cname in db.query(Medicine.id, MedicineCategory.name).outerjoin(
+            MedicineCategory, MedicineCategory.id == Medicine.category_id,
+        ).filter(Medicine.id.in_(med_ids)).all():
+            out[mid] = (cname or "").strip() or "(uncategorised)"
+    return out
+
+
+def _store_name_map(db: Session, hospital_id: int) -> dict:
+    return {
+        sid: name for sid, name in db.query(PharmacyStore.id, PharmacyStore.name).filter(
+            PharmacyStore.hospital_id == hospital_id,
+        ).all()
+    }
+
+
+def _confirmed_sale_returns(
+    db: Session, hospital_id: int, report_store: Optional[int],
+    date_from: Optional[date], date_to: Optional[date],
+):
+    """Confirmed sale returns whose return_date falls inside [date_from, date_to].
+
+    Draft returns have not moved stock or money and cancelled ones never will,
+    so only `confirmed` returns are netted off sales / margin.
+    """
+    q = db.query(PharmacySaleReturn).filter(
+        PharmacySaleReturn.hospital_id == hospital_id,
+        PharmacySaleReturn.status == "confirmed",
+    )
+    if report_store is not None:
+        q = q.filter(PharmacySaleReturn.store_id == report_store)
+    if date_from:
+        q = q.filter(PharmacySaleReturn.return_date >= date_from)
+    if date_to:
+        q = q.filter(PharmacySaleReturn.return_date <= date_to)
+    return q.all()
+
+
+def _sale_return_line_tax(it, tax_mode: Optional[str]) -> float:
+    base = float(it.quantity or 0) * float(it.rate or 0)
+    gross = base * (1 - float(it.discount_pct or 0) / 100.0)
+    _taxable, tax_amt, _lt = compute_line_tax(gross, float(it.tax_pct or 0), tax_mode=tax_mode or "inclusive")
+    return tax_amt
 
 
 @router.get("/reports/sales", response_model=List[SalesReportRow])
 def sales_report(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
-    group_by: str = Query("day", pattern="^(day|medicine|doctor|payment_type)$"),
+    group_by: str = Query("day", pattern=SALES_REPORT_GROUP_PATTERN),
     store_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_reports")),
 ):
+    """Sales grouped by a dimension, with confirmed sale returns netted off.
+
+    Returns are counted in the period of their return_date (not the original
+    sale date) and bucketed by the same dimension, so `net_total` is what the
+    pharmacy actually kept for that bucket in the period.
+    """
     hid = current_user.hospital_id
     report_store = resolve_report_store_filter(db, current_user, store_id)
     q_sales = db.query(PharmacySale).filter(
@@ -6030,31 +6119,53 @@ def sales_report(
         q_sales = q_sales.filter(PharmacySale.sale_date <= end)
 
     sales = q_sales.all()
+    returns = _confirmed_sale_returns(db, hid, report_store, date_from, date_to)
 
-    # P2.3: pre-fetch medicine names once for group_by=medicine. Previously each
-    # item triggered a per-row Medicine query.
-    med_name_map: dict = {}
-    if group_by == "medicine" and sales:
+    item_level = group_by in _SALES_ITEM_LEVEL_GROUPS
+    # P2.3: pre-fetch item dimension labels once (no per-row Medicine query).
+    dim_map: dict = {}
+    if item_level:
         med_ids = {it.medicine_id for s in sales for it in s.items}
-        if med_ids:
-            for mid, name in db.query(Medicine.id, Medicine.name).filter(
-                Medicine.id.in_(med_ids),
-            ).all():
-                med_name_map[mid] = name
+        med_ids |= {it.medicine_id for r in returns for it in r.items}
+        dim_map = _medicine_dimension_map(db, med_ids, group_by)
+    store_names = _store_name_map(db, hid) if group_by == "store" else {}
+    # payment_type for returns comes from the original sale (if linked)
+    ret_sale_pay: dict = {}
+    if group_by == "payment_type":
+        linked = {r.sale_id for r in returns if r.sale_id}
+        if linked:
+            ret_sale_pay = dict(db.query(PharmacySale.id, PharmacySale.payment_type).filter(
+                PharmacySale.id.in_(linked),
+            ).all())
 
-    # Group in Python — keeps logic clear and handles all four group modes uniformly
+    def _header_key(doc, *, is_return: bool) -> str:
+        if group_by == "day":
+            if is_return:
+                return doc.return_date.isoformat() if doc.return_date else "?"
+            return doc.sale_date.date().isoformat() if doc.sale_date else "?"
+        if group_by == "payment_type":
+            if is_return:
+                return ret_sale_pay.get(doc.sale_id) or "(unlinked return)"
+            return doc.payment_type or "—"
+        if group_by == "doctor":
+            return doc.doctor_name or "(walk-in)"
+        if group_by == "patient":
+            return _patient_bucket_label(doc.patient_name, doc.patient_phone, doc.patient_ip_id)
+        if group_by == "store":
+            return store_names.get(doc.store_id) or "(no store)"
+        return "?"
+
+    def _new_bucket():
+        return {"sales": set(), "items": 0, "sub": 0.0, "disc": 0.0, "tax": 0.0, "grand": 0.0,
+                "rets": set(), "ret": 0.0, "ret_tax": 0.0}
+
     buckets: dict = {}
     for s in sales:
-        if group_by == "day":
-            key = s.sale_date.date().isoformat() if s.sale_date else "?"
-        elif group_by == "payment_type":
-            key = s.payment_type or "—"
-        elif group_by == "doctor":
-            key = s.doctor_name or "(walk-in)"
-        else:  # medicine — explode by item
+        if item_level:
+            # explode by item
             for it in s.items:
-                k = med_name_map.get(it.medicine_id) or f"#{it.medicine_id}"
-                b = buckets.setdefault(k, {"sales": set(), "items": 0, "sub": 0.0, "disc": 0.0, "tax": 0.0, "grand": 0.0})
+                k = dim_map.get(it.medicine_id) or f"#{it.medicine_id}"
+                b = buckets.setdefault(k, _new_bucket())
                 b["sales"].add(s.id); b["items"] += 1
                 # per-item portion of totals
                 b["sub"] += (it.quantity or 0) * (it.rate or 0)
@@ -6065,7 +6176,7 @@ def sales_report(
                 b["tax"] += (base - disc_amt) * ((it.tax_pct or 0) / 100.0)
                 b["grand"] += it.line_total or 0
             continue
-        b = buckets.setdefault(key, {"sales": set(), "items": 0, "sub": 0.0, "disc": 0.0, "tax": 0.0, "grand": 0.0})
+        b = buckets.setdefault(_header_key(s, is_return=False), _new_bucket())
         b["sales"].add(s.id)
         b["items"] += len(s.items)
         b["sub"] += s.subtotal or 0
@@ -6073,12 +6184,29 @@ def sales_report(
         b["tax"] += s.tax_total or 0
         b["grand"] += s.grand_total or 0
 
+    for r in returns:
+        if item_level:
+            for it in r.items:
+                k = dim_map.get(it.medicine_id) or f"#{it.medicine_id}"
+                b = buckets.setdefault(k, _new_bucket())
+                b["rets"].add(r.id)
+                b["ret"] += float(it.line_total or 0)
+                b["ret_tax"] += _sale_return_line_tax(it, r.tax_mode)
+            continue
+        b = buckets.setdefault(_header_key(r, is_return=True), _new_bucket())
+        b["rets"].add(r.id)
+        b["ret"] += float(r.grand_total or 0)
+        b["ret_tax"] += float(r.tax_total or 0)
+
     out = []
     for k, v in buckets.items():
         out.append(SalesReportRow(
             bucket=k, sales_count=len(v["sales"]), items_count=v["items"],
             subtotal=round(v["sub"], 2), discount_total=round(v["disc"], 2),
             tax_total=round(v["tax"], 2), grand_total=round(v["grand"], 2),
+            returns_count=len(v["rets"]), returns_total=round(v["ret"], 2),
+            returns_tax_total=round(v["ret_tax"], 2),
+            net_total=round(v["grand"] - v["ret"], 2),
         ))
     out.sort(key=lambda r: r.bucket)
     return out
@@ -6165,7 +6293,12 @@ def stock_on_hand_report(
         sa_func.count(PharmacyInventory.id).label("batches"),
         sa_func.min(PharmacyInventory.expiry_date).label("nearest"),
         sa_func.coalesce(sa_func.sum(PharmacyInventory.quantity_in_stock * PharmacyInventory.cost_price), 0).label("v_cost"),
-        sa_func.coalesce(sa_func.sum(PharmacyInventory.quantity_in_stock * PharmacyInventory.mrp), 0).label("v_mrp"),
+        # cost_price is already per tablet (see _effective_cost), but batch MRP
+        # is per strip while stock is in tablets — divide by tabs-per-strip.
+        sa_func.coalesce(sa_func.sum(
+            PharmacyInventory.quantity_in_stock * PharmacyInventory.mrp
+            / sa_func.coalesce(sa_func.nullif(PharmacyInventory.strip_conversion_factor, 0), 1)
+        ), 0).label("v_mrp"),
     ).outerjoin(
         PharmacyInventory, inv_join,
     ).filter(
@@ -6305,10 +6438,12 @@ def tax_summary_report(
     for it, s, med, hsn in q.all():
         # Prefer snapshot; fall back to current HSN master for pre-migration rows.
         snap_total = (it.sgst_pct or 0) + (it.cgst_pct or 0) + (it.igst_pct or 0)
+        # normalized_line_pcts: sale snapshots store igst = sgst + cgst
+        # alongside the intra-state split; counting all three double-taxed.
         if snap_total > 0:
-            sgst, cgst, igst = it.sgst_pct or 0, it.cgst_pct or 0, it.igst_pct or 0
+            sgst, cgst, igst = normalized_line_pcts(it.sgst_pct, it.cgst_pct, it.igst_pct)
         elif hsn is not None:
-            sgst, cgst, igst = hsn.sgst_pct or 0, hsn.cgst_pct or 0, hsn.igst_pct or 0
+            sgst, cgst, igst = normalized_line_pcts(hsn.sgst_pct, hsn.cgst_pct, hsn.igst_pct)
         else:
             sgst = cgst = igst = 0
         code = hsn.code if hsn else "—"
@@ -6353,6 +6488,15 @@ class DailyCloseRow(BaseModel):
     tax: float
     net: float
     by_payment: List[DailyClosePaymentBucket] = Field(default_factory=list)
+    # Confirmed sale returns dated this day, attributed to the user who
+    # confirmed (paid out) the return.
+    returns_count: int = 0
+    returns_total: float = 0.0
+    refunds_by_method: List[DailyClosePaymentBucket] = Field(default_factory=list)
+    net_after_returns: float = 0.0   # net - returns_total
+    cash_collected: float = 0.0      # cash portion of today's sales
+    cash_refunded: float = 0.0       # cash refunds paid on returns
+    net_cash: float = 0.0            # cash_collected - cash_refunded (expected drawer)
 
 
 @router.get("/reports/daily-closeout", response_model=List[DailyCloseRow])
@@ -6384,8 +6528,20 @@ def daily_closeout_report(
         q = q.filter(PharmacySale.created_by == cashier_id)
     sales = q.all()
 
+    rq = db.query(PharmacySaleReturn).filter(
+        PharmacySaleReturn.hospital_id == current_user.hospital_id,
+        PharmacySaleReturn.status == "confirmed",
+        PharmacySaleReturn.return_date == the_day,
+    )
+    if report_store is not None:
+        rq = rq.filter(PharmacySaleReturn.store_id == report_store)
+    if cashier_id is not None:
+        rq = rq.filter(PharmacySaleReturn.confirmed_by == cashier_id)
+    day_returns = rq.all()
+
     # Resolve cashier display names once
     user_ids = {s.created_by for s in sales if s.created_by}
+    user_ids |= {r.confirmed_by for r in day_returns if r.confirmed_by}
     name_map: dict = {}
     if user_ids:
         for uid, fn, ln, un in db.query(User.id, User.first_name, User.last_name, User.username).filter(
@@ -6396,12 +6552,16 @@ def daily_closeout_report(
 
     # Accumulate per cashier
     by_cashier: dict = {}
+
+    def _cashier_bucket(cid):
+        return by_cashier.setdefault(cid, {
+            "sales": 0, "voided": 0, "gross": 0.0, "disc": 0.0, "tax": 0.0, "net": 0.0,
+            "by_pay": {}, "rets": 0, "ret_total": 0.0, "refunds": {},
+        })
+
     for s in sales:
         cid = s.created_by
-        bucket = by_cashier.setdefault(cid, {
-            "sales": 0, "voided": 0, "gross": 0.0, "disc": 0.0, "tax": 0.0, "net": 0.0,
-            "by_pay": {},
-        })
+        bucket = _cashier_bucket(cid)
         if s.status == "voided":
             bucket["voided"] += 1
             # Voided sales do not count toward net cash — skip totals.
@@ -6426,8 +6586,19 @@ def daily_closeout_report(
         pb["count"] += 1
         pb["total"] += s.grand_total or 0
 
+    for r in day_returns:
+        bucket = _cashier_bucket(r.confirmed_by)
+        bucket["rets"] += 1
+        bucket["ret_total"] += float(r.grand_total or 0)
+        method = (r.settlement_method or "none").lower()
+        rb = bucket["refunds"].setdefault(method, {"count": 0, "total": 0.0})
+        rb["count"] += 1
+        rb["total"] += float(r.settlement_amount or 0)
+
     rows: List[DailyCloseRow] = []
     for cid, v in by_cashier.items():
+        cash_in = float((v["by_pay"].get("cash") or {}).get("total", 0.0))
+        cash_out = float((v["refunds"].get("cash") or {}).get("total", 0.0))
         rows.append(DailyCloseRow(
             cashier_id=cid, cashier_name=name_map.get(cid),
             sales_count=v["sales"], voided_count=v["voided"],
@@ -6440,6 +6611,18 @@ def daily_closeout_report(
                 )
                 for pt, pb in sorted(v["by_pay"].items())
             ],
+            returns_count=v["rets"], returns_total=round(v["ret_total"], 2),
+            refunds_by_method=[
+                DailyClosePaymentBucket(
+                    payment_type=m, sales_count=rb["count"],
+                    grand_total=round(rb["total"], 2),
+                )
+                for m, rb in sorted(v["refunds"].items())
+            ],
+            net_after_returns=round(v["net"] - v["ret_total"], 2),
+            cash_collected=round(cash_in, 2),
+            cash_refunded=round(cash_out, 2),
+            net_cash=round(cash_in - cash_out, 2),
         ))
     rows.sort(key=lambda r: (r.cashier_name or "", r.cashier_id or 0))
     return rows
@@ -6447,11 +6630,19 @@ def daily_closeout_report(
 
 class MarginRow(BaseModel):
     bucket: str             # day (YYYY-MM-DD) or medicine name
-    units_sold: float
-    revenue: float          # post-discount, pre-tax — what the customer paid for the goods
-    cost: float             # sum of quantity * batch.cost_price
-    margin: float
-    margin_pct: float       # margin / revenue (0 if revenue == 0)
+    units_sold: float       # GROSS units sold (before returns)
+    revenue: float          # GROSS post-discount line revenue (before returns)
+    cost: float             # GROSS cost: sum of quantity * batch.cost_price
+    # Confirmed sale returns dated in the period (same bucket dimension).
+    returned_units: float = 0.0
+    returns_revenue: float = 0.0
+    returns_cost: float = 0.0   # returned qty * batch.cost_price (cost reversed)
+    net_units: float = 0.0
+    net_revenue: float = 0.0
+    net_cost: float = 0.0
+    gross_margin: float = 0.0   # revenue - cost (before returns)
+    margin: float               # NET margin: net_revenue - net_cost
+    margin_pct: float           # margin / net_revenue (0 if net_revenue <= 0)
 
 
 @router.get("/reports/margin", response_model=List[MarginRow])
@@ -6463,11 +6654,13 @@ def margin_report(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_reports")),
 ):
-    """Realized gross margin per medicine or per day.
+    """Realized margin per medicine or per day, net of sale returns.
 
     revenue = sum(quantity * rate * (1 - discount_pct/100))
     cost    = sum(quantity * batch.cost_price)
-    margin  = revenue - cost; margin_pct = margin / revenue.
+    Confirmed sale returns dated in the period reverse both revenue (same
+    formula on the return line) and cost (returned qty * batch cost).
+    margin  = net_revenue - net_cost; margin_pct = margin / net_revenue.
 
     Voided sales are excluded.
     """
@@ -6489,13 +6682,34 @@ def margin_report(
         q = q.filter(PharmacySale.sale_date <= end)
 
     rows_raw = q.all()
+
+    rq = db.query(PharmacySaleReturnItem, PharmacySaleReturn, PharmacyInventory).join(
+        PharmacySaleReturn, PharmacySaleReturn.id == PharmacySaleReturnItem.sale_return_id,
+    ).outerjoin(
+        PharmacyInventory, PharmacyInventory.id == PharmacySaleReturnItem.batch_id,
+    ).filter(
+        PharmacySaleReturn.hospital_id == current_user.hospital_id,
+        PharmacySaleReturn.status == "confirmed",
+    )
+    if report_store is not None:
+        rq = rq.filter(PharmacySaleReturn.store_id == report_store)
+    if date_from:
+        rq = rq.filter(PharmacySaleReturn.return_date >= date_from)
+    if date_to:
+        rq = rq.filter(PharmacySaleReturn.return_date <= date_to)
+    ret_raw = rq.all()
+
     med_ids = {it.medicine_id for it, _, _ in rows_raw}
+    med_ids |= {it.medicine_id for it, _, _ in ret_raw}
     med_names: dict = {}
     if med_ids:
         for mid, name in db.query(Medicine.id, Medicine.name).filter(
             Medicine.id.in_(med_ids),
         ).all():
             med_names[mid] = name
+
+    def _new_margin_bucket():
+        return {"qty": 0.0, "rev": 0.0, "cost": 0.0, "r_qty": 0.0, "r_rev": 0.0, "r_cost": 0.0}
 
     buckets: dict = {}
     for it, s, batch in rows_raw:
@@ -6507,18 +6721,39 @@ def margin_report(
             key = s.sale_date.date().isoformat() if s.sale_date else "?"
         else:
             key = med_names.get(it.medicine_id) or f"#{it.medicine_id}"
-        b = buckets.setdefault(key, {"qty": 0.0, "rev": 0.0, "cost": 0.0})
+        b = buckets.setdefault(key, _new_margin_bucket())
         b["qty"] += qty
         b["rev"] += revenue
         b["cost"] += cost
 
+    for it, r, batch in ret_raw:
+        qty = float(it.quantity or 0)
+        base = qty * float(it.rate or 0)
+        revenue = base * (1 - float(it.discount_pct or 0) / 100.0)
+        cost = qty * float((batch.cost_price if batch else 0) or 0)
+        if group_by == "day":
+            key = r.return_date.isoformat() if r.return_date else "?"
+        else:
+            key = med_names.get(it.medicine_id) or f"#{it.medicine_id}"
+        b = buckets.setdefault(key, _new_margin_bucket())
+        b["r_qty"] += qty
+        b["r_rev"] += revenue
+        b["r_cost"] += cost
+
     out: List[MarginRow] = []
     for k, v in buckets.items():
-        margin = v["rev"] - v["cost"]
-        pct = (margin / v["rev"] * 100.0) if v["rev"] > 0 else 0.0
+        net_rev = v["rev"] - v["r_rev"]
+        net_cost = v["cost"] - v["r_cost"]
+        margin = net_rev - net_cost
+        pct = (margin / net_rev * 100.0) if net_rev > 0 else 0.0
         out.append(MarginRow(
             bucket=k, units_sold=round(v["qty"], 3),
             revenue=round(v["rev"], 2), cost=round(v["cost"], 2),
+            returned_units=round(v["r_qty"], 3),
+            returns_revenue=round(v["r_rev"], 2), returns_cost=round(v["r_cost"], 2),
+            net_units=round(v["qty"] - v["r_qty"], 3),
+            net_revenue=round(net_rev, 2), net_cost=round(net_cost, 2),
+            gross_margin=round(v["rev"] - v["cost"], 2),
             margin=round(margin, 2), margin_pct=round(pct, 2),
         ))
     out.sort(key=lambda r: r.bucket)
@@ -7187,7 +7422,7 @@ def _report_pdf_meta(
 def sales_report_pdf(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
-    group_by: str = Query("day", pattern="^(day|medicine|doctor|payment_type)$"),
+    group_by: str = Query("day", pattern=SALES_REPORT_GROUP_PATTERN),
     store_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_reports")),
@@ -7201,12 +7436,27 @@ def sales_report_pdf(
         {"key": "items_count", "label": "Items", "align": "RIGHT", "width": 1},
         {"key": "subtotal", "label": "Subtotal", "align": "RIGHT", "width": 1.5},
         {"key": "discount_total", "label": "Discount", "align": "RIGHT", "width": 1.5},
-        {"key": "tax_total", "label": "Tax", "align": "RIGHT", "width": 1.5},
-        {"key": "grand_total", "label": "Grand Total", "align": "RIGHT", "width": 1.8},
+        {"key": "tax_total", "label": "Tax", "align": "RIGHT", "width": 1.3},
+        {"key": "grand_total", "label": "Gross Sales", "align": "RIGHT", "width": 1.6},
+        {"key": "returns_count", "label": "Returns", "align": "RIGHT", "width": 0.9},
+        {"key": "returns_total", "label": "Returns Amt", "align": "RIGHT", "width": 1.5},
+        {"key": "net_total", "label": "Net Sales", "align": "RIGHT", "width": 1.6},
     ]
+    row_dicts = [r.model_dump() for r in rows]
+    if row_dicts:
+        tot = {"bucket": "TOTAL"}
+        for k in ("sales_count", "items_count", "returns_count"):
+            tot[k] = sum(int(r[k] or 0) for r in row_dicts)
+        for k in ("subtotal", "discount_total", "tax_total", "grand_total", "returns_total", "net_total"):
+            tot[k] = round(sum(float(r[k] or 0) for r in row_dicts), 2)
+        if group_by in _SALES_ITEM_LEVEL_GROUPS:
+            # one sale spans several item buckets — a summed count would overstate
+            tot["sales_count"] = None
+            tot["returns_count"] = None
+        row_dicts.append(tot)
     buf = pdf_service.generate_pharmacy_report_pdf(
         title="SALES REPORT", period=_report_period(date_from, date_to),
-        columns=cols, rows=[r.model_dump() for r in rows],
+        columns=cols, rows=row_dicts,
         hospital_info=hi, **pdf_gen_kwargs(db, current_user.hospital_id, 'pharmacy_report'),
         meta=_report_pdf_meta(db, current_user, store_id, {"Group by": group_by}),
     )
@@ -7322,12 +7572,20 @@ def daily_closeout_pdf(
         {"key": "gross", "label": "Gross", "align": "RIGHT", "width": 1.3},
         {"key": "discount", "label": "Discount", "align": "RIGHT", "width": 1.3},
         {"key": "tax", "label": "Tax", "align": "RIGHT", "width": 1.2},
-        {"key": "net", "label": "Net", "align": "RIGHT", "width": 1.4},
-        {"key": "by_payment", "label": "By Payment", "width": 2.5,
+        {"key": "net", "label": "Net Sales", "align": "RIGHT", "width": 1.3},
+        {"key": "by_payment", "label": "By Payment", "width": 2.2,
          "formatter": lambda v: ", ".join(
              f"{b['payment_type']}: ₹{b['grand_total']:.2f} ({b['sales_count']})"
              for b in (v or [])
          ) or "—"},
+        {"key": "returns_total", "label": "Returns", "align": "RIGHT", "width": 1.2},
+        {"key": "refunds_by_method", "label": "Refunds", "width": 1.8,
+         "formatter": lambda v: ", ".join(
+             f"{b['payment_type']}: ₹{b['grand_total']:.2f} ({b['sales_count']})"
+             for b in (v or [])
+         ) or "—"},
+        {"key": "net_after_returns", "label": "Net After Ret.", "align": "RIGHT", "width": 1.3},
+        {"key": "net_cash", "label": "Net Cash", "align": "RIGHT", "width": 1.3},
     ]
     from datetime import date as _d
     the_day = (date or _d.today()).isoformat()
@@ -7354,11 +7612,14 @@ def margin_report_pdf(
     hi = _hospital_info_for_pdf(db, current_user.hospital_id)
     cols = [
         {"key": "bucket", "label": group_by.title(), "width": 3},
-        {"key": "units_sold", "label": "Units", "align": "RIGHT", "width": 1},
-        {"key": "revenue", "label": "Revenue", "align": "RIGHT", "width": 1.5},
-        {"key": "cost", "label": "Cost", "align": "RIGHT", "width": 1.5},
-        {"key": "margin", "label": "Margin", "align": "RIGHT", "width": 1.5},
-        {"key": "margin_pct", "label": "Margin %", "align": "RIGHT", "width": 1.2},
+        {"key": "units_sold", "label": "Units Sold", "align": "RIGHT", "width": 1},
+        {"key": "returned_units", "label": "Units Ret.", "align": "RIGHT", "width": 1},
+        {"key": "revenue", "label": "Gross Revenue", "align": "RIGHT", "width": 1.4},
+        {"key": "returns_revenue", "label": "Returns", "align": "RIGHT", "width": 1.3},
+        {"key": "net_revenue", "label": "Net Revenue", "align": "RIGHT", "width": 1.4},
+        {"key": "net_cost", "label": "Net Cost", "align": "RIGHT", "width": 1.4},
+        {"key": "margin", "label": "Net Margin", "align": "RIGHT", "width": 1.4},
+        {"key": "margin_pct", "label": "Margin %", "align": "RIGHT", "width": 1},
     ]
     buf = pdf_service.generate_pharmacy_report_pdf(
         title="PROFIT / MARGIN", period=_report_period(date_from, date_to),

@@ -1,11 +1,14 @@
 from reportlab.lib.pagesizes import A4, A5, landscape
 from reportlab.platypus import (
     SimpleDocTemplate as _RLDoc,
-    Table,
+    BaseDocTemplate as _RLBaseDoc,
+    Frame as _RLFrame,
+    PageTemplate as _RLPageTemplate,
+    Table as _RLTable,
     TableStyle as _RLTableStyle,
-    Paragraph,
+    Paragraph as _RLParagraph,
     Spacer as _RLSpacer,
-    Image,
+    Image as _RLImage,
     HRFlowable as _RLHR,
     XPreformatted,
     Flowable,
@@ -15,10 +18,15 @@ from reportlab.lib import colors
 from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas
 from io import BytesIO
+from contextvars import ContextVar
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional
+import copy as _copy
+import inspect
 import json
 import os
+import re
 
 from app.utils.patient_age import age_display_from_data
 from app.utils.pdf_layout import active_pdf_layout, section_on as _section_on, use_pdf_layout
@@ -31,6 +39,262 @@ SimpleDocTemplate = _RLDoc
 ParagraphStyle = _RLParagraphStyle
 TableStyle = _RLTableStyle
 HRFlowable = _RLHR
+
+# ---------------------------------------------------------------------------
+# Safe flowables
+#
+# Paragraph parses ReportLab's mini-markup. Patient names, notes, medicine
+# names and addresses go straight into it all over this module, so stray
+# "<", "&" or a half-typed "<b" used to garble the line or raise ValueError
+# (HTTP 500). The subclass below keeps every tag the generators author
+# (<b>, <font>, <br/> ...) and neutralises everything else.
+# ---------------------------------------------------------------------------
+_RL_TAGS = (
+    "b|i|u|strike|strong|em|br|font|para|super|sup|sub|a|span|img|seq|seqreset|"
+    "seqdefault|seqchain|seqformat|ondraw|index|greek|unichar|unicode|link|nobr"
+)
+_STRAY_LT = re.compile(r"<(?!/?(?:" + _RL_TAGS + r")\b)", re.IGNORECASE)
+_STRAY_AMP = re.compile(r"&(?!(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)")
+_ANY_TAG = re.compile(r"<\s*/?\s*(?:" + _RL_TAGS + r")\b[^>]*>", re.IGNORECASE)
+_BR_TAG = re.compile(r"<\s*br\s*/?\s*>", re.IGNORECASE)
+
+
+def _sanitize_markup(text) -> str:
+    """Escape '<' and '&' that cannot start real markup."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    if "<" in text:
+        text = _STRAY_LT.sub("&lt;", text)
+    if "&" in text:
+        text = _STRAY_AMP.sub("&amp;", text)
+    return text
+
+
+def _markup_to_plain(text: str) -> str:
+    """Fallback when markup still fails to parse: drop tags, escape the rest."""
+    text = _BR_TAG.sub("\n", text or "")
+    text = _ANY_TAG.sub("", text)
+    text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    out = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return out.replace("\n", "<br/>")
+
+
+class Paragraph(_RLParagraph):
+    """ReportLab Paragraph that never fails on user text.
+
+    None becomes empty, numbers become strings, stray '<'/'&' print
+    literally, and unbalanced tags fall back to plain text instead of
+    raising.
+    """
+
+    def __init__(self, text, style=None, *args, **kwargs):
+        if style is None:
+            style = getSampleStyleSheet()["Normal"]
+        safe = _sanitize_markup(text)
+        try:
+            super().__init__(safe, style, *args, **kwargs)
+        except ValueError:
+            super().__init__(_markup_to_plain(safe), style, *args, **kwargs)
+
+
+_ALIGN_FROM_NAME = {"LEFT": 0, "CENTER": 1, "CENTRE": 1, "RIGHT": 2}
+
+
+def _restyle_alignment(para, alignment: int):
+    st = _copy.copy(para.style)
+    st.alignment = alignment
+    st._kt_body_realigned = False
+    para.style = st
+
+
+def _unbody_align_cells(data):
+    """Table cells keep their authored alignment; the body-align setting is
+    for running text. Paragraph styles that the layout re-aligned are put
+    back to left here, and the table's ALIGN commands take over."""
+    for row in data or []:
+        if not isinstance(row, (list, tuple)):
+            continue
+        for cell in row:
+            items = cell if isinstance(cell, (list, tuple)) else [cell]
+            for item in items:
+                if isinstance(item, _RLParagraph) and getattr(item.style, "_kt_body_realigned", False):
+                    _restyle_alignment(item, getattr(item.style, "_kt_orig_alignment", 0))
+    return data
+
+
+class Table(_RLTable):
+    """Table whose ALIGN commands also move Paragraph cells.
+
+    ReportLab only aligns plain strings: a Paragraph fills the whole cell
+    and keeps its own style alignment, so ('ALIGN', ..., 'RIGHT') silently
+    left every amount column left-aligned.
+    """
+
+    def __init__(self, data, *args, **kwargs):
+        super().__init__(_unbody_align_cells(data), *args, **kwargs)
+
+    def setStyle(self, tblstyle):
+        super().setStyle(tblstyle)
+        cmds = tblstyle.getCommands() if hasattr(tblstyle, "getCommands") else (tblstyle or [])
+        nrows, ncols = getattr(self, "_nrows", 0), getattr(self, "_ncols", 0)
+        cells = getattr(self, "_cellvalues", None)
+        if not cells or not nrows or not ncols:
+            return
+        for cmd in cmds:
+            if not (isinstance(cmd, (list, tuple)) and len(cmd) >= 4 and str(cmd[0]).upper() == "ALIGN"):
+                continue
+            target = _ALIGN_FROM_NAME.get(str(cmd[3]).upper())
+            if target is None:
+                continue
+            (sc, sr), (ec, er) = cmd[1], cmd[2]
+            sc, ec = (sc + ncols if sc < 0 else sc), (ec + ncols if ec < 0 else ec)
+            sr, er = (sr + nrows if sr < 0 else sr), (er + nrows if er < 0 else er)
+            for r in range(max(sr, 0), min(er, nrows - 1) + 1):
+                for c in range(max(sc, 0), min(ec, ncols - 1) + 1):
+                    cell = cells[r][c]
+                    items = cell if isinstance(cell, (list, tuple)) else [cell]
+                    for item in items:
+                        if isinstance(item, _RLParagraph) and item.style.alignment in (0, 1, 2) \
+                                and item.style.alignment != target:
+                            # Only move cells still on the default (left) or
+                            # those the layout re-aligned; explicit
+                            # right/centre styles win over table defaults.
+                            if item.style.alignment == 0 or getattr(item.style, "_kt_body_realigned", False):
+                                _restyle_alignment(item, target)
+
+
+class Image(_RLImage):
+    """Image that fails fast and keeps its aspect ratio.
+
+    ReportLab decodes lazily, so a corrupt or non-image logo used to slip
+    past the generators' try/except and blow up in doc.build. Width and
+    height given together are treated as a bounding box.
+    """
+
+    def __init__(self, filename, width=None, height=None, kind="direct", **kwargs):
+        if isinstance(filename, (str, os.PathLike)):
+            path = os.fspath(filename)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            from PIL import Image as _PILImage
+
+            with _PILImage.open(path) as probe:
+                probe.verify()
+            if width and height and kind == "direct":
+                kind = "proportional"
+        super().__init__(filename, width, height, kind=kind, **kwargs)
+
+
+def _esc(value, *, newlines: bool = True, empty: str = "") -> str:
+    """User text for a Paragraph: escaped, None-safe, newlines kept."""
+    if value is None:
+        return empty
+    text = str(value).strip("\r")
+    if not text.strip():
+        return empty
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+    return text
+
+
+def _to_decimal(value) -> Decimal:
+    if value is None or value == "":
+        return Decimal("0")
+    try:
+        return Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+
+
+def _num(value, default: float = 0.0) -> float:
+    """float() that tolerates None, '', '1,234.50' and junk."""
+    if value is None or value == "":
+        return default
+    try:
+        return float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _money(value, *, decimals: int = 2, grouping: bool = True, prefix: str = "") -> str:
+    """Format an amount; None/junk prints as 0.00 instead of raising."""
+    amount = _to_decimal(value).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    text = f"{amount:,.{decimals}f}" if grouping else f"{amount:.{decimals}f}"
+    return f"{prefix}{text}"
+
+
+_ONES = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+         "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen",
+         "Eighteen", "Nineteen"]
+_TENS = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"]
+
+
+def _two_digits(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    return (_TENS[n // 10] + (" " + _ONES[n % 10] if n % 10 else "")).strip()
+
+
+def _three_digits(n: int) -> str:
+    hundreds, rest = divmod(n, 100)
+    parts = []
+    if hundreds:
+        parts.append(_ONES[hundreds] + " Hundred")
+    if rest:
+        parts.append(_two_digits(rest))
+    return " ".join(parts)
+
+
+def _indian_number_words(n: int) -> str:
+    """Whole number in words using the Indian system (crore, lakh, thousand)."""
+    if n == 0:
+        return "Zero"
+    parts = []
+    crore, n = divmod(n, 10_000_000)
+    lakh, n = divmod(n, 100_000)
+    thousand, n = divmod(n, 1000)
+    if crore:
+        # Crores can exceed 99, so spell the crore count recursively.
+        parts.append(_indian_number_words(crore) + " Crore")
+    if lakh:
+        parts.append(_two_digits(lakh) + " Lakh")
+    if thousand:
+        parts.append(_two_digits(thousand) + " Thousand")
+    if n:
+        parts.append(_three_digits(n))
+    return " ".join(parts)
+
+
+def _amount_in_words(amount, *, currency: str = "Rupees", subunit: str = "Paise") -> str:
+    """'Rupees One Thousand Five Hundred and Seventy Five Paise Only'.
+
+    Handles None, zero, paise, negatives (prefixed 'Minus') and any number
+    of crores.
+    """
+    value = _to_decimal(amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    negative = value < 0
+    value = abs(value)
+    rupees = int(value)
+    paise = int((value - rupees) * 100)
+    words = f"{currency} {_indian_number_words(rupees)}"
+    if paise:
+        words += f" and {_two_digits(paise)} {subunit}"
+    words += " Only"
+    return f"Minus {words}" if negative else words
+
+
+def _canvas_font(font_name: str) -> str:
+    """Font for direct canvas drawing, following the layout typeface."""
+    layout = active_pdf_layout()
+    return layout.map_font(font_name) if layout is not None else font_name
+
+
+# include_header / letterhead gap of the generator being run, so the page
+# templates can give continuation pages the right top margin.
+_doc_context: ContextVar[dict | None] = ContextVar("pdf_doc_context", default=None)
 
 
 def _usable_width(side_subtract_pt: float) -> float:
@@ -79,6 +343,12 @@ def _paragraph_style(name, **kwargs):
     if not layout.style_is_default:
         if isinstance(font_name, str):
             kwargs["fontName"] = layout.map_font(font_name)
+        elif font_name is None and kwargs.get("parent") is not None:
+            inherited = getattr(kwargs["parent"], "fontName", None)
+            if isinstance(inherited, str):
+                mapped = layout.map_font(inherited)
+                if mapped != inherited:
+                    kwargs["fontName"] = mapped
         scale = layout.font_scale
         if scale != 1:
             if isinstance(original_size, (int, float)):
@@ -101,6 +371,7 @@ def _paragraph_style(name, **kwargs):
             kwargs["leading"] = leading * layout.line_factor
         elif isinstance(size, (int, float)):
             kwargs["leading"] = size * 1.2 * layout.line_factor
+    body_realigned = False
     if not layout.align_is_default:
         alignment = kwargs.get("alignment", 0)
         size = original_size if isinstance(original_size, (int, float)) else 10
@@ -108,7 +379,12 @@ def _paragraph_style(name, **kwargs):
             kwargs["alignment"] = _ALIGN_TA[layout.title_align]
         elif alignment == 0 and size < 12 and layout.body_align != "left":
             kwargs["alignment"] = _ALIGN_TA[layout.body_align]
-    return _RLParagraphStyle(name, **kwargs)
+            body_realigned = True
+    style = _RLParagraphStyle(name, **kwargs)
+    if body_realigned:
+        style._kt_body_realigned = True
+        style._kt_orig_alignment = 0
+    return style
 
 
 def _table_style(commands):
@@ -116,9 +392,20 @@ def _table_style(commands):
     needs_font = layout is not None and not layout.style_is_default
     needs_pad = layout is not None and (layout.spacing_factor != 1 or layout.padding_factor != 1)
     needs_align = layout is not None and layout.body_align != "left"
-    if layout is None or not commands or not (needs_font or needs_pad or needs_align):
+    scale = layout.font_scale if needs_font else 1
+    needs_num_align = layout is not None and getattr(layout, "number_align", "right") != "right"
+    if layout is None or not commands or not (needs_font or needs_pad or needs_align or needs_num_align):
         return _RLTableStyle(commands)
     remapped = []
+    if needs_font:
+        # Plain-string cells use the table default (Helvetica 10/12). Set
+        # it first so explicit commands below still win.
+        base_font = layout.map_font("Helvetica")
+        if base_font != "Helvetica":
+            remapped.append(("FONTNAME", (0, 0), (-1, -1), base_font))
+        if scale != 1:
+            remapped.append(("FONTSIZE", (0, 0), (-1, -1), 10 * scale))
+            remapped.append(("LEADING", (0, 0), (-1, -1), 12 * scale))
     for cmd in commands:
         if isinstance(cmd, (list, tuple)) and len(cmd) >= 4:
             op = cmd[0]
@@ -126,6 +413,23 @@ def _table_style(commands):
                 mapped = layout.map_font(cmd[3])
                 if mapped != cmd[3]:
                     cmd = (cmd[0], cmd[1], cmd[2], mapped, *cmd[4:])
+            elif needs_font and scale != 1 and op in ("FONTSIZE", "LEADING") and isinstance(cmd[3], (int, float)):
+                cmd = (cmd[0], cmd[1], cmd[2], cmd[3] * scale, *cmd[4:])
+            elif needs_font and op == "FONT" and len(cmd) >= 4 and isinstance(cmd[3], str):
+                mapped = layout.map_font(cmd[3])
+                rest = list(cmd[4:])
+                if scale != 1 and rest and isinstance(rest[0], (int, float)):
+                    rest[0] = rest[0] * scale
+                    if len(rest) > 1 and isinstance(rest[1], (int, float)):
+                        rest[1] = rest[1] * scale
+                cmd = (cmd[0], cmd[1], cmd[2], mapped, *rest)
+            elif (
+                needs_num_align
+                and op == "ALIGN"
+                and isinstance(cmd[3], str)
+                and cmd[3].upper() == "RIGHT"
+            ):
+                cmd = (cmd[0], cmd[1], cmd[2], _ALIGN_NAME[layout.number_align].upper(), *cmd[4:])
             elif needs_pad and op in ("TOPPADDING", "BOTTOMPADDING") and isinstance(cmd[3], (int, float)):
                 cmd = (cmd[0], cmd[1], cmd[2], cmd[3] * layout.spacing_factor, *cmd[4:])
             elif needs_pad and op in ("LEFTPADDING", "RIGHTPADDING") and isinstance(cmd[3], (int, float)):
@@ -208,6 +512,22 @@ def _patient_mrn_barcode_flowable(
         min_length=_PATIENT_BARCODE_MIN_LENGTH_PT,
     )
 
+_PATIENT_BARCODE_MAX_LENGTH_PT = 160.0
+
+
+def _readable_mrn_barcode(code: str, target_len: float):
+    """MRN strip at least ``target_len`` long, lengthened (up to a cap) until
+    its bars are wide enough to scan. A short info box would otherwise
+    squeeze a long MRN into bars no scanner reads; the box grows instead."""
+    length = float(target_len)
+    while length <= _PATIENT_BARCODE_MAX_LENGTH_PT:
+        drawing = _patient_mrn_barcode_flowable(code, bar_length=length)
+        if drawing is not None:
+            return drawing
+        length += 10.0
+    return None
+
+
 class _PatientInfoWithBarcode(Flowable):
     """Patient demographics + vertical MRN barcode inside one bordered box."""
 
@@ -239,7 +559,7 @@ class _PatientInfoWithBarcode(Flowable):
         else:
             target_len = _PATIENT_BARCODE_MIN_LENGTH_PT
 
-        barcode = _patient_mrn_barcode_flowable(self.mrn, bar_length=target_len)
+        barcode = _readable_mrn_barcode(self.mrn, target_len)
         if barcode is None:
             self._inner = self.info_table
             return self.info_table.wrap(width, availHeight)
@@ -304,7 +624,7 @@ def _append_patient_info_with_optional_barcode(elements, info_table, page_width,
     if not show_barcode or not (mrn or "").strip():
         elements.append(info_table)
         return
-    if _patient_mrn_barcode_flowable(mrn, bar_length=_PATIENT_BARCODE_MIN_LENGTH_PT) is None:
+    if _readable_mrn_barcode(mrn, _PATIENT_BARCODE_MIN_LENGTH_PT) is None:
         elements.append(info_table)
         return
     elements.append(_PatientInfoWithBarcode(info_table, mrn, page_width))
@@ -380,10 +700,19 @@ def _make_page_callback(header_cb=None, watermark=None):
         if watermark:
             _draw_watermark(canvas_obj, doc, watermark)
         if header_cb is not None:
+            layout = active_pdf_layout()
+            dx = layout.offset_x_pt if layout is not None else 0
+            dy = layout.offset_y_pt if layout is not None else 0
+            canvas_obj.saveState()
             try:
+                if dx or dy:
+                    canvas_obj.translate(dx, -dy)
                 header_cb(canvas_obj, doc)
             except Exception:
-                pass
+                import logging
+                logging.getLogger(__name__).exception("PDF page header failed")
+            finally:
+                canvas_obj.restoreState()
     return _cb
 
 
@@ -560,11 +889,11 @@ def _med_timings_display(m: dict) -> str:
 
 def _discharge_running_header(canvas_obj, doc, patient_label: str):
     """Patient name + admission number on every page (top-right)."""
-    if not patient_label:
+    if not patient_label or getattr(doc, "page", 1) <= 1:
         return
     try:
         canvas_obj.saveState()
-        canvas_obj.setFont('Helvetica-Bold', 8)
+        canvas_obj.setFont(_canvas_font('Helvetica-Bold'), 8)
         page_w = doc.pagesize[0] if hasattr(doc, 'pagesize') else A4[0]
         page_h = doc.pagesize[1] if hasattr(doc, 'pagesize') else A4[1]
         canvas_obj.drawRightString(page_w - 30, page_h - 18, patient_label)
@@ -582,7 +911,72 @@ def _finalize(doc, elements, hospital_info, header_cb=None, watermark=None):
     the letterhead instead.
     """
     cb = _make_page_callback(header_cb, watermark)
-    doc.build(elements, onFirstPage=cb, onLaterPages=cb)
+    _build_document(doc, elements, cb)
+
+
+# Top margin on pages 2+ when the letterhead is drawn on page 1 only.
+CONTINUATION_TOP_PT = 28.0
+_FRAME_V_PAD_PT = 6.0
+
+
+def _continuation_top(doc) -> float:
+    """Top margin for pages 2+.
+
+    Generators put the letterhead (or the pre-printed gap) on page 1 as
+    flowables and use topMargin=0, so later pages used to start at the
+    paper edge — over the stationery's letterhead or into the printer's
+    unprintable band.
+    """
+    layout = active_pdf_layout()
+    if layout is not None and layout.continuation_top_pt > 0:
+        return layout.continuation_top_pt
+    top = float(getattr(doc, "topMargin", 0) or 0)
+    if top > 0:
+        return top  # generator already reserves its own top band (e.g. canvas header)
+    ctx = _doc_context.get() or {}
+    if ctx.get("include_header") is False:
+        try:
+            gap = float(ctx.get("letterhead_gap_pt") or 0)
+        except (TypeError, ValueError):
+            gap = 0.0
+        return max(gap, CONTINUATION_TOP_PT)
+    return CONTINUATION_TOP_PT
+
+
+def _build_document(doc, elements, on_page):
+    """SimpleDocTemplate.build with page-aligned frames.
+
+    * No left/right frame padding: tables are sized to page minus margins,
+      so with ReportLab's default 6pt padding every full-width table hung
+      6pt past the rules and paragraphs beside it.
+    * Pages 2+ get a real top margin (see _continuation_top).
+    * The layout's print offset shifts the frames.
+    """
+    if not isinstance(doc, _RLDoc):
+        doc.build(elements, onFirstPage=on_page, onLaterPages=on_page)
+        return
+    doc._calc()
+    layout = active_pdf_layout()
+    dx = layout.offset_x_pt if layout is not None else 0.0
+    dy = layout.offset_y_pt if layout is not None else 0.0
+    first = _RLFrame(
+        doc.leftMargin + dx, doc.bottomMargin - dy, doc.width, doc.height,
+        leftPadding=0, rightPadding=0,
+        topPadding=_FRAME_V_PAD_PT, bottomPadding=_FRAME_V_PAD_PT, id="first",
+    )
+    later_top = _continuation_top(doc)
+    later_h = doc.pagesize[1] - later_top - doc.bottomMargin
+    later = _RLFrame(
+        doc.leftMargin + dx, doc.bottomMargin - dy, doc.width, later_h,
+        leftPadding=0, rightPadding=0,
+        topPadding=0, bottomPadding=_FRAME_V_PAD_PT, id="later",
+    )
+    doc.pageTemplates = []
+    doc.addPageTemplates([
+        _RLPageTemplate(id="First", frames=[first], onPage=on_page, pagesize=doc.pagesize),
+        _RLPageTemplate(id="Later", frames=[later], onPage=on_page, pagesize=doc.pagesize),
+    ])
+    _RLBaseDoc.build(doc, elements)
 
 
 def _escape_pdf_inline(s):
@@ -620,11 +1014,17 @@ def _format_lab_parameter_cell(parameter_name, remarks=''):
     return param_text
 
 
-def _build_lab_results_table(results_list, *, page_width, cell_label, cell_value, cell_abnormal, section_label_style, cell_ref_range=None):
-    """Build a lab results table. Adds METHOD/NOTES columns when any parameter has them."""
+def _build_lab_results_table(results_list, *, page_width, cell_label, cell_value, cell_abnormal, section_label_style, cell_ref_range=None, force_method=None, force_notes=None):
+    """Build a lab results table. Adds METHOD/NOTES columns when any parameter has them.
+
+    ``force_method`` / ``force_notes`` (True/False) override the per-table
+    detection so a combined report can keep one column layout for every
+    test instead of the RESULT column jumping between tables.
+    """
     ref_cell_style = cell_ref_range or cell_value
-    show_method = _lab_results_show_method_column(results_list) and _section_on("lab_report", "method")
-    show_notes = _lab_results_show_notes_column(results_list)
+    has_method = _lab_results_show_method_column(results_list) if force_method is None else bool(force_method)
+    show_method = has_method and _section_on("lab_report", "method")
+    show_notes = _lab_results_show_notes_column(results_list) if force_notes is None else bool(force_notes)
     show_ref = _section_on("lab_report", "reference_range")
 
     if show_method and show_notes:
@@ -759,7 +1159,7 @@ def _build_lab_results_table(results_list, *, page_width, cell_label, cell_value
         table_style_cmds.append(('TOPPADDING', (0, sec_row), (-1, sec_row), 5))
         table_style_cmds.append(('BOTTOMPADDING', (0, sec_row), (-1, sec_row), 5))
 
-    results_table = Table(results_data, colWidths=col_widths)
+    results_table = Table(results_data, colWidths=col_widths, repeatRows=1)
     results_table.setStyle(_table_style(table_style_cmds))
     return results_table
 
@@ -775,8 +1175,22 @@ class PDFService:
 
             def wrapped(*args, **kwargs):
                 layout = kwargs.pop("pdf_layout", None)
-                with use_pdf_layout(layout):
-                    return fn(*args, **kwargs)
+                ctx = {}
+                try:
+                    bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+                    bound.apply_defaults()
+                    if "include_header" in bound.arguments:
+                        ctx["include_header"] = bool(bound.arguments["include_header"])
+                    if "letterhead_gap_pt" in bound.arguments:
+                        ctx["letterhead_gap_pt"] = bound.arguments["letterhead_gap_pt"]
+                except (TypeError, ValueError):
+                    pass
+                token = _doc_context.set(ctx)
+                try:
+                    with use_pdf_layout(layout):
+                        return fn(*args, **kwargs)
+                finally:
+                    _doc_context.reset(token)
 
             return wrapped
         return object.__getattribute__(self, name)
@@ -879,16 +1293,16 @@ class PDFService:
                 if relative.startswith('uploads/'):
                     relative = relative[len('uploads/'):]
                 full_logo_path = os.path.join(uploads_base, relative)
-                has_logo = os.path.exists(full_logo_path)
+                has_logo = os.path.isfile(full_logo_path)
 
-            hospital_name = hospital_info.get('name', 'HOSPITAL').upper()
-            hospital_subname = hospital_info.get('hospital_subname', '')
-            address = hospital_info.get('address', '')
+            hospital_name = _esc(str(hospital_info.get('name') or 'HOSPITAL').upper(), newlines=False)
+            hospital_subname = _esc(hospital_info.get('hospital_subname'))
+            address = _esc(hospital_info.get('address'))
             contact_parts = []
             if hospital_info.get('email'):
-                contact_parts.append(f"Email: {hospital_info['email']}")
+                contact_parts.append(f"Email: {_esc(hospital_info['email'])}")
             if hospital_info.get('phone'):
-                contact_parts.append(f"Phone: {hospital_info['phone']}")
+                contact_parts.append(f"Phone: {_esc(hospital_info['phone'])}")
 
             header_text_elems = [Paragraph(hospital_name, title_style)]
             if hospital_subname:
@@ -901,13 +1315,13 @@ class PDFService:
             if has_logo:
                 try:
                     logo_img = Image(full_logo_path, width=60, height=60)
-                    logo_img.hAlign = 'CENTER'
                     header_table = Table(
                         [[logo_img, header_text_elems]],
                         colWidths=[75, page_width - 75],
                     )
                     header_table.setStyle(_table_style([
                         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                        ('ALIGN', (0, 0), (0, 0), 'CENTER'),
                         ('LEFTPADDING', (0, 0), (-1, -1), 0),
                         ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                         ('TOPPADDING', (0, 0), (-1, -1), 0),
@@ -927,7 +1341,7 @@ class PDFService:
             elements.append(_spacer(1, letterhead_gap_pt))
 
         elements.append(_spacer(1, 4))
-        bill_subtype = (bill_data.get('bill_subtype') or 'final').upper()
+        bill_subtype = _esc(str(bill_data.get('bill_subtype') or 'final').upper(), newlines=False)
         elements.append(Paragraph(f"INPATIENT BILL — {bill_subtype}", receipt_title_style))
         elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         elements.append(_spacer(1, 6))
@@ -951,12 +1365,19 @@ class PDFService:
             lv('Phone', p.get('phone', ''))
             if _section_on("bill", "phone") else Paragraph('', cell_value)
         )
+        # Street address (patient.address) followed by village / mandal /
+        # district, skipping parts already contained in the street line.
+        _addr_parts = []
+        for _part in [str(p.get('address') or '').strip()] + [
+                s.strip() for s in _patient_address_line(bill_data).split(',')]:
+            if _part and not any(_part.lower() in x.lower() for x in _addr_parts):
+                _addr_parts.append(_part)
         address_cell = (
-            lv('Address', _patient_address_line(bill_data))
+            lv('Address', _esc(', '.join(_addr_parts)))
             if _section_on("bill", "address") else Paragraph('', cell_value)
         )
         info_data = [
-            [lv('Name', p.get('name', '')),                 lv('Bill No',    bill_data.get('bill_number', ''))],
+            [lv('Name', _esc(p.get('name'))),               lv('Bill No',    _esc(bill_data.get('bill_number')))],
             [lv('Age / Gender', age_sex),                   lv('Bill Date',  bill_date_str)],
             [phone_cell,                                    address_cell],
             [lv('MRN',   p.get('mrn', '')),
@@ -983,12 +1404,14 @@ class PDFService:
         # ============================================================
         # ADMISSION INFO BOX (inpatient-specific)
         # ============================================================
-        ward_room_bed = ' / '.join(filter(None, [
-            a.get('ward'), a.get('room_number'), a.get('bed_label')
-        ])) or '—'
-        doctors_line = ' / '.join(filter(None, [
-            a.get('admitting_doctor'), a.get('attending_doctor')
-        ])) or '—'
+        ward_room_bed = _esc(' / '.join(
+            str(v).strip() for v in (a.get('ward'), a.get('room_number'), a.get('bed_label'))
+            if v is not None and str(v).strip()
+        )) or '—'
+        doctors_line = _esc(' / '.join(
+            str(v).strip() for v in (a.get('admitting_doctor'), a.get('attending_doctor'))
+            if v is not None and str(v).strip()
+        )) or '—'
 
         adm_data = [
             [lv('Admission No', a.get('admission_number', '')),
@@ -1035,21 +1458,20 @@ class PDFService:
         items = bill_data.get('items') or []
         for idx, it in enumerate(items, start=1):
             rate_val = it.get('rate')
-            try:
-                rate_str = f"{float(rate_val):,.2f}" if rate_val not in (None, "") else "—"
-            except (TypeError, ValueError):
-                rate_str = "—"
+            rate_num = _num(rate_val, None)
+            rate_str = _money(rate_num) if rate_num is not None else "—"
+            qty_val = it.get('qty')
             items_data.append([
                 Paragraph(str(idx), cell_value),
-                Paragraph(it.get('description', ''), cell_value),
-                Paragraph(str(it.get('qty', '')) or '—',
+                Paragraph(_esc(it.get('description')), cell_value),
+                Paragraph(_esc(qty_val) or '—',
                     _paragraph_style('Qc', parent=cell_value, alignment=1)),
                 Paragraph(
                     rate_str,
                     _paragraph_style('Rr', parent=cell_value, alignment=2),
                 ),
                 Paragraph(
-                    f"{float(it.get('amount') or 0):,.2f}",
+                    _money(it.get('amount')),
                     _paragraph_style('Ra', parent=cell_value, alignment=2),
                 ),
             ])
@@ -1063,7 +1485,7 @@ class PDFService:
                 Paragraph('0.00',
                     _paragraph_style('Ra', parent=cell_value, alignment=2)),
             ])
-        items_table = Table(items_data, colWidths=[sno_w, desc_w, qty_w, rate_w, amt_w])
+        items_table = Table(items_data, colWidths=[sno_w, desc_w, qty_w, rate_w, amt_w], repeatRows=1)
         items_table.setStyle(_table_style([
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
             ('TOPPADDING', (0, 0), (-1, -1), 4),
@@ -1097,16 +1519,16 @@ class PDFService:
             ]
             dep_rows = [dep_header]
             for idx, d in enumerate(deposits, start=1):
-                amt = float(d.get('amount') or 0)
+                amt = _num(d.get('amount'))
                 is_refund = (d.get('deposit_type') == 'refund') or amt < 0
-                amt_str = f"({abs(amt):,.2f})" if is_refund else f"{amt:,.2f}"
+                amt_str = f"({_money(abs(amt))})" if is_refund else _money(amt)
                 dep_rows.append([
                     Paragraph(str(idx), cell_value),
-                    Paragraph(d.get('deposit_number') or '—', cell_value),
-                    Paragraph(d.get('date') or '—', cell_value),
-                    Paragraph(str(d.get('deposit_type') or 'initial').replace('_', ' ').title(), cell_value),
-                    Paragraph(str(d.get('method') or '—').title(), cell_value),
-                    Paragraph(d.get('reference') or '—', cell_value),
+                    Paragraph(_esc(d.get('deposit_number')) or '—', cell_value),
+                    Paragraph(_esc(d.get('date')) or '—', cell_value),
+                    Paragraph(_esc(str(d.get('deposit_type') or 'initial').replace('_', ' ').title()), cell_value),
+                    Paragraph(_esc(str(d.get('method') or '—').title()), cell_value),
+                    Paragraph(_esc(d.get('reference')) or '—', cell_value),
                     Paragraph(amt_str,
                         _paragraph_style('R', parent=cell_value, alignment=2)),
                 ])
@@ -1134,15 +1556,17 @@ class PDFService:
         # ============================================================
         # PAYMENT SUMMARY — same column geometry as OPD
         # ============================================================
-        subtotal = float(bill_data.get('subtotal') or 0)
-        discount = float(bill_data.get('discount') or 0)
-        tax = float(bill_data.get('tax') or 0)
-        total = float(bill_data.get('total') or (subtotal - discount + tax))
-        deposits_total = float(bill_data.get('deposits_total') or 0)
-        payer_share = float(bill_data.get('payer_share') or 0)
-        balance = float(bill_data.get('balance_due')
-                        if bill_data.get('balance_due') is not None
-                        else (total - payer_share - deposits_total))
+        subtotal = _num(bill_data.get('subtotal'))
+        discount = _num(bill_data.get('discount'))
+        tax = _num(bill_data.get('tax'))
+        total = _num(bill_data.get('total'), None)
+        if not total:
+            total = subtotal - discount + tax
+        deposits_total = _num(bill_data.get('deposits_total'))
+        payer_share = _num(bill_data.get('payer_share'))
+        balance = _num(bill_data.get('balance_due'), None)
+        if balance is None:
+            balance = total - payer_share - deposits_total
 
         summary_label_w = page_width - qty_w - amt_w
         # When neither a discount nor a tax row is shown, the Sub Total + Total
@@ -1213,44 +1637,10 @@ class PDFService:
         elements.append(_spacer(1, 4))
 
         # ============================================================
-        # Amount in words — uses the balance the patient sees
+        # Amount in words — spells the bill total (not the balance)
         # ============================================================
-        def amount_to_words(amount):
-            try:
-                ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven',
-                        'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen',
-                        'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
-                tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty',
-                        'Sixty', 'Seventy', 'Eighty', 'Ninety']
-                num = int(amount)
-                if num == 0:
-                    return "Zero"
-                def two_digits(n):
-                    if n < 20: return ones[n]
-                    return tens[n // 10] + (' ' + ones[n % 10] if n % 10 else '')
-                def three_digits(n):
-                    if n >= 100:
-                        return ones[n // 100] + ' Hundred' + (
-                            ' and ' + two_digits(n % 100) if n % 100 else '')
-                    return two_digits(n)
-                parts = []
-                if num >= 10000000:
-                    parts.append(two_digits(num // 10000000) + ' Crore')
-                    num %= 10000000
-                if num >= 100000:
-                    parts.append(two_digits(num // 100000) + ' Lakh')
-                    num %= 100000
-                if num >= 1000:
-                    parts.append(two_digits(num // 1000) + ' Thousand')
-                    num %= 1000
-                if num > 0:
-                    parts.append(three_digits(num))
-                return ' '.join(parts) + ' Only'
-            except Exception:
-                return str(amount)
-
         if _section_on("bill", "amount_in_words"):
-            words_text = f"Rupees {amount_to_words(total)}"
+            words_text = _amount_in_words(total)
             words_data = [[lv('In words', words_text)]]
             words_table = Table(words_data, colWidths=[page_width])
             words_table.setStyle(_table_style([
@@ -1357,16 +1747,16 @@ class PDFService:
                 if relative.startswith('uploads/'):
                     relative = relative[len('uploads/'):]
                 full_logo_path = os.path.join(uploads_base, relative)
-                has_logo = os.path.exists(full_logo_path)
+                has_logo = os.path.isfile(full_logo_path)
 
-            hospital_name = hospital_info.get('name', 'HOSPITAL').upper()
-            hospital_subname = hospital_info.get('hospital_subname', '')
-            address = hospital_info.get('address', '')
+            hospital_name = _esc(str(hospital_info.get('name') or 'HOSPITAL').upper(), newlines=False)
+            hospital_subname = _esc(hospital_info.get('hospital_subname'))
+            address = _esc(hospital_info.get('address'))
             contact_parts = []
             if hospital_info.get('email'):
-                contact_parts.append(f"Email: {hospital_info['email']}")
+                contact_parts.append(f"Email: {_esc(hospital_info['email'])}")
             if hospital_info.get('phone'):
-                contact_parts.append(f"Phone: {hospital_info['phone']}")
+                contact_parts.append(f"Phone: {_esc(hospital_info['phone'])}")
 
             header_text_elems = [Paragraph(hospital_name, title_style)]
             if hospital_subname:
@@ -1379,10 +1769,10 @@ class PDFService:
             if has_logo:
                 try:
                     logo_img = Image(full_logo_path, width=60, height=60)
-                    logo_img.hAlign = 'CENTER'
                     header_table = Table([[logo_img, header_text_elems]], colWidths=[75, page_width - 75])
                     header_table.setStyle(_table_style([
                         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                        ('ALIGN', (0, 0), (0, 0), 'CENTER'),
                         ('LEFTPADDING', (0, 0), (-1, -1), 0),
                         ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                         ('TOPPADDING', (0, 0), (-1, -1), 0),
@@ -1504,14 +1894,13 @@ class PDFService:
         for idx, item in enumerate(bill_data.get('items', []), 1):
             row = [
                 Paragraph(str(idx), cell_value),
-                Paragraph(item.get('item_name', ''), cell_value),
+                Paragraph(_esc(item.get('item_name')), cell_value),
             ]
             if show_qty:
-                qty = item.get('quantity')
-                row.append(Paragraph('' if qty in (None, '') else str(qty), cell_value))
+                row.append(Paragraph(_esc(item.get('quantity')), cell_value))
             if show_item_code:
-                row.append(Paragraph(item.get('item_code', ''), cell_value))
-            row.append(Paragraph(f"{item.get('total_price', 0):.2f}", cell_value))
+                row.append(Paragraph(_esc(item.get('item_code')), cell_value))
+            row.append(Paragraph(_money(item.get('total_price'), grouping=False), cell_value))
             items_data.append(row)
 
         item_widths = [sno_w, desc_w]
@@ -1520,7 +1909,7 @@ class PDFService:
         if show_item_code:
             item_widths.append(code_w)
         item_widths.append(rate_w)
-        items_table = Table(items_data, colWidths=item_widths)
+        items_table = Table(items_data, colWidths=item_widths, repeatRows=1)
         items_table.setStyle(_table_style([
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
             ('TOPPADDING', (0, 0), (-1, -1), 4),
@@ -1529,6 +1918,8 @@ class PDFService:
             ('RIGHTPADDING', (0, 0), (-1, -1), 6),
             ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
             ('LINEBELOW', (0, 0), (-1, 0), 1, colors.black),
+            # Rate is the last column; line it up with the summary amounts below.
+            ('ALIGN', (-1, 0), (-1, -1), 'RIGHT'),
         ]))
         elements.append(items_table)
         elements.append(_spacer(1, 6))
@@ -1536,59 +1927,20 @@ class PDFService:
         # ============================================================
         # PAYMENT SUMMARY TABLE
         # ============================================================
-        total_amt = bill_data.get('subtotal', 0)
-        discount = bill_data.get('discount_amount', 0)
-        tax_amt = bill_data.get('tax_amount', 0)
-        paid_amt = bill_data.get('amount_paid', 0)
-        balance = bill_data.get('balance_due', 0)
+        # Callers may send None or numeric strings; normalise to floats once.
+        total_amt = _num(bill_data.get('subtotal'))
+        discount = _num(bill_data.get('discount_amount'))
+        tax_amt = _num(bill_data.get('tax_amount'))
+        paid_amt = _num(bill_data.get('amount_paid'))
+        balance = _num(bill_data.get('balance_due'))
         # Net (post-discount, post-tax) bill amount — used for the amount-in-words
         # line so an unpaid bill still reads the actual sum due, not "Zero".
-        net_total = bill_data.get('total_amount')
+        net_total = _num(bill_data.get('total_amount'), None)
         if net_total is None:
-            net_total = round((total_amt or 0) + (tax_amt or 0) - (discount or 0), 2)
+            net_total = round(total_amt + tax_amt - discount, 2)
         # Some callers (e.g. procedure / unpaid receipts) don't want the
         # Paid/Balance lines on the printed bill at all.
         hide_payment_summary = bool(bill_data.get('hide_payment_summary'))
-
-        # Convert amount to words
-        def amount_to_words(amount):
-            try:
-                ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven',
-                        'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen',
-                        'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
-                tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty',
-                        'Sixty', 'Seventy', 'Eighty', 'Ninety']
-
-                num = int(amount)
-                if num == 0:
-                    return "Zero"
-
-                def two_digits(n):
-                    if n < 20:
-                        return ones[n]
-                    return tens[n // 10] + (' ' + ones[n % 10] if n % 10 else '')
-
-                def three_digits(n):
-                    if n >= 100:
-                        return ones[n // 100] + ' Hundred' + (' and ' + two_digits(n % 100) if n % 100 else '')
-                    return two_digits(n)
-
-                parts = []
-                if num >= 10000000:
-                    parts.append(two_digits(num // 10000000) + ' Crore')
-                    num %= 10000000
-                if num >= 100000:
-                    parts.append(two_digits(num // 100000) + ' Lakh')
-                    num %= 100000
-                if num >= 1000:
-                    parts.append(two_digits(num // 1000) + ' Thousand')
-                    num %= 1000
-                if num > 0:
-                    parts.append(three_digits(num))
-
-                return ' '.join(parts) + ' Only'
-            except Exception:
-                return str(amount)
 
         # Summary right-aligned under Rate column
         summary_label_w = page_width - code_w - rate_w
@@ -1690,7 +2042,7 @@ class PDFService:
         # Amount in words — use the net total so an unpaid bill still reads
         # the actual sum due (paid_amt would be 0 for a fresh procedure bill).
         if _section_on("bill", "amount_in_words"):
-            words_text = f"Rupees {amount_to_words(net_total)}"
+            words_text = _amount_in_words(net_total)
             words_data = [[lv('In words', words_text)]]
             words_table = Table(words_data, colWidths=[page_width])
             words_table.setStyle(_table_style([
@@ -1702,17 +2054,14 @@ class PDFService:
             elements.append(words_table)
             elements.append(_spacer(1, 4))
 
-        # Notes (free-text on the bill — surfaced for procedure bills etc.)
-        notes_text = (bill_data.get('notes') or '').strip()
+        # Notes (free-text on the bill — surfaced for procedure bills etc.).
+        # A plain Paragraph (not a one-cell table) so long notes split
+        # across pages.
+        notes_text = _esc(bill_data.get('notes'))
         if notes_text:
-            notes_table = Table([[lv('Notes', notes_text)]], colWidths=[page_width])
-            notes_table.setStyle(_table_style([
-                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-                ('TOPPADDING', (0, 0), (-1, -1), 3),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-                ('LEFTPADDING', (0, 0), (-1, -1), 6),
-            ]))
-            elements.append(notes_table)
+            notes_style = _paragraph_style('BillNotes', parent=cell_value,
+                leftIndent=6, rightIndent=6, spaceBefore=3, spaceAfter=3)
+            elements.append(Paragraph(f"<b>Notes</b> :  {notes_text}", notes_style))
             elements.append(_spacer(1, 4))
         elements.append(_spacer(1, 4))
 
@@ -1842,7 +2191,15 @@ class PDFService:
             return Paragraph(f"<b>{text}</b>", cell_lbl)
 
         def val(text):
-            return Paragraph(str(text) if text else '', cell_val)
+            return Paragraph(_esc(text), cell_val)
+
+        # Free-text blocks (diagnosis, instructions) are emitted as plain
+        # indented Paragraphs rather than one-cell tables so very long text
+        # can split across pages.
+        block_style = _paragraph_style('RxBlock', parent=cell_val,
+            leftIndent=8, rightIndent=8, spaceBefore=4, spaceAfter=4)
+        block_hdr = _paragraph_style('RxBlockHdr', parent=section_hdr,
+            leftIndent=8, spaceBefore=4, spaceAfter=4, keepWithNext=1)
 
         # --- Parse dates (local wall clock; convert aware/Z ISO) ---
         rx_date = _fmt_bill_date(prescription_data.get('prescription_date'), empty="") or _fmt_bill_date(system_now())
@@ -1851,13 +2208,13 @@ class PDFService:
         # HEADER — Logo (left) + Hospital Name + Address (center)
         # ============================================================
         if include_header:
-            hospital_name = hospital_info.get('name', 'HOSPITAL').upper()
-            address = hospital_info.get('address', '')
+            hospital_name = _esc(str(hospital_info.get('name') or 'HOSPITAL').upper(), newlines=False)
+            address = _esc(hospital_info.get('address'))
             contact_parts = []
             if hospital_info.get('phone'):
-                contact_parts.append(f"Tel: {hospital_info['phone']}")
+                contact_parts.append(f"Tel: {_esc(hospital_info['phone'])}")
             if hospital_info.get('email'):
-                contact_parts.append(f"Email: {hospital_info['email']}")
+                contact_parts.append(f"Email: {_esc(hospital_info['email'])}")
             contact_line = " | ".join(contact_parts)
 
             # Try to load hospital logo
@@ -1870,7 +2227,7 @@ class PDFService:
                 if relative.startswith('uploads/'):
                     relative = relative[len('uploads/'):]
                 full_logo_path = os.path.join(uploads_base, relative)
-                has_logo = os.path.exists(full_logo_path)
+                has_logo = os.path.isfile(full_logo_path)
 
             header_text_elems = [Paragraph(hospital_name, title_style)]
             if address:
@@ -1881,13 +2238,13 @@ class PDFService:
             if has_logo:
                 try:
                     logo_img = Image(full_logo_path, width=65, height=65)
-                    logo_img.hAlign = 'CENTER'
                     header_table = Table(
                         [[logo_img, header_text_elems]],
                         colWidths=[80, page_width - 80]
                     )
                     header_table.setStyle(_table_style([
                         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                        ('ALIGN', (0, 0), (0, 0), 'CENTER'),
                         ('LEFTPADDING', (0, 0), (-1, -1), 0),
                         ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                         ('TOPPADDING', (0, 0), (-1, -1), 0),
@@ -1909,16 +2266,16 @@ class PDFService:
         # ============================================================
         # PATIENT + DOCTOR INFO — bordered box (like lab report)
         # ============================================================
-        doctor_name = prescription_data.get('doctor_name', '')
-        doctor_spec = prescription_data.get('doctor_specialization', '')
-        doctor_reg = prescription_data.get('doctor_registration_number', '')
-        prescription_number = prescription_data.get('prescription_number', '')
-        patient_name = prescription_data.get('patient_name', '')
+        doctor_name = _esc(prescription_data.get('doctor_name'), newlines=False)
+        doctor_spec = _esc(prescription_data.get('doctor_specialization'), newlines=False)
+        doctor_reg = _esc(prescription_data.get('doctor_registration_number'), newlines=False)
+        prescription_number = _esc(prescription_data.get('prescription_number'), newlines=False)
+        patient_name = _esc(prescription_data.get('patient_name'), newlines=False)
         patient_age = prescription_data.get('patient_age', '')
-        patient_gender = prescription_data.get('patient_gender', '')
-        patient_blood_group = prescription_data.get('patient_blood_group', '')
-        patient_phone = prescription_data.get('patient_phone', '')
-        patient_id = prescription_data.get('mrn', '')
+        patient_gender = prescription_data.get('patient_gender') or ''
+        patient_blood_group = _esc(prescription_data.get('patient_blood_group'), newlines=False)
+        patient_phone = _esc(prescription_data.get('patient_phone'), newlines=False)
+        patient_id = _esc(prescription_data.get('mrn'), newlines=False)
 
         age_sex = _age_gender_str(prescription_data, gender=patient_gender)
 
@@ -1958,7 +2315,7 @@ class PDFService:
             info_data.append([Paragraph(f"<b>Address</b> :  {_rx_addr}", cell_val), ''])
             info_style.append(('SPAN', (0, _addr_row_idx), (1, _addr_row_idx)))
 
-        referred_by = (prescription_data.get('referred_by') or '').strip()
+        referred_by = _esc(prescription_data.get('referred_by')).strip()
         if referred_by and _section_on("prescription", "referral"):
             _ref_row_idx = len(info_data)
             info_data.append([Paragraph(f"<b>Referred By</b> :  {referred_by}", cell_val), ''])
@@ -1991,38 +2348,28 @@ class PDFService:
         # ============================================================
         # DIAGNOSIS — full-width section (filled prescriptions only)
         # ============================================================
-        diagnosis_text = prescription_data.get('diagnosis', '')
-        consultation = prescription_data.get('consultation')
-        appointment_reason = prescription_data.get('appointment_reason', '')
+        diagnosis_text = _esc(prescription_data.get('diagnosis'))
+        consultation = prescription_data.get('consultation') or {}
+        appointment_reason = _esc(prescription_data.get('appointment_reason'))
 
         if not blank_mode and _section_on("prescription", "diagnosis"):
             diag_content = []
             if appointment_reason:
-                diag_content.append(Paragraph(f"Appointment Reason: {appointment_reason}", cell_val))
+                diag_content.append(Paragraph(f"Appointment Reason: {appointment_reason}", block_style))
             if diagnosis_text:
-                diag_content.append(Paragraph(diagnosis_text, cell_val))
-            if consultation:
-                if consultation.get('chief_complaint'):
-                    diag_content.append(Paragraph(f"Chief Complaint: {consultation['chief_complaint']}", cell_val))
-                if consultation.get('examination_findings'):
-                    diag_content.append(Paragraph(f"Examination: {consultation['examination_findings']}", cell_val))
+                diag_content.append(Paragraph(diagnosis_text, block_style))
+            chief_complaint = _esc(consultation.get('chief_complaint'))
+            if chief_complaint:
+                diag_content.append(Paragraph(f"Chief Complaint: {chief_complaint}", block_style))
+            examination = _esc(consultation.get('examination_findings'))
+            if examination:
+                diag_content.append(Paragraph(f"Examination: {examination}", block_style))
 
             if not diag_content:
-                diag_content.append(Paragraph('', cell_val))
+                diag_content.append(Paragraph('', block_style))
 
-            diag_rows = [
-                [Paragraph('<b>Diagnosis</b>', section_hdr)],
-            ] + [[c] for c in diag_content]
-
-            diag_table = Table(diag_rows, colWidths=[page_width])
-            diag_table.setStyle(_table_style([
-                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-                ('TOPPADDING', (0, 0), (-1, -1), 4),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-                ('LEFTPADDING', (0, 0), (-1, -1), 8),
-                ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-            ]))
-            elements.append(diag_table)
+            elements.append(Paragraph('<b>Diagnosis</b>', block_hdr))
+            elements.extend(diag_content)
             elements.append(_spacer(1, 10))
 
         # ============================================================
@@ -2087,11 +2434,13 @@ class PDFService:
         if vitals_layout == "show" and vitals_position in ("left", "right"):
             vitals_rows = [[Paragraph('<b><u>Vitals</u></b>', cell_lbl), '']]
             entries = _collect_vital_entries()
-            if entries is None:
+            if not entries:
                 vitals_rows.append([Paragraph('No vitals recorded', cell_val_sm), ''])
+                no_vitals_row = len(vitals_rows) - 1
             else:
+                no_vitals_row = None
                 for label, formatted, unit_hint in entries:
-                    side_label = 'Blood\nPressure' if label == 'Blood Pressure' else label
+                    side_label = 'Blood<br/>Pressure' if label == 'Blood Pressure' else label
                     if formatted:
                         vitals_rows.append([lbl(side_label), val(formatted)])
                     else:
@@ -2112,6 +2461,8 @@ class PDFService:
                 ('RIGHTPADDING', (0, 0), (-1, -1), 2),
                 ('SPAN', (0, 0), (1, 0)),
             ]
+            if no_vitals_row is not None:
+                vitals_style.append(('SPAN', (0, no_vitals_row), (1, no_vitals_row)))
             if blank_mode:
                 vitals_style.extend([
                     ('TOPPADDING', (0, 1), (-1, -1), 6),
@@ -2125,7 +2476,7 @@ class PDFService:
         if vitals_layout == "show" and vitals_position == "top":
             entries = _collect_vital_entries()
             title_cell = Paragraph('<b><u>Vitals</u></b>', cell_lbl)
-            if entries is None:
+            if not entries:
                 top_vitals_table = Table(
                     [[title_cell, Paragraph('No vitals recorded', cell_val_sm)]],
                     colWidths=[page_width * 0.12, page_width * 0.88],
@@ -2141,7 +2492,9 @@ class PDFService:
             else:
                 # Pack vitals into rows of up to 4 cells (label above value).
                 per_row = min(4, max(1, len(entries)))
-                cell_w = page_width / per_row
+                # The grid sits in the outer box cell, which has 2pt of
+                # padding on each side.
+                cell_w = (page_width - 4) / per_row
                 grid_rows = []
                 for i in range(0, len(entries), per_row):
                     chunk = entries[i:i + per_row]
@@ -2204,9 +2557,9 @@ class PDFService:
             header = '<b><u>Tests Done</u></b>'
             lab_rows.append([Paragraph(header, cell_lbl), ''])
             for t in lab_tests:
-                status_text = (t.get('status', '') or '').capitalize()
+                status_text = _esc(str(t.get('status') or '').capitalize())
                 lab_rows.append([
-                    Paragraph(f"&bull; {t.get('test_name', '')}", cell_val_sm),
+                    Paragraph(f"&bull; {_esc(t.get('test_name'))}", cell_val_sm),
                     Paragraph(status_text, cell_val_sm),
                 ])
         elif blank_mode and vitals_layout != "remove":
@@ -2216,13 +2569,14 @@ class PDFService:
         lab_col_width = (
             vitals_side_width if labs_in_side_column else page_width
         )
-        lab_tests_table = None
-        if lab_rows:
-            lab_tests_table = Table(
+
+        def _make_lab_table(width):
+            table = Table(
                 lab_rows,
-                colWidths=[lab_col_width * 0.65, lab_col_width * 0.35],
+                colWidths=[width * 0.65, width * 0.35],
+                repeatRows=1,
             )
-            lab_tests_table.setStyle(_table_style([
+            table.setStyle(_table_style([
                 ('VALIGN', (0, 0), (-1, -1), 'TOP'),
                 ('TOPPADDING', (0, 0), (-1, -1), 2),
                 ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
@@ -2230,6 +2584,9 @@ class PDFService:
                 ('RIGHTPADDING', (0, 0), (-1, -1), 2),
                 ('SPAN', (0, 0), (1, 0)),
             ]))
+            return table
+
+        lab_tests_table = _make_lab_table(lab_col_width) if lab_rows else None
 
         side_col_parts = []
         full_width_labs = None
@@ -2266,12 +2623,6 @@ class PDFService:
             'with_food': 'With food', 'on_empty_stomach': 'Empty stomach', 'anytime': 'Anytime'
         }
 
-        sno_w = meds_width * 0.07
-        name_w = meds_width * 0.31
-        dosage_w = meds_width * 0.22
-        freq_w = meds_width * 0.22
-        dur_w = meds_width * 0.18
-
         med_header = [
             Paragraph('<b>No</b>', cell_lbl),
             Paragraph('<b>Medicine Name</b>', cell_lbl),
@@ -2284,72 +2635,64 @@ class PDFService:
         if blank_mode:
             pass
         else:
-            for idx, item in enumerate(prescription_data.get('items', []), 1):
-                freq = item.get('frequency_schedule', '1-0-0')
-                food = food_timing_map.get(item.get('food_timing', 'after_food'), 'After food')
-                freq_text = f"{frequency_schedule_label(freq)}\n{food}"
+            for idx, item in enumerate(prescription_data.get('items') or [], 1):
+                freq = item.get('frequency_schedule') or '1-0-0'
+                food = food_timing_map.get(item.get('food_timing') or 'after_food', 'After food')
+                freq_text = f"{_esc(frequency_schedule_label(freq))}<br/>{food}"
 
-                name_html = f"<b>{item.get('medicine_name', '')}</b>"
-                note = (item.get('instructions') or '').strip()
+                name_html = f"<b>{_esc(item.get('medicine_name'))}</b>"
+                note = str(item.get('instructions') or '').strip()
                 if (
                     note
                     and note.lower() != "as directed"
                     and _section_on("prescription", "medicine_notes")
                 ):
-                    safe_note = note.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                    name_html += f"<br/><font size='7'>{safe_note}</font>"
+                    name_html += f"<br/><font size='7'>{_esc(note)}</font>"
                 med_data.append([
                     Paragraph(str(idx), cell_val),
                     Paragraph(name_html, cell_val),
-                    Paragraph(item.get('dosage', 'As directed'), cell_val_sm),
+                    Paragraph(_esc(item.get('dosage'), empty='As directed'), cell_val_sm),
                     Paragraph(freq_text, cell_val_sm),
-                    Paragraph(item.get('duration', '—'), cell_val),
+                    Paragraph(_esc(item.get('duration'), empty='—'), cell_val),
                 ])
 
-        meds_header_row = [[Paragraph('<b>Medicines</b>', section_hdr)]]
-        meds_title_table = Table(meds_header_row, colWidths=[meds_width])
-        meds_title_table.setStyle(_table_style([
-            ('LEFTPADDING', (0, 0), (-1, -1), 8),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
-        ]))
-
-        med_table = Table(med_data, colWidths=[sno_w, name_w, dosage_w, freq_w, dur_w])
-        med_table.setStyle(_table_style([
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('TOPPADDING', (0, 0), (-1, -1), 4),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-            ('LEFTPADDING', (0, 0), (-1, -1), 8),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 4),
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#F0F0F0')),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('ALIGN', (0, 0), (0, -1), 'CENTER'),
-            ('LINEBELOW', (0, 0), (-1, 0), 1, border_color),
-        ]))
-
-        meds_combined = []
-        if _section_on("prescription", "medicines"):
-            meds_combined = [[meds_title_table], [med_table]]
-        if blank_mode and _section_on("prescription", "diagnosis"):
-            diag_right_rows = [[Paragraph('<b>Diagnosis</b>', section_hdr)]]
-            diag_right_table = Table(diag_right_rows, colWidths=[meds_width])
-            diag_right_table.setStyle(_table_style([
-                ('LEFTPADDING', (0, 0), (-1, -1), 8),
-                ('TOPPADDING', (0, 0), (-1, -1), 2),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
-            ]))
-            meds_combined.append([_spacer(1, 8)])
-            meds_combined.append([diag_right_table])
-
-        if meds_combined:
-            meds_wrapper = Table(meds_combined, colWidths=[meds_width])
-            meds_wrapper.setStyle(_table_style([
-                ('LEFTPADDING', (0, 0), (-1, -1), 0),
-                ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-                ('TOPPADDING', (0, 0), (-1, -1), 0),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
-            ]))
-        else:
-            meds_wrapper = _spacer(max(meds_width, 1), 1)
+        def _make_meds_parts(width):
+            """Medicines title + table (+ blank-slip diagnosis) at `width`."""
+            parts = []
+            if _section_on("prescription", "medicines"):
+                title = Table([[Paragraph('<b>Medicines</b>', section_hdr)]], colWidths=[width])
+                title.setStyle(_table_style([
+                    ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+                ]))
+                # Keep the title on the same page as the first medicine rows.
+                title.keepWithNext = 1
+                table = Table(
+                    med_data,
+                    colWidths=[width * 0.07, width * 0.31, width * 0.22, width * 0.22, width * 0.18],
+                    repeatRows=1,
+                )
+                table.setStyle(_table_style([
+                    ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                    ('TOPPADDING', (0, 0), (-1, -1), 4),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+                    ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#F0F0F0')),
+                    ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                    ('ALIGN', (0, 0), (0, -1), 'CENTER'),
+                    ('LINEBELOW', (0, 0), (-1, 0), 1, border_color),
+                ]))
+                parts += [title, table]
+            if blank_mode and _section_on("prescription", "diagnosis"):
+                diag_right_table = Table([[Paragraph('<b>Diagnosis</b>', section_hdr)]], colWidths=[width])
+                diag_right_table.setStyle(_table_style([
+                    ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                    ('TOPPADDING', (0, 0), (-1, -1), 2),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+                ]))
+                parts += [_spacer(1, 8), diag_right_table]
+            return parts
 
         # --- Assemble by position ---
         if top_vitals_table is not None:
@@ -2362,7 +2705,19 @@ class PDFService:
             elements.append(full_width_labs)
             elements.append(_spacer(1, 8))
 
+        stacked = not has_side_column
         if has_side_column:
+            meds_parts = _make_meds_parts(meds_width)
+            if meds_parts:
+                meds_wrapper = Table([[p] for p in meds_parts], colWidths=[meds_width])
+                meds_wrapper.setStyle(_table_style([
+                    ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                    ('TOPPADDING', (0, 0), (-1, -1), 0),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+                ]))
+            else:
+                meds_wrapper = _spacer(max(meds_width, 1), 1)
             if vitals_position == "right":
                 row = [meds_wrapper, side_col_wrapper]
                 widths = [meds_width + gap, vitals_side_width]
@@ -2382,9 +2737,24 @@ class PDFService:
             if vitals_layout == "show":
                 layout_style.append(divider)
             layout_table.setStyle(_table_style(layout_style))
-            elements.append(layout_table)
-        else:
-            elements.append(meds_wrapper)
+            # The side-by-side row is one table row and cannot split. When
+            # it is taller than a page (long medicine / lab lists) fall back
+            # to the stacked layout, whose tables split row by row.
+            _page_h = doc.pagesize[1] - doc.bottomMargin
+            _max_h = min(_page_h - doc.topMargin, _page_h - _continuation_top(doc)) - 24
+            if layout_table.wrap(page_width, _max_h)[1] > _max_h:
+                stacked = True
+            else:
+                elements.append(layout_table)
+        if stacked:
+            if has_side_column and vitals_table is not None:
+                vitals_table.hAlign = 'LEFT'
+                elements.append(vitals_table)
+                elements.append(_spacer(1, 8))
+            if has_side_column and lab_rows and vitals_layout == "show":
+                elements.append(_make_lab_table(page_width))
+                elements.append(_spacer(1, 8))
+            elements.extend(_make_meds_parts(page_width))
 
         if full_width_labs is not None and vitals_layout == "blank" and side_by_side:
             elements.append(_spacer(1, 8))
@@ -2395,32 +2765,19 @@ class PDFService:
         # ============================================================
         if not blank_mode and _section_on("prescription", "instructions"):
             elements.append(_spacer(1, 10))
-            notes = prescription_data.get('notes', '')
-            follow_up = None
-            if consultation and consultation.get('follow_up_date'):
-                follow_up = consultation['follow_up_date']
+            notes = _esc(prescription_data.get('notes'))
+            follow_up = _esc(consultation.get('follow_up_date')) if consultation else ''
 
             instr_content = []
             if notes:
-                instr_content.append(Paragraph(notes, cell_val))
+                instr_content.append(Paragraph(notes, block_style))
             if follow_up:
-                instr_content.append(Paragraph(f"<b>Follow-up:</b> {follow_up}", cell_val))
+                instr_content.append(Paragraph(f"<b>Follow-up:</b> {follow_up}", block_style))
             if not instr_content:
-                instr_content.append(Paragraph('', cell_val))
+                instr_content.append(Paragraph('', block_style))
 
-            instr_rows = [
-                [Paragraph('<b>Instructions</b>', section_hdr)],
-            ] + [[c] for c in instr_content]
-
-            instr_table = Table(instr_rows, colWidths=[page_width])
-            instr_table.setStyle(_table_style([
-                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-                ('TOPPADDING', (0, 0), (-1, -1), 4),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-                ('LEFTPADDING', (0, 0), (-1, -1), 8),
-                ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-            ]))
-            elements.append(instr_table)
+            elements.append(Paragraph('<b>Instructions</b>', block_hdr))
+            elements.extend(instr_content)
         else:
             elements.append(_spacer(1, 10))
 
@@ -2429,6 +2786,7 @@ class PDFService:
         # ============================================================
         if _section_on("prescription", "signature"):
             elements.append(_spacer(1, 30))
+            # doctor_* / prescription_number were escaped when read above.
             if blank_mode and prescription_number:
                 sig_doctor_detail = (f"<b>{doctor_name}</b><br/>{doctor_spec}<br/>"
                                      f"Rx No: {prescription_number}")
@@ -2512,10 +2870,13 @@ class PDFService:
             return Paragraph(f"<b>{label}</b> :  {value}", cell_value)
 
         # Use lab config provider details if available, fall back to hospital info
-        hospital_name = hospital_info.get('name', 'HOSPITAL')
-        provider_name = lab_config.get('provider_name') or hospital_name
+        hospital_name = str(hospital_info.get('name') or 'HOSPITAL')
+        provider_name = str(lab_config.get('provider_name') or hospital_name)
         # Show hospital name as secondary line if lab has its own name
-        show_hospital_subline = lab_config.get('provider_name') and lab_config['provider_name'].strip().upper() != hospital_name.strip().upper()
+        show_hospital_subline = bool(
+            str(lab_config.get('provider_name') or '').strip()
+            and str(lab_config['provider_name']).strip().upper() != hospital_name.strip().upper()
+        )
         provider_address_parts = []
         if lab_config.get('provider_address'):
             provider_address_parts.append(lab_config['provider_address'])
@@ -2533,9 +2894,10 @@ class PDFService:
         # ============================================================
         # HEADER — Logo + Provider Name side by side
         # ============================================================
+        # Needed below for the signature image too, header or not.
+        uploads_base = _get_uploads_base()
         if include_header:
             logo_path = lab_config.get('provider_logo', '') or hospital_info.get('logo_url', '')
-            uploads_base = _get_uploads_base()
 
             has_logo = False
             full_logo_path = ''
@@ -2544,12 +2906,11 @@ class PDFService:
                 if relative.startswith('uploads/'):
                     relative = relative[len('uploads/'):]
                 full_logo_path = os.path.join(uploads_base, relative)
-                has_logo = os.path.exists(full_logo_path)
+                has_logo = os.path.isfile(full_logo_path)
 
             if has_logo:
                 try:
                     logo_img = Image(full_logo_path, width=60, height=60)
-                    logo_img.hAlign = 'CENTER'
 
                     header_text_parts = []
                     header_text_parts.append(Paragraph(provider_name.upper(), title_style))
@@ -2572,6 +2933,7 @@ class PDFService:
                     )
                     header_table.setStyle(_table_style([
                         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                        ('ALIGN', (0, 0), (0, 0), 'CENTER'),
                         ('LEFTPADDING', (0, 0), (-1, -1), 0),
                         ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                         ('TOPPADDING', (0, 0), (-1, -1), 0),
@@ -2580,6 +2942,8 @@ class PDFService:
                     elements.append(header_table)
                 except Exception:
                     elements.append(Paragraph(provider_name.upper(), title_style))
+                    if show_hospital_subline:
+                        elements.append(Paragraph(hospital_name, subtitle_style))
                     if provider_address:
                         elements.append(Paragraph(provider_address, subtitle_style))
             else:
@@ -2633,17 +2997,17 @@ class PDFService:
         collection_date_str = _fmt_dt(report_data.get('collection_date'), fmt="%d/%m/%Y")
         report_date_str = _fmt_dt(report_data.get('report_date'))
 
-        referral_label = report_data.get('referral_label', 'Referred By')
-        referral_name = report_data.get('referral_name', 'Self')
-        patient_phone = report_data.get('patient_phone', '')
+        referral_label = _esc(report_data.get('referral_label'), newlines=False) or 'Referred By'
+        referral_name = _esc(report_data.get('referral_name'), newlines=False) or 'Self'
+        patient_phone = _esc(report_data.get('patient_phone'), newlines=False)
 
         col_w = page_width / 2
         info_data = [
-            [lv('Name', patient_name), lv('Booked Date', order_date_str)],
+            [lv('Name', _esc(patient_name, newlines=False)), lv('Booked Date', order_date_str)],
             [lv('Age / Gender', age_sex), lv('Collection Date', collection_date_str)],
             [lv('Phone', patient_phone), lv('Report Date', report_date_str)],
-            [lv(referral_label, referral_name), lv('Sample ID', report_data.get('sample_id', ''))],
-            [lv('MRN', report_data.get('mrn', '')), lv('Report ID', report_data.get('order_number', ''))],
+            [lv(referral_label, referral_name), lv('Sample ID', _esc(report_data.get('sample_id'), newlines=False))],
+            [lv('MRN', _esc(report_data.get('mrn'), newlines=False)), lv('Report ID', _esc(report_data.get('order_number'), newlines=False))],
         ]
 
         info_style = [
@@ -2674,11 +3038,11 @@ class PDFService:
             fontSize=11, alignment=1, fontName='Helvetica-Bold',
             textColor=colors.black, spaceAfter=2)
 
-        test_name = report_data.get('test_name', '')
-        test_code = report_data.get('test_code', '')
-        test_display = test_name.upper()
+        test_name = str(report_data.get('test_name') or '')
+        test_code = report_data.get('test_code') or ''
+        test_display = _esc(test_name.upper(), newlines=False)
         if test_code:
-            test_display = f"{test_display} ({test_code})"
+            test_display = f"{test_display} ({_esc(test_code, newlines=False)})"
 
         elements.append(Paragraph(test_display, test_name_style))
         elements.append(_spacer(1, 6))
@@ -2703,27 +3067,28 @@ class PDFService:
         # ============================================================
         # INTERPRETATION
         # ============================================================
+        # Literal text (escaped, line breaks kept) in a wrapping Paragraph —
+        # XPreformatted never wrapped, so long lines ran off the page.
         literal_style = _paragraph_style('LabLiteral', parent=normal_text,
             fontName='Helvetica', fontSize=9, leading=12, spaceAfter=0)
+        literal_heading = _paragraph_style('LabLiteralHeading', parent=cell_label,
+            keepWithNext=1)
 
-        def _escape_literal(s):
-            return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-
-        interpretation = report_data.get('interpretation')
+        interpretation = _esc(report_data.get('interpretation'))
         if interpretation:
-            elements.append(Paragraph("<b>Interpretation:</b>", cell_label))
+            elements.append(Paragraph("<b>Interpretation:</b>", literal_heading))
             elements.append(_spacer(1, 4))
-            elements.append(XPreformatted(_escape_literal(interpretation), literal_style))
+            elements.append(Paragraph(interpretation, literal_style))
             elements.append(_spacer(1, 10))
 
         # ============================================================
         # REFERENCE INFORMATION (from LabTest.description, strictly literal)
         # ============================================================
-        test_description = report_data.get('test_description')
-        if test_description and test_description.strip():
-            elements.append(Paragraph("<b>Reference Information:</b>", cell_label))
+        test_description = _esc(report_data.get('test_description'))
+        if test_description:
+            elements.append(Paragraph("<b>Reference Information:</b>", literal_heading))
             elements.append(_spacer(1, 4))
-            elements.append(XPreformatted(_escape_literal(test_description), literal_style))
+            elements.append(Paragraph(test_description, literal_style))
             elements.append(_spacer(1, 10))
 
         # ============================================================
@@ -2731,12 +3096,12 @@ class PDFService:
         # ============================================================
         if include_footer:
             elements.append(_spacer(1, 30))
-            tech_name = report_data.get('technician_name', '')
+            tech_name = _esc(report_data.get('technician_name'))
 
             # Build signatory column — use pathologist info from lab config
-            pathologist_name = lab_config.get('pathologist_name', '')
-            pathologist_qual = lab_config.get('pathologist_qualification', '')
-            sig_image_path = lab_config.get('signature_image', '')
+            pathologist_name = _esc(lab_config.get('pathologist_name'))
+            pathologist_qual = _esc(lab_config.get('pathologist_qualification'))
+            sig_image_path = lab_config.get('signature_image') or ''
 
             # Left column: Lab Technician
             left_col = Paragraph(f"<b>Lab Technician:</b> {tech_name}", cell_value)
@@ -2797,16 +3162,34 @@ class PDFService:
         header_height = 100 if include_header else letterhead_gap_pt
         doc = _doc_template(buffer, pagesize=A4,
             rightMargin=30, leftMargin=30, topMargin=PDF_TOP_MARGIN_PT + header_height, bottomMargin=_bottom_margin(20, footer_gap_pt))
+        from reportlab.platypus.flowables import KeepTogether as _KT, _listWrapOn
+
+        class _KeepHeading(_KT):
+            """keepWithNext group that only needs the heading plus ~3 lines of
+            what follows to fit; a long block then splits in place instead of
+            jumping to the next page and leaving a gap."""
+            def split(self, aW, aH):
+                dims = []
+                H = _listWrapOn(self._content, aW, self.canv, dims=dims)[1]
+                last = dims[-1][1] if dims else 0
+                at_top = getattr(getattr(self, '_frame', None), '_atTop', False)
+                if H > aH and H - last + min(last, 40) > aH and not at_top:
+                    return [self.FrameBreak()] + self._content[:]
+                return self._content[:]
+
+        doc.keepTogetherClass = _KeepHeading
 
         elements = []
         page_width = _usable_width(60)
 
-        first_report = reports_list[0]
+        reports_list = [r for r in (reports_list or []) if isinstance(r, dict)]
+        first_report = reports_list[0] if reports_list else {}
 
         # --- Build header drawing info for onPage ---
-        hospital_name_combined = hospital_info.get('name', 'HOSPITAL')
-        provider_name = lab_config.get('provider_name') or hospital_name_combined
-        show_hospital_subline = lab_config.get('provider_name') and lab_config['provider_name'].strip().upper() != hospital_name_combined.strip().upper()
+        hospital_name_combined = str(hospital_info.get('name') or 'HOSPITAL').strip() or 'HOSPITAL'
+        _lab_provider = str(lab_config.get('provider_name') or '').strip()
+        provider_name = _lab_provider or hospital_name_combined
+        show_hospital_subline = bool(_lab_provider) and _lab_provider.upper() != hospital_name_combined.upper()
         provider_address_parts = []
         if lab_config.get('provider_address'):
             provider_address_parts.append(lab_config['provider_address'])
@@ -2816,11 +3199,14 @@ class PDFService:
             provider_address_parts.append(lab_config['provider_state'])
         if lab_config.get('provider_pincode'):
             provider_address_parts.append(f"- {lab_config['provider_pincode']}")
-        provider_address = ", ".join(provider_address_parts) if provider_address_parts else hospital_info.get('address', '')
+        provider_address = (
+            ", ".join(str(p) for p in provider_address_parts) if provider_address_parts
+            else str(hospital_info.get('address') or '')
+        )
         provider_phone = lab_config.get('provider_phone') or hospital_info.get('phone', '')
         provider_email = lab_config.get('provider_email') or hospital_info.get('email', '')
 
-        logo_path = lab_config.get('provider_logo', '')
+        logo_path = str(lab_config.get('provider_logo') or '')
         uploads_base = _get_uploads_base()
         full_logo_path = ''
         has_logo = False
@@ -2847,58 +3233,101 @@ class PDFService:
             contact_parts.append(f"Phone: {provider_phone}")
         contact_line = "  |  ".join(contact_parts)
 
+        from reportlab.pdfbase.pdfmetrics import stringWidth as _sw
+        from reportlab.lib.utils import simpleSplit as _simple_split
+
+        def _fit_header_line(text, font, size, min_size, max_w, max_lines=2):
+            """Shrink to fit one line, else wrap at min_size (ellipsis past max_lines)."""
+            text = " ".join(str(text or "").split())
+            if not text:
+                return size, []
+            s = float(size)
+            while s > min_size and _sw(text, font, s) > max_w:
+                s -= 0.5
+            if _sw(text, font, s) <= max_w:
+                return s, [text]
+            s = float(min_size)
+            lines = _simple_split(text, font, s, max_w) or [text]
+            if len(lines) > max_lines:
+                lines = lines[:max_lines]
+                last = lines[-1]
+                while last and _sw(last + "...", font, s) > max_w:
+                    last = last[:-1]
+                lines[-1] = last.rstrip() + "..."
+            # simpleSplit keeps an unbreakable word whole; cut it to width.
+            out = []
+            for ln in lines:
+                while len(ln) > 1 and _sw(ln, font, s) > max_w:
+                    ln = ln[:-1]
+                out.append(ln)
+            return s, out
+
         def _draw_header(c, doc_obj):
             """Draw hospital header or blank space on every page."""
             c.saveState()
-            pg_w, pg_h = A4
+            pg_w, pg_h = getattr(doc_obj, 'pagesize', None) or A4
+            left = float(getattr(doc_obj, 'leftMargin', 30) or 0)
+            right = pg_w - float(getattr(doc_obj, 'rightMargin', 30) or 0)
             top_y = pg_h - PDF_TOP_MARGIN_PT  # flush with page top (no header pad)
 
             if include_header:
                 # Draw logo if available
-                text_x = 35
+                logo_x, logo_size = left + 5, 55
+                logo_drawn = False
                 if has_logo:
                     try:
-                        c.drawImage(full_logo_path, 35, top_y - 55, width=55, height=55, preserveAspectRatio=True, mask='auto')
-                        text_x = 100
+                        c.drawImage(full_logo_path, logo_x, top_y - logo_size, width=logo_size, height=logo_size, preserveAspectRatio=True, mask='auto')
+                        logo_drawn = True
                     except Exception:
                         pass
 
-                # Lab / Hospital name
-                c.setFont('Helvetica-Bold', 14)
-                c.drawCentredString(pg_w / 2, top_y - 15, provider_name.upper())
+                # Centred text stays on the page centre but clear of the logo.
+                centre = pg_w / 2
+                inner_left = (logo_x + logo_size + 6) if logo_drawn else (left + 5)
+                half = max(min(centre - inner_left, right - 5 - centre), 40)
+                max_w = 2 * half
+                budget = header_height - 6  # keep the divider inside the reserved band
 
-                y_offset = 28
-                # Hospital name subline (when lab has its own name)
+                # (text, font, size, min size, gap after line, colour, max lines)
+                specs = [(provider_name.upper(), 'Helvetica-Bold', 14, 10, 13, None, 2)]
                 if show_hospital_subline:
-                    c.setFont('Helvetica', 9)
-                    c.drawCentredString(pg_w / 2, top_y - y_offset, hospital_name_combined)
-                    y_offset += 12
-
-                # Address
+                    specs.append((hospital_name_combined, 'Helvetica', 9, 7, 12, None, 1))
                 if provider_address:
-                    c.setFont('Helvetica', 8)
-                    c.drawCentredString(pg_w / 2, top_y - y_offset, provider_address)
-                    y_offset += 12
-
-                # Contact
+                    specs.append((provider_address, 'Helvetica', 8, 6.5, 12, None, 2))
                 if contact_line:
-                    c.setFont('Helvetica', 7)
-                    c.drawCentredString(pg_w / 2, top_y - y_offset, contact_line)
-                    y_offset += 12
-
-                # Registration
+                    specs.append((contact_line, 'Helvetica', 7, 6, 12, None, 2))
                 if reg_line:
-                    c.setFont('Helvetica', 6)
-                    c.setFillColor(colors.grey)
-                    c.drawCentredString(pg_w / 2, top_y - y_offset, reg_line)
-                    c.setFillColor(colors.black)
-                    y_offset += 10
+                    specs.append((reg_line, 'Helvetica', 6, 5, 10, colors.grey, 2))
 
-                # Divider line
-                line_y = top_y - y_offset - 2
+                y_offset = 15  # baseline of the first line
+                last_bottom = 0
+                for text, font_name, size, min_size, gap, color, max_lines in specs:
+                    font = _canvas_font(font_name)
+                    s, lines = _fit_header_line(text, font, size, min_size, max_w, max_lines)
+                    if not lines:
+                        continue
+                    c.setFont(font, s)
+                    if color is not None:
+                        c.setFillColor(color)
+                    for i, ln in enumerate(lines):
+                        if y_offset + 3 > budget:
+                            break
+                        c.drawCentredString(centre, top_y - y_offset, ln)
+                        last_bottom = y_offset
+                        y_offset += (s + 2) if i < len(lines) - 1 else 0
+                    if color is not None:
+                        c.setFillColor(colors.black)
+                    y_offset += gap * (s / size)
+
+                # Divider line: under the text (and the logo), within budget
+                line_off = last_bottom + 5
+                if logo_drawn:
+                    line_off = max(line_off, logo_size + 3)
+                line_off = min(line_off, budget)
+                line_y = top_y - line_off
                 c.setStrokeColor(colors.black)
                 c.setLineWidth(1)
-                c.line(30, line_y, pg_w - 30, line_y)
+                c.line(left, line_y, right, line_y)
 
             c.restoreState()
 
@@ -2906,7 +3335,8 @@ class PDFService:
         report_title_style = _paragraph_style('CLabReportTitle', parent=self.styles['Normal'],
             fontSize=12, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
         test_name_style = _paragraph_style('CLabTestName', parent=self.styles['Normal'],
-            fontSize=11, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=2)
+            fontSize=11, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=2,
+            keepWithNext=1)
         cell_label = _paragraph_style('CLabCellLabel', parent=self.styles['Normal'],
             fontSize=9, fontName='Helvetica-Bold', textColor=colors.black)
         cell_value = _paragraph_style('CLabCellValue', parent=self.styles['Normal'],
@@ -2934,6 +3364,14 @@ class PDFService:
         elements.append(Paragraph("LABORATORY REPORT", report_title_style))
         elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         elements.append(_spacer(1, 6))
+
+        if not reports_list:
+            elements.append(Paragraph("No test reports available.", normal_text))
+            elements.append(_spacer(1, 20))
+            elements.append(Paragraph(f"Generated on {_generated_on()}", footer_style))
+            _finalize(doc, elements, hospital_info, header_cb=_draw_header)
+            buffer.seek(0)
+            return buffer
 
         # ============================================================
         # PATIENT INFO (once, from first report)
@@ -2977,20 +3415,50 @@ class PDFService:
         # ============================================================
         # LOOP THROUGH EACH TEST — continuous flow
         # ============================================================
+        # One column layout for every test: decide METHOD / NOTES across all
+        # reports so the RESULT column doesn't jump between tables.
+        all_results = [
+            r for rep in reports_list for r in (rep.get('results') or []) if isinstance(r, dict)
+        ]
+        any_method = any(str(r.get('method') or '').strip() for r in all_results)
+        any_notes = any(str(r.get('notes') or '').strip() for r in all_results)
+
+        # Interpretation / reference text: wraps and splits across pages,
+        # keeping line breaks and indentation.
+        literal_style = _paragraph_style('CLabLiteral', parent=normal_text,
+            fontName='Helvetica', fontSize=9, leading=12, spaceAfter=0)
+        literal_heading = _paragraph_style('CLabLiteralHeading', parent=cell_label, keepWithNext=1)
+
+        def _literal_markup(s):
+            out = []
+            for line in str(s).replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+                line = line.expandtabs(4)
+                stripped = line.lstrip(' ')
+                indent = len(line) - len(stripped)
+                body = _escape_pdf_inline(stripped).replace('  ', ' &nbsp;')
+                out.append('&nbsp;' * indent + body)
+            return '<br/>'.join(out)
+
+        def _kept_spacer(h):
+            sp = _spacer(1, h)
+            sp.keepWithNext = 1
+            return sp
+
         for idx, report_data in enumerate(reports_list):
-            test_name = report_data.get('test_name', '')
-            test_code = report_data.get('test_code', '')
-            test_display = test_name.upper()
+            test_name = str(report_data.get('test_name') or '')
+            test_code = str(report_data.get('test_code') or '')
+            test_display = _escape_pdf_inline(test_name.upper())
             if test_code:
-                test_display = f"{test_display} ({test_code})"
+                test_display = f"{test_display} ({_escape_pdf_inline(test_code)})"
+            test_name_esc = _escape_pdf_inline(test_name)
 
             # Test name heading
             if idx > 0:
                 elements.append(_spacer(1, 8))
             elements.append(Paragraph(test_display, test_name_style))
-            elements.append(_spacer(1, 4))
+            elements.append(_kept_spacer(4))
 
-            results_list_inner = report_data.get('results', [])
+            results_list_inner = [r for r in (report_data.get('results') or []) if isinstance(r, dict)]
             results_table = _build_lab_results_table(
                 results_list_inner,
                 page_width=page_width,
@@ -2999,30 +3467,25 @@ class PDFService:
                 cell_abnormal=cell_abnormal,
                 cell_ref_range=cell_ref_range,
                 section_label_style=section_label_style,
+                force_method=any_method,
+                force_notes=any_notes,
             )
             elements.append(results_table)
 
-            # Interpretation (per test, if any) — strictly literal (preserve whitespace + newlines)
-            literal_style = _paragraph_style('CLabLiteral', parent=normal_text,
-                fontName='Helvetica', fontSize=9, leading=12, spaceAfter=0)
-
-            def _escape_literal(s):
-                return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-
             interpretation = report_data.get('interpretation')
-            if interpretation:
+            if interpretation and str(interpretation).strip():
                 elements.append(_spacer(1, 4))
-                elements.append(Paragraph(f"<b>Interpretation ({test_name}):</b>", cell_label))
-                elements.append(_spacer(1, 2))
-                elements.append(XPreformatted(_escape_literal(interpretation), literal_style))
+                elements.append(Paragraph(f"<b>Interpretation ({test_name_esc}):</b>", literal_heading))
+                elements.append(_kept_spacer(2))
+                elements.append(Paragraph(_literal_markup(interpretation), literal_style))
 
-            # Reference Information (per test, from LabTest.description) — strictly literal
+            # Reference Information (per test, from LabTest.description)
             test_description = report_data.get('test_description')
-            if test_description and test_description.strip():
+            if test_description and str(test_description).strip():
                 elements.append(_spacer(1, 4))
-                elements.append(Paragraph(f"<b>Reference Information ({test_name}):</b>", cell_label))
-                elements.append(_spacer(1, 2))
-                elements.append(XPreformatted(_escape_literal(test_description), literal_style))
+                elements.append(Paragraph(f"<b>Reference Information ({test_name_esc}):</b>", literal_heading))
+                elements.append(_kept_spacer(2))
+                elements.append(Paragraph(_literal_markup(test_description), literal_style))
 
         # ============================================================
         # SIGNATURES (once at the end)
@@ -3112,6 +3575,23 @@ class PDFService:
             bottomMargin=_bottom_margin(20, footer_gap_pt)
         )
 
+        from reportlab.platypus.flowables import KeepTogether as _KT, _listWrapOn
+
+        class _KeepHeading(_KT):
+            """keepWithNext group that only needs the heading plus ~3 lines of
+            what follows to fit; a long block then splits in place instead of
+            jumping to the next page and leaving a gap."""
+            def split(self, aW, aH):
+                dims = []
+                H = _listWrapOn(self._content, aW, self.canv, dims=dims)[1]
+                last = dims[-1][1] if dims else 0
+                at_top = getattr(getattr(self, '_frame', None), '_atTop', False)
+                if H > aH and H - last + min(last, 40) > aH and not at_top:
+                    return [self.FrameBreak()] + self._content[:]
+                return self._content[:]
+
+        doc.keepTogetherClass = _KeepHeading
+
         elements = []
         page_width = _usable_width(60)  # total usable width
 
@@ -3130,7 +3610,7 @@ class PDFService:
 
         section_heading = _paragraph_style('DischSection', parent=self.styles['Heading2'],
             fontSize=11, fontName='Helvetica-Bold', textColor=colors.black,
-            spaceAfter=4, spaceBefore=8)
+            spaceAfter=4, spaceBefore=8, keepWithNext=1)
 
         cell_value = _paragraph_style('DischCellValue', parent=self.styles['Normal'],
             fontSize=9, fontName='Helvetica', textColor=colors.black, spaceAfter=2)
@@ -3141,18 +3621,34 @@ class PDFService:
 
         def lv(label, value):
             return Paragraph(
-                f"<b>{_escape_pdf_inline(label)}:</b> {_escape_pdf_inline(value)}",
+                f"<b>{_escape_pdf_inline(label)}:</b> {_esc(value)}",
                 cell_value,
             )
+
+        def _block_markup(text):
+            """Escaped text with line breaks and leading indentation kept."""
+            lines = []
+            for line in str(text).split('\n'):
+                line = line.rstrip().expandtabs(4)
+                body = line.lstrip(' ')
+                lines.append('&nbsp;' * (len(line) - len(body)) + _escape_pdf_inline(body))
+            return '<br/>'.join(lines)
+
+        def _append_text_blocks(content):
+            """Free text as one Paragraph per blank-line separated block, so
+            long text wraps and splits across pages and paragraphs survive."""
+            text = str(content).replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+            blocks = [b for b in re.split(r'\n[ \t]*\n', text) if b.strip()]
+            for i, blk in enumerate(blocks):
+                if i:
+                    elements.append(_spacer(1, 3))
+                elements.append(Paragraph(_block_markup(blk.strip('\n')), cell_value))
 
         def _append_section(title, content):
             if not content or not str(content).strip():
                 return
             elements.append(Paragraph(_escape_pdf_inline(title), section_heading))
-            for line in str(content).split('\n'):
-                line = line.strip()
-                if line:
-                    elements.append(Paragraph(_escape_pdf_inline(line), cell_value))
+            _append_text_blocks(content)
 
         # ============================================================
         # HEADER: Hospital Name + Logo + Address
@@ -3169,7 +3665,7 @@ class PDFService:
                 full_logo_path = os.path.join(uploads_base, relative)
                 has_logo = os.path.exists(full_logo_path)
 
-            hospital_name = hospital_info.get('name', 'HOSPITAL').upper()
+            hospital_name = str(hospital_info.get('name') or 'HOSPITAL').upper()
             hospital_subname = hospital_info.get('hospital_subname', '')
             address = hospital_info.get('address', '')
             contact_parts = []
@@ -3354,7 +3850,15 @@ class PDFService:
                     )
 
             elif btype == "consultants":
-                consultants = discharge_data.get('consultants') or []
+                raw_consultants = discharge_data.get('consultants') or []
+                if isinstance(raw_consultants, (str, dict)):
+                    raw_consultants = [raw_consultants]
+                consultants = []
+                for c in raw_consultants:
+                    if isinstance(c, dict):
+                        consultants.append(c)
+                    elif c is not None and str(c).strip():
+                        consultants.append({'display_line': str(c).strip(), 'name': str(c).strip()})
                 if not consultants and discharge_data.get('doctor_name'):
                     consultants = [{
                         'display_line': discharge_data.get('doctor_name', ''),
@@ -3368,7 +3872,7 @@ class PDFService:
                         if line:
                             elements.append(Paragraph(_escape_pdf_inline(line), cell_value))
                     if discharge_data.get('secondary_doctor_name') and not any(
-                        discharge_data.get('secondary_doctor_name') in (c.get('name') or '')
+                        str(discharge_data.get('secondary_doctor_name')) in str(c.get('name') or '')
                         for c in consultants
                     ):
                         sdept = discharge_data.get('secondary_doctor_department', '')
@@ -3394,28 +3898,57 @@ class PDFService:
                 content = block.get("content") or ""
                 if label:
                     elements.append(Paragraph(_escape_pdf_inline(label), section_heading))
-                for line in str(content).split('\n'):
-                    line = line.strip()
-                    if line:
-                        elements.append(Paragraph(_escape_pdf_inline(line), cell_value))
+                if str(content).strip():
+                    _append_text_blocks(content)
 
             elif btype == "medications_table":
                 med_label = block.get("label") or "Take-Home Medications"
                 take_home = discharge_data.get("take_home_medications") or []
+                if isinstance(take_home, str):
+                    try:
+                        take_home = json.loads(take_home) if take_home.strip() else []
+                    except (json.JSONDecodeError, TypeError):
+                        take_home = [ln for ln in take_home.splitlines() if ln.strip()]
+                if isinstance(take_home, dict):
+                    take_home = [take_home]
+                if not isinstance(take_home, (list, tuple)):
+                    take_home = []
+                take_home = [
+                    m for m in take_home
+                    if isinstance(m, dict) or (m is not None and str(m).strip())
+                ]
                 if take_home:
                     elements.append(Paragraph(_escape_pdf_inline(med_label), section_heading))
-                    header = ['S.No', 'Description', 'Dose', 'Route', 'Timings', 'Duration']
+                    med_cell = _paragraph_style('DischMedCell', parent=self.styles['Normal'],
+                        fontSize=8, leading=10, fontName='Helvetica', textColor=colors.black)
+                    med_head = _paragraph_style('DischMedHead', parent=med_cell,
+                        fontName='Helvetica-Bold')
+
+                    def _mc(text):
+                        text = str(text if text is not None else '')
+                        if len(text) > 600:
+                            text = text[:600].rstrip() + '…'
+                        return Paragraph(_esc(text, empty=''), med_cell)
+
+                    header = [Paragraph(h, med_head) for h in
+                              ('S.No', 'Description', 'Dose', 'Route', 'Timings', 'Duration')]
                     rows = [header]
                     for i, m in enumerate(take_home, start=1):
-                        rows.append([
-                            str(i),
-                            str(m.get('medicine_name') or ''),
-                            str(m.get('dosage') or '—'),
-                            _med_route_display(m),
-                            _med_timings_display(m),
-                            str(m.get('duration') or '—'),
-                        ])
-                    med_table = Table(rows, colWidths=[28, 130, 62, 52, 118, 65])
+                        if isinstance(m, dict):
+                            rows.append([
+                                _mc(i),
+                                _mc(m.get('medicine_name') or m.get('name') or ''),
+                                _mc(m.get('dosage') or '—'),
+                                _mc(_med_route_display(m)),
+                                _mc(_med_timings_display(m)),
+                                _mc(m.get('duration') or '—'),
+                            ])
+                        else:
+                            rows.append([_mc(i), _mc(str(m).strip()), _mc('—'),
+                                         _mc('—'), _mc('—'), _mc('—')])
+                    base_w = [28, 175, 65, 55, 145, 67]
+                    med_widths = [page_width * w / sum(base_w) for w in base_w]
+                    med_table = Table(rows, colWidths=med_widths, repeatRows=1)
                     med_table.setStyle(_table_style([
                         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
                         ('FONTSIZE', (0, 0), (-1, -1), 8),
@@ -3435,7 +3968,7 @@ class PDFService:
                         elements.append(Paragraph("Medications Prescribed", section_heading))
                         med_lines = [
                             m.strip()
-                            for m in medications.replace(';', '\n').split('\n')
+                            for m in str(medications).replace(';', '\n').split('\n')
                             if m.strip()
                         ]
                         if len(med_lines) > 1:
@@ -3456,21 +3989,21 @@ class PDFService:
                         _escape_pdf_inline(block.get("label") or "Review / Follow-up"),
                         section_heading))
                     if follow_up:
-                        elements.append(Paragraph(_escape_pdf_inline(follow_up), cell_value))
+                        _append_text_blocks(follow_up)
                     if follow_up_date:
                         elements.append(Paragraph(
                             f"<b>Follow-up Date:</b> {_escape_pdf_inline(_fmt_bill_date(follow_up_date, empty='') or follow_up_date)}",
                             cell_value))
                     if emergency:
                         elements.append(Paragraph(
-                            f"<b>Emergency — seek care if:</b> {_escape_pdf_inline(emergency)}",
+                            f"<b>Emergency — seek care if:</b> {_esc(emergency)}",
                             cell_value))
                     if diet:
                         elements.append(Paragraph(
-                            f"<b>Diet:</b> {_escape_pdf_inline(diet)}", cell_value))
+                            f"<b>Diet:</b> {_esc(diet)}", cell_value))
                     if activity:
                         elements.append(Paragraph(
-                            f"<b>Activity Restrictions:</b> {_escape_pdf_inline(activity)}",
+                            f"<b>Activity Restrictions:</b> {_esc(activity)}",
                             cell_value))
 
             elif btype == "condition_on_discharge":
@@ -3480,7 +4013,7 @@ class PDFService:
                 condition_discharge = discharge_data.get("condition_on_discharge", "")
                 if condition_discharge:
                     elements.append(Paragraph(
-                        f"<b>Condition on Discharge:</b> {_escape_pdf_inline(condition_discharge)}",
+                        f"<b>Condition on Discharge:</b> {_esc(condition_discharge)}",
                         cell_value))
                     elements.append(_spacer(1, 12))
 
@@ -3585,6 +4118,23 @@ class PDFService:
         page_width = _usable_width(60)
         meta = payload.get("admission_meta") or {}
 
+        from reportlab.platypus.flowables import KeepTogether as _KT, _listWrapOn
+
+        class _KeepHeading(_KT):
+            """keepWithNext group that only needs the heading plus ~3 lines of
+            what follows to fit; a long block then splits in place instead of
+            jumping to the next page and leaving a gap."""
+            def split(self, aW, aH):
+                dims = []
+                H = _listWrapOn(self._content, aW, self.canv, dims=dims)[1]
+                last = dims[-1][1] if dims else 0
+                at_top = getattr(getattr(self, '_frame', None), '_atTop', False)
+                if H > aH and H - last + min(last, 40) > aH and not at_top:
+                    return [self.FrameBreak()] + self._content[:]
+                return self._content[:]
+
+        doc.keepTogetherClass = _KeepHeading
+
         title_style = _paragraph_style('AdmDetTitle', parent=self.styles['Title'],
             fontSize=16, alignment=1, fontName='Helvetica-Bold',
             textColor=colors.black, spaceAfter=2)
@@ -3596,28 +4146,74 @@ class PDFService:
             textColor=colors.black, spaceAfter=4)
         section_heading = _paragraph_style('AdmDetSection', parent=self.styles['Heading2'],
             fontSize=11, fontName='Helvetica-Bold', textColor=colors.black,
-            spaceAfter=4, spaceBefore=8)
+            spaceAfter=4, spaceBefore=8, keepWithNext=1)
         cell_value = _paragraph_style('AdmDetCell', parent=self.styles['Normal'],
             fontSize=8, fontName='Helvetica', textColor=colors.black, spaceAfter=1, leading=10)
         cell_bold = _paragraph_style('AdmDetCellBold', parent=cell_value, fontName='Helvetica-Bold')
+        sub_heading = _paragraph_style('AdmDetSubHeading', parent=cell_bold, keepWithNext=1)
+        tcell = _paragraph_style('AdmDetTCell', parent=self.styles['Normal'],
+            fontSize=7, leading=8.5, fontName='Helvetica', textColor=colors.black)
+        thead = _paragraph_style('AdmDetTHead', parent=tcell, fontName='Helvetica-Bold')
         footer_style = _paragraph_style('AdmDetFooter', parent=self.styles['Normal'],
             fontSize=7, fontName='Helvetica-Oblique', textColor=colors.grey, alignment=1)
 
+        from reportlab.pdfbase.pdfmetrics import stringWidth as _sw
+
+        # A single table row cannot split across pages; cap free text so one
+        # cell can never be taller than a page.
+        MAX_CELL_CHARS = 1200
+
         def lv(label, value):
-            return Paragraph(f"<b>{label}:</b> {value}", cell_value)
+            return Paragraph(f"<b>{label}:</b> {_esc(value)}", cell_value)
 
         def _str(v):
             if v is None or v == "":
                 return "—"
-            return str(v)
+            text = str(v)
+            if len(text) > MAX_CELL_CHARS:
+                text = text[:MAX_CELL_CHARS].rstrip() + "… [truncated]"
+            return text
 
-        def _add_table(headers, rows, col_widths=None):
+        _date_w = _sw("00/00/0000 00:00", tcell.fontName, tcell.fontSize) + 3 + 3 + 1.5
+
+        def _fit_widths(base, date_cols=()):
+            """Scale authored widths to the page; date columns get room for
+            'dd/mm/yyyy hh:mm' on one line, taken from the other columns."""
+            total = float(sum(base)) or 1.0
+            widths = [page_width * b / total for b in base]
+            extra = 0.0
+            for i in date_cols:
+                if widths[i] < _date_w:
+                    extra += _date_w - widths[i]
+                    widths[i] = _date_w
+            if extra:
+                others = [i for i in range(len(widths)) if i not in date_cols]
+                pool = sum(widths[i] for i in others) or 1.0
+                for i in others:
+                    widths[i] -= extra * widths[i] / pool
+            return widths
+
+        def _add_table(headers, rows, col_widths=None, date_cols=()):
             if not rows:
                 return
-            data = [headers] + rows
-            if not col_widths:
-                n = len(headers)
-                col_widths = [page_width / n] * n
+            n = len(headers)
+            col_widths = _fit_widths(col_widths or [1] * n, date_cols)
+            # Rows can't split across pages: keep any one cell to ~30 lines.
+            caps = [
+                max(80, int((w - 6) / (tcell.fontSize * 0.5)) * 30) for w in col_widths
+            ]
+
+            def _cell(c, cap):
+                if isinstance(c, _RLParagraph):
+                    return c
+                text = str(c if c is not None else '')
+                if len(text) > cap:
+                    text = text[:cap].rstrip() + "… [truncated]"
+                return Paragraph(_esc(text), tcell)
+
+            data = [[Paragraph(_esc(h), thead) for h in headers]]
+            for row in rows:
+                data.append([_cell(c, caps[i]) for i, c in enumerate(row)])
             tbl = Table(data, colWidths=col_widths, repeatRows=1)
             tbl.setStyle(_table_style([
                 ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
@@ -3645,19 +4241,19 @@ class PDFService:
                 full_logo_path = os.path.join(uploads_base, relative)
                 has_logo = os.path.exists(full_logo_path)
 
-            hospital_name = hospital_info.get('name', 'HOSPITAL').upper()
-            header_text_elems = [Paragraph(hospital_name, title_style)]
+            hospital_name = str(hospital_info.get('name') or 'HOSPITAL').upper()
+            header_text_elems = [Paragraph(_esc(hospital_name), title_style)]
             if hospital_info.get('hospital_subname'):
-                header_text_elems.append(Paragraph(hospital_info['hospital_subname'], subtitle_style))
+                header_text_elems.append(Paragraph(_esc(hospital_info['hospital_subname']), subtitle_style))
             if hospital_info.get('address'):
-                header_text_elems.append(Paragraph(hospital_info['address'], subtitle_style))
+                header_text_elems.append(Paragraph(_esc(hospital_info['address']), subtitle_style))
             contact_parts = []
             if hospital_info.get('email'):
                 contact_parts.append(f"Email: {hospital_info['email']}")
             if hospital_info.get('phone'):
                 contact_parts.append(f"Phone: {hospital_info['phone']}")
             if contact_parts:
-                header_text_elems.append(Paragraph("  |  ".join(contact_parts), subtitle_style))
+                header_text_elems.append(Paragraph(_esc("  |  ".join(contact_parts)), subtitle_style))
 
             if has_logo:
                 try:
@@ -3718,15 +4314,16 @@ class PDFService:
         if visits:
             elements.append(Paragraph("Doctor Visits &amp; Rounds", section_heading))
             for v in visits:
+                visit_type = str(v.get('visit_type') or '').replace('_', ' ')
                 elements.append(Paragraph(
-                    f"<b>{v.get('visit_datetime', '')}</b> — {v.get('visitor_name', '')} "
-                    f"({v.get('visit_type', '').replace('_', ' ')})",
-                    cell_bold,
+                    f"<b>{_esc(v.get('visit_datetime'))}</b> — {_esc(v.get('visitor_name'))}"
+                    + (f" ({_esc(visit_type)})" if visit_type.strip() else ""),
+                    sub_heading,
                 ))
                 if v.get('plan_for_today'):
-                    elements.append(Paragraph(f"Plan: {v['plan_for_today']}", cell_value))
+                    elements.append(Paragraph(f"Plan: {_esc(v['plan_for_today'])}", cell_value))
                 if v.get('notes'):
-                    elements.append(Paragraph(v['notes'], cell_value))
+                    elements.append(Paragraph(_esc(v['notes']), cell_value))
                 elements.append(_spacer(1, 3))
 
         vitals = payload.get('vitals') or []
@@ -3747,7 +4344,7 @@ class PDFService:
                     _str(v.get('gcs_score')),
                     _str(v.get('abnormal_flags') or ('Abnormal' if v.get('is_abnormal') else '')),
                 ])
-            _add_table(v_headers, v_rows, [62, 38, 28, 28, 32, 28, 38, 28, 28, 50])
+            _add_table(v_headers, v_rows, [62, 38, 28, 28, 32, 28, 38, 28, 28, 50], date_cols=(0,))
 
         meds = payload.get('inpatient_medications') or []
         if meds:
@@ -3765,7 +4362,7 @@ class PDFService:
                     'Yes' if m.get('is_prn') else 'No',
                     _str(m.get('prescriber')),
                 ])
-            _add_table(m_headers, m_rows, [52, 85, 45, 55, 35, 45, 25, 70])
+            _add_table(m_headers, m_rows, [52, 85, 45, 55, 35, 45, 25, 70], date_cols=(0,))
 
         if payload.get('mar_included', True):
             mar = payload.get('mar') or []
@@ -3787,7 +4384,7 @@ class PDFService:
                         _str(m.get('administered_by_name')),
                         _str(note_txt),
                     ])
-                _add_table(mar_headers, mar_rows, [48, 72, 40, 38, 48, 32, 32, 52, 60])
+                _add_table(mar_headers, mar_rows, [48, 72, 40, 38, 48, 32, 32, 52, 60], date_cols=(0, 4))
         else:
             elements.append(Paragraph("Medication Administration Record", section_heading))
             elements.append(Paragraph(
@@ -3812,9 +4409,9 @@ class PDFService:
                         _str(p.get('status')),
                         _str(notes),
                     ])
-                _add_table(ot_headers, ot_rows, [48, 90, 65, 35, 45, 90])
+                _add_table(ot_headers, ot_rows, [48, 90, 65, 35, 45, 90], date_cols=(0,))
             if anc_list:
-                elements.append(Paragraph("Ancillary Services", cell_bold))
+                elements.append(Paragraph("Ancillary Services", sub_heading))
                 a_headers = ['Date', 'Service', 'Category', 'Qty', 'Performed By', 'Notes']
                 a_rows = []
                 for p in anc_list:
@@ -3826,16 +4423,16 @@ class PDFService:
                         _str(p.get('performed_by_name')),
                         _str(p.get('notes')),
                     ])
-                _add_table(a_headers, a_rows, [48, 90, 55, 28, 65, 90])
+                _add_table(a_headers, a_rows, [48, 90, 55, 28, 65, 90], date_cols=(0,))
 
         investigations = payload.get('investigations') or []
         if investigations:
             elements.append(Paragraph("Investigations", section_heading))
             for inv in investigations:
                 elements.append(Paragraph(
-                    f"<b>{inv.get('test_name', '')}</b> — {inv.get('order_number', '')} "
-                    f"({inv.get('status', '')}) · Ordered {inv.get('order_date', '')}",
-                    cell_bold,
+                    f"<b>{_esc(inv.get('test_name'))}</b> — {_esc(inv.get('order_number'))} "
+                    f"({_esc(inv.get('status'))}) · Ordered {_esc(inv.get('order_date'))}",
+                    sub_heading,
                 ))
                 results = inv.get('results') or []
                 if results:
@@ -3848,7 +4445,7 @@ class PDFService:
                             _str(r.get('unit')),
                             'Abnormal' if r.get('is_abnormal') else '',
                         ])
-                    _add_table(r_headers, r_rows, [120, 80, 50, 50])
+                    _add_table(r_headers, r_rows, [150, 110, 60, 50])
                 else:
                     elements.append(Paragraph("No verified results on file.", cell_value))
                 elements.append(_spacer(1, 4))
@@ -3858,15 +4455,12 @@ class PDFService:
             elements.append(Paragraph("Nursing Notes", section_heading))
             for n in notes:
                 elements.append(Paragraph(
-                    f"<b>{n.get('created_at', '')}</b> — {n.get('nurse_name', '')} "
-                    f"({n.get('shift', '')} / {n.get('note_type', '')})",
-                    cell_bold,
+                    f"<b>{_esc(n.get('created_at'))}</b> — {_esc(n.get('nurse_name'))} "
+                    f"({_esc(n.get('shift'))} / {_esc(n.get('note_type'))})",
+                    sub_heading,
                 ))
-                if n.get('content'):
-                    for line in str(n['content']).split('\n'):
-                        line = line.strip()
-                        if line:
-                            elements.append(Paragraph(line, cell_value))
+                if n.get('content') and str(n['content']).strip():
+                    elements.append(Paragraph(_esc(str(n['content']).strip('\r\n')), cell_value))
                 elements.append(_spacer(1, 3))
 
         elements.append(_spacer(1, 16))
@@ -3913,9 +4507,9 @@ class PDFService:
         def lv_sm(label, value):
             return Paragraph(f"<b>{label}</b> :  {value}", cell_value_sm)
 
-        is_refund = deposit_data.get('deposit_type') == 'refund'
-        amount = float(deposit_data.get('amount', 0))
-        receipt_no = deposit_data.get('deposit_number', '')
+        is_refund = str(deposit_data.get('deposit_type') or '').lower() == 'refund'
+        amount = _num(deposit_data.get('amount'))
+        receipt_no = deposit_data.get('deposit_number') or ''
         receipt_date = _fmt_bill_date(deposit_data.get('received_at'), empty="") or _fmt_bill_date(system_now())
 
         # ============================================================
@@ -3931,16 +4525,16 @@ class PDFService:
                 if relative.startswith('uploads/'):
                     relative = relative[len('uploads/'):]
                 full_logo_path = os.path.join(uploads_base, relative)
-                has_logo = os.path.exists(full_logo_path)
+                has_logo = os.path.isfile(full_logo_path)
 
-            hospital_name = hospital_info.get('name', 'HOSPITAL').upper()
-            hospital_subname = hospital_info.get('hospital_subname', '')
-            address = hospital_info.get('address', '')
+            hospital_name = _esc(str(hospital_info.get('name') or 'HOSPITAL').upper(), newlines=False)
+            hospital_subname = _esc(hospital_info.get('hospital_subname'))
+            address = _esc(hospital_info.get('address'))
             contact_parts = []
             if hospital_info.get('email'):
-                contact_parts.append(f"Email: {hospital_info['email']}")
+                contact_parts.append(f"Email: {_esc(hospital_info['email'])}")
             if hospital_info.get('phone'):
-                contact_parts.append(f"Phone: {hospital_info['phone']}")
+                contact_parts.append(f"Phone: {_esc(hospital_info['phone'])}")
 
             header_text_elems = [Paragraph(hospital_name, title_style)]
             if hospital_subname:
@@ -3953,10 +4547,10 @@ class PDFService:
             if has_logo:
                 try:
                     logo_img = Image(full_logo_path, width=60, height=60)
-                    logo_img.hAlign = 'CENTER'
                     header_table = Table([[logo_img, header_text_elems]], colWidths=[75, page_width - 75])
                     header_table.setStyle(_table_style([
                         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                        ('ALIGN', (0, 0), (0, 0), 'CENTER'),
                         ('LEFTPADDING', (0, 0), (-1, -1), 0),
                         ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                         ('TOPPADDING', (0, 0), (-1, -1), 0),
@@ -3986,8 +4580,8 @@ class PDFService:
         # ============================================================
         # PATIENT + RECEIPT INFO — bordered box, two-column
         # ============================================================
-        deposit_type_label = str(deposit_data.get('deposit_type', '')).title() or '-'
-        pay_method = str(deposit_data.get('payment_method', '')).title() or 'Cash'
+        deposit_type_label = str(deposit_data.get('deposit_type') or '').title() or '-'
+        pay_method = str(deposit_data.get('payment_method') or '').title() or 'Cash'
         col_w = page_width / 2
         info_data = [
             [lv('Name', deposit_data.get('patient_name', '')),
@@ -4077,37 +4671,8 @@ class PDFService:
         elements.append(payment_table)
         elements.append(_spacer(1, 4))
 
-        # ----- Amount in words (same inline routine as generate_bill_pdf) -----
-        def _amount_to_words(num):
-            try:
-                ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven',
-                        'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen',
-                        'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
-                tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty',
-                        'Sixty', 'Seventy', 'Eighty', 'Ninety']
-                num = int(num)
-                if num == 0:
-                    return "Zero"
-                def two(n):
-                    return ones[n] if n < 20 else tens[n // 10] + ((' ' + ones[n % 10]) if n % 10 else '')
-                def three(n):
-                    if n >= 100:
-                        return ones[n // 100] + ' Hundred' + (' and ' + two(n % 100) if n % 100 else '')
-                    return two(n)
-                parts = []
-                if num >= 10000000:
-                    parts.append(two(num // 10000000) + ' Crore'); num %= 10000000
-                if num >= 100000:
-                    parts.append(two(num // 100000) + ' Lakh'); num %= 100000
-                if num >= 1000:
-                    parts.append(two(num // 1000) + ' Thousand'); num %= 1000
-                if num > 0:
-                    parts.append(three(num))
-                return ' '.join(parts) + ' Only'
-            except Exception:
-                return str(num)
-
-        words_text = f"Rupees {_amount_to_words(abs(amount))}"
+        # Amount in words — refund copies already say "Refunded", so use abs.
+        words_text = _amount_in_words(abs(amount))
         words_data = [[lv('In words', words_text)]]
         words_table = Table(words_data, colWidths=[page_width])
         words_table.setStyle(_table_style([
@@ -4120,8 +4685,9 @@ class PDFService:
         elements.append(_spacer(1, 8))
 
         # Notes (optional)
-        if deposit_data.get('notes'):
-            elements.append(Paragraph(f"<b>Notes:</b> {deposit_data['notes']}", cell_value))
+        _dr_notes = _esc(str(deposit_data.get('notes') or '')[:2000])
+        if _dr_notes:
+            elements.append(Paragraph(f"<b>Notes:</b> {_dr_notes}", cell_value))
             elements.append(_spacer(1, 8))
 
         # ============================================================
@@ -4195,15 +4761,20 @@ class PDFService:
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
         elements.append(_spacer(1, 10))
 
+        _orig_amt = refund_data.get('original_amount')
+        _orig_amt_text = (
+            f"Rs. {_money(_orig_amt)}"
+            if _orig_amt not in (None, '') and _num(_orig_amt) != 0 else '-'
+        )
         rows = [
-            [Paragraph("Refund No:", label_style), Paragraph(str(refund_data.get('refund_number', '')), value_style),
+            [Paragraph("Refund No:", label_style), Paragraph(_esc(refund_data.get('refund_number')), value_style),
              Paragraph("Date:", label_style), Paragraph(_fmt_bill_date(refund_data.get('refund_date'), empty=""), value_style)],
-            [Paragraph("Patient:", label_style), Paragraph(str(refund_data.get('patient_name', '')), value_style),
-             Paragraph("Phone:", label_style), Paragraph(str(refund_data.get('patient_phone', '')), value_style)],
-            [Paragraph("Bill No:", label_style), Paragraph(str(refund_data.get('bill_number', '')), value_style),
-             Paragraph("Method:", label_style), Paragraph(str(refund_data.get('payment_method', '')).title(), value_style)],
-            [Paragraph("Original Payment:", label_style), Paragraph(str(refund_data.get('original_payment_number', '')), value_style),
-             Paragraph("Original Amt:", label_style), Paragraph(f"Rs. {float(refund_data.get('original_amount', 0)):,.2f}", value_style)],
+            [Paragraph("Patient:", label_style), Paragraph(_esc(refund_data.get('patient_name')), value_style),
+             Paragraph("Phone:", label_style), Paragraph(_esc(refund_data.get('patient_phone')), value_style)],
+            [Paragraph("Bill No:", label_style), Paragraph(_esc(refund_data.get('bill_number')), value_style),
+             Paragraph("Method:", label_style), Paragraph(_esc(str(refund_data.get('payment_method') or '').title()), value_style)],
+            [Paragraph("Original Payment:", label_style), Paragraph(_esc(refund_data.get('original_payment_number'), empty='-'), value_style),
+             Paragraph("Original Amt:", label_style), Paragraph(_orig_amt_text, value_style)],
         ]
         _refund_style = [('VALIGN', (0, 0), (-1, -1), 'TOP'), ('BOTTOMPADDING', (0, 0), (-1, -1), 6)]
         _refund_aadhaar = _aadhaar_display(refund_data)
@@ -4223,12 +4794,13 @@ class PDFService:
 
         elements.append(Paragraph("AMOUNT REFUNDED", label_style))
         elements.append(_spacer(1, 4))
-        elements.append(Paragraph(f"Rs. {float(refund_data.get('amount', 0)):,.2f}", amount_style))
+        elements.append(Paragraph(f"Rs. {_money(abs(_num(refund_data.get('amount'))))}", amount_style))
         elements.append(_spacer(1, 10))
 
-        if refund_data.get('reason'):
+        _rf_reason = _esc(str(refund_data.get('reason') or '')[:2000])
+        if _rf_reason:
             elements.append(Paragraph("<b>Reason:</b>", label_style))
-            elements.append(Paragraph(str(refund_data['reason']), value_style))
+            elements.append(Paragraph(_rf_reason, value_style))
             elements.append(_spacer(1, 10))
 
         sig_table = Table(
@@ -4302,8 +4874,8 @@ class PDFService:
              Paragraph("Date:", label_style), Paragraph(_fmt_bill_date(cn_data.get('credit_note_date'), empty=""), value_style)],
             [Paragraph("Patient:", label_style), Paragraph(str(cn_data.get('patient_name', '')), value_style),
              Paragraph("Phone:", label_style), Paragraph(str(cn_data.get('patient_phone', '')), value_style)],
-            [Paragraph("Original Bill:", label_style), Paragraph(str(cn_data.get('parent_bill_number', '')), value_style),
-             Paragraph("Bill Total:", label_style), Paragraph(f"Rs. {float(cn_data.get('parent_bill_total', 0)):,.2f}", value_style)],
+            [Paragraph("Original Bill:", label_style), Paragraph(_esc(cn_data.get('parent_bill_number')), value_style),
+             Paragraph("Bill Total:", label_style), Paragraph(f"Rs. {_money(cn_data.get('parent_bill_total'))}", value_style)],
         ]
         _cn_style = [('VALIGN', (0, 0), (-1, -1), 'TOP'), ('BOTTOMPADDING', (0, 0), (-1, -1), 6)]
         _cn_addr = _patient_address_line(cn_data)
@@ -4324,12 +4896,13 @@ class PDFService:
             body = [head]
             for it in items:
                 body.append([
-                    Paragraph(str(it.get('name', '')), value_style),
-                    Paragraph(str(it.get('qty', '')), value_style),
-                    Paragraph(f"{float(it.get('unit_price', 0)):,.2f}", value_style),
-                    Paragraph(f"{float(it.get('total', 0)):,.2f}", value_style),
+                    Paragraph(_esc(it.get('name')), value_style),
+                    Paragraph(_esc(it.get('qty')), value_style),
+                    Paragraph(_money(it.get('unit_price')), value_style),
+                    Paragraph(_money(it.get('total')), value_style),
                 ])
-            t = Table(body, colWidths=[page_width * 0.55, page_width * 0.10, page_width * 0.17, page_width * 0.18])
+            t = Table(body, colWidths=[page_width * 0.55, page_width * 0.10, page_width * 0.17, page_width * 0.18],
+                      repeatRows=1)
             t.setStyle(_table_style([
                 ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#fee2e2')),
                 ('GRID', (0, 0), (-1, -1), 0.4, colors.grey),
@@ -4341,12 +4914,13 @@ class PDFService:
 
         elements.append(Paragraph("TOTAL CREDITED", label_style))
         elements.append(_spacer(1, 4))
-        elements.append(Paragraph(f"Rs. {float(cn_data.get('amount', 0)):,.2f}", amount_style))
+        elements.append(Paragraph(f"Rs. {_money(cn_data.get('amount'))}", amount_style))
         elements.append(_spacer(1, 10))
 
-        if cn_data.get('reason'):
+        _cn_reason = _esc(str(cn_data.get('reason') or '')[:2000])
+        if _cn_reason:
             elements.append(Paragraph("<b>Reason:</b>", label_style))
-            elements.append(Paragraph(str(cn_data['reason']), value_style))
+            elements.append(Paragraph(_cn_reason, value_style))
             elements.append(_spacer(1, 10))
 
         sig = Table(
@@ -4421,29 +4995,28 @@ class PDFService:
                 centre_elems.append(Paragraph("  |  ".join(contact_parts), sub_style))
 
             doc_num_para = Paragraph(
-                f'<b>Doc No:</b><br/>{doc_number}' if doc_number else '',
+                f'<b>Doc No:</b><br/>{_esc(doc_number)}' if doc_number else '',
                 _paragraph_style('DocNum', parent=self.styles['Normal'],
                     fontSize=9, fontName='Helvetica-Bold', alignment=2, textColor=colors.black)
             )
 
+            # Equal side columns keep the hospital name centred on the page
+            # whether or not there is a logo (left) or doc number (right).
+            logo_img = None
             if has_logo:
                 try:
                     logo_img = Image(full_logo_path, width=60, height=60)
                     logo_img.hAlign = 'CENTER'
-                    header_table = Table(
-                        [[logo_img, centre_elems, doc_num_para]],
-                        colWidths=[70, page_width - 70 - 90, 90],
-                    )
                 except Exception:
-                    header_table = Table(
-                        [[centre_elems, doc_num_para]],
-                        colWidths=[page_width - 90, 90],
-                    )
-            else:
+                    logo_img = None
+            side_w = 90
+            if logo_img is not None or doc_number:
                 header_table = Table(
-                    [[centre_elems, doc_num_para]],
-                    colWidths=[page_width - 90, 90],
+                    [[logo_img if logo_img is not None else '', centre_elems, doc_num_para]],
+                    colWidths=[side_w, page_width - 2 * side_w, side_w],
                 )
+            else:
+                header_table = Table([[centre_elems]], colWidths=[page_width])
             header_table.setStyle(_table_style([
                 ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
                 ('LEFTPADDING', (0, 0), (-1, -1), 0),
@@ -4458,36 +5031,36 @@ class PDFService:
             elements.append(_spacer(1, letterhead_gap_pt))
             if doc_number:
                 elements.append(Paragraph(
-                    f'<b>Doc No: {doc_number}</b>',
+                    f'<b>Doc No: {_esc(doc_number)}</b>',
                     _paragraph_style('DocNumNoH', parent=self.styles['Normal'],
                         fontSize=9, fontName='Helvetica-Bold', alignment=2, textColor=colors.black)
                 ))
 
         elements.append(_spacer(1, 8))
-        ctype = consent_data.get('consent_type', '').replace('_', ' ').upper()
-        elements.append(Paragraph(f"{ctype} CONSENT FORM", _paragraph_style('CT', parent=self.styles['Normal'],
+        ctype = _esc(str(consent_data.get('consent_type') or '').replace('_', ' ').upper(), newlines=False)
+        elements.append(Paragraph(f"{ctype} CONSENT FORM".strip(), _paragraph_style('CT', parent=self.styles['Normal'],
             fontSize=13, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=6)))
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
         elements.append(_spacer(1, 8))
 
         # Patient/admission meta — always shown for all consent types
-        mrn = consent_data.get('mrn', '')
-        admission_number = consent_data.get('admission_number') or ''
+        mrn = consent_data.get('mrn') or ''
+        admission_number = _esc(consent_data.get('admission_number'))
         # In wizard preview mode the admission row doesn't exist yet, but the
         # form is being filled today — fall back to today's date so the
         # printed form has a meaningful "Date" on it.
         admission_date = _fmt_bill_date(consent_data.get('admission_date'), empty="") or _fmt_bill_date(system_now())
         date_label = "Admitted on:" if admission_number else "Date:"
         meta_rows = [
-            [Paragraph("Patient:", label_small), Paragraph(str(consent_data.get('patient_name', '')), body),
-             Paragraph("MRN:", label_small), Paragraph(str(mrn), body)],
+            [Paragraph("Patient:", label_small), Paragraph(_esc(consent_data.get('patient_name')), body),
+             Paragraph("MRN:", label_small), Paragraph(_esc(mrn), body)],
             [Paragraph("Admission #:", label_small), Paragraph(admission_number or '—', body),
-             Paragraph("Doctor:", label_small), Paragraph(str(consent_data.get('doctor_name', '')), body)],
+             Paragraph("Doctor:", label_small), Paragraph(_esc(consent_data.get('doctor_name')), body)],
             [Paragraph(date_label, label_small), Paragraph(admission_date, body),
-             Paragraph("Room:", label_small), Paragraph(str(consent_data.get('room_name', '')), body)],
+             Paragraph("Room:", label_small), Paragraph(_esc(consent_data.get('room_name')), body)],
             [Paragraph("Age / Gender:", label_small),
-             Paragraph(f"{consent_data.get('age', '')} / {consent_data.get('gender', '')}", body),
-             Paragraph("Phone:", label_small), Paragraph(str(consent_data.get('primary_phone', '')), body)],
+             Paragraph(" / ".join(x for x in (_esc(consent_data.get('age')), _esc(consent_data.get('gender'))) if x) or '—', body),
+             Paragraph("Phone:", label_small), Paragraph(_esc(consent_data.get('primary_phone')), body)],
         ]
         _consent_aadhaar = _aadhaar_display(consent_data)
         if _consent_aadhaar:
@@ -4499,16 +5072,16 @@ class PDFService:
             meta_rows.append([
                 Paragraph("Emergency Contact:", label_small),
                 Paragraph(
-                    f"{consent_data['emergency_contact_name']}"
-                    f"{' (' + consent_data['emergency_contact_relation'] + ')' if consent_data.get('emergency_contact_relation') else ''}"
-                    f"{' — ' + consent_data['emergency_contact_phone'] if consent_data.get('emergency_contact_phone') else ''}",
+                    f"{_esc(consent_data['emergency_contact_name'])}"
+                    f"{' (' + _esc(consent_data['emergency_contact_relation']) + ')' if consent_data.get('emergency_contact_relation') else ''}"
+                    f"{' — ' + _esc(consent_data['emergency_contact_phone']) if consent_data.get('emergency_contact_phone') else ''}",
                     body
                 ),
                 Paragraph("", label_small), Paragraph("", body),
             ])
         if consent_data.get('procedure_name'):
-            meta_rows.append([Paragraph("Procedure:", label_small), Paragraph(str(consent_data['procedure_name']), body),
-                              Paragraph("Language:", label_small), Paragraph(str(consent_data.get('language', 'english')).title(), body)])
+            meta_rows.append([Paragraph("Procedure:", label_small), Paragraph(_esc(str(consent_data['procedure_name'])[:2000]), body),
+                              Paragraph("Language:", label_small), Paragraph(_esc(str(consent_data.get('language') or 'english').title()), body)])
         _consent_style = [
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
@@ -4524,43 +5097,52 @@ class PDFService:
         elements.append(_spacer(1, 10))
 
         # Template content
-        content = consent_data.get('template_content') or 'No template content.'
+        content = str(consent_data.get('template_content') or 'No template content.')
         elements.append(Paragraph("CONSENT STATEMENT", heading))
         for para in content.split("\n"):
             if para.strip():
-                elements.append(Paragraph(para.strip(), body))
+                elements.append(Paragraph(_esc(para.strip()[:2000]), body))
         elements.append(_spacer(1, 6))
 
-        if consent_data.get('risks_explained'):
+        _risks = _esc(str(consent_data.get('risks_explained') or '')[:2000])
+        if _risks:
             elements.append(Paragraph("RISKS EXPLAINED", heading))
-            elements.append(Paragraph(consent_data['risks_explained'], body))
+            elements.append(Paragraph(_risks, body))
             elements.append(_spacer(1, 6))
 
-        # Signatures
-        elements.append(Paragraph("SIGNATURES", heading))
-        signed_by = consent_data.get('signed_by', 'patient')
-        sig_label = "Patient" if signed_by == "patient" else f"{signed_by.title()} on behalf of patient"
+        # Signatures — heading, "signed by" line and the signature table stay
+        # on one page.
+        from reportlab.platypus import KeepTogether
+        signed_by = str(consent_data.get('signed_by') or 'patient')
+        sig_label = "Patient" if signed_by == "patient" else f"{_esc(signed_by.replace('_', ' ').title())} on behalf of patient"
+        _typed_sig = _esc(consent_data.get('patient_signature')) if consent_data.get('patient_signature_type') == 'typed' else '[drawn signature on file]'
         sig_lines = [[
-            Paragraph(f"<b>{sig_label} Signature:</b><br/><br/>{consent_data.get('patient_signature', '') if consent_data.get('patient_signature_type') == 'typed' else '[drawn signature on file]'}<br/><br/>____________________", body),
-            Paragraph(f"<b>Witness:</b><br/><br/>{consent_data.get('witness_name', '') or '—'}<br/><br/>____________________", body),
+            Paragraph(f"<b>{sig_label} Signature:</b><br/><br/>{_typed_sig}<br/><br/>____________________", body),
+            Paragraph(f"<b>Witness:</b><br/><br/>{_esc(consent_data.get('witness_name'), empty='—')}<br/><br/>____________________", body),
         ]]
+        sig_block = [Paragraph("SIGNATURES", heading)]
         if signed_by != "patient":
-            elements.append(Paragraph(f"<b>Signed by:</b> {signed_by} — {consent_data.get('guardian_name', '')} ({consent_data.get('guardian_relationship', '')})", body))
+            sig_block.append(Paragraph(
+                f"<b>Signed by:</b> {_esc(signed_by.replace('_', ' ').title())}"
+                + (f" — {_esc(consent_data.get('guardian_name'))}" if consent_data.get('guardian_name') else "")
+                + (f" ({_esc(consent_data.get('guardian_relationship'))})" if consent_data.get('guardian_relationship') else ""),
+                body))
         sig_table = Table(sig_lines, colWidths=[page_width / 2, page_width / 2])
         sig_table.setStyle(_table_style([
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING', (0, 0), (-1, -1), 10),
         ]))
-        elements.append(sig_table)
-        elements.append(_spacer(1, 6))
-        elements.append(Paragraph(f"Signed at: {_fmt_system_dt(consent_data.get('signed_at', ''), fmt='%d/%m/%Y', empty='')}", body))
+        sig_block.append(sig_table)
+        sig_block.append(_spacer(1, 6))
+        sig_block.append(Paragraph(f"Signed at: {_fmt_system_dt(consent_data.get('signed_at', ''), fmt='%d/%m/%Y', empty='')}", body))
+        elements.append(KeepTogether(sig_block))
 
         if consent_data.get('withdrawn_at'):
             elements.append(_spacer(1, 10))
             elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
             elements.append(Paragraph("<b>CONSENT WITHDRAWN</b>", heading))
-            elements.append(Paragraph(f"Withdrawn at: {consent_data['withdrawn_at']}", body))
-            elements.append(Paragraph(f"Reason: {consent_data.get('withdrawal_reason', '')}", body))
+            elements.append(Paragraph(f"Withdrawn at: {_esc(consent_data['withdrawn_at'])}", body))
+            elements.append(Paragraph(f"Reason: {_esc(str(consent_data.get('withdrawal_reason') or '')[:2000])}", body))
 
         elements.append(_spacer(1, 18))
         elements.append(Paragraph(f"Generated on {_generated_on('%d/%m/%Y')}", footer_style))
@@ -4582,8 +5164,8 @@ class PDFService:
         page_width = _usable_width(80)
 
         def esc(value):
-            text = "—" if value is None or str(value).strip() == "" else str(value)
-            return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            # Table cells cannot split across pages: cap very long values.
+            return _esc(None if value is None else str(value)[:2000], empty="—")
 
         title_style = _paragraph_style(
             'ArtConsentTitle', parent=self.styles['Normal'],
@@ -4770,27 +5352,27 @@ class PDFService:
         meta_rows = [
             [
                 Paragraph("Patient:", label_small),
-                Paragraph(str(payload.get('patient_name') or '—'), body),
+                Paragraph(_esc(payload.get('patient_name'), empty='—'), body),
                 Paragraph("MRN:", label_small),
-                Paragraph(str(payload.get('mrn') or '—'), body),
+                Paragraph(_esc(payload.get('mrn'), empty='—'), body),
             ],
             [
                 Paragraph("Admission #:", label_small),
-                Paragraph(str(payload.get('admission_number') or '—'), body),
+                Paragraph(_esc(payload.get('admission_number'), empty='—'), body),
                 Paragraph("Doctor:", label_small),
-                Paragraph(str(payload.get('doctor_name') or '—'), body),
+                Paragraph(_esc(payload.get('doctor_name'), empty='—'), body),
             ],
             [
                 Paragraph("Admitted on:", label_small),
                 Paragraph(_fmt_bill_date(payload.get('admission_date'), empty="") or '—', body),
                 Paragraph("Ward / Bed:", label_small),
-                Paragraph(str(payload.get('ward_bed') or '—'), body),
+                Paragraph(_esc(payload.get('ward_bed'), empty='—'), body),
             ],
             [
                 Paragraph("Age / Gender:", label_small),
-                Paragraph(f"{payload.get('age') or ''} / {payload.get('gender') or ''}", body),
+                Paragraph(f"{_esc(payload.get('age'))} / {_esc(payload.get('gender'))}", body),
                 Paragraph("Phone:", label_small),
-                Paragraph(str(payload.get('primary_phone') or '—'), body),
+                Paragraph(_esc(payload.get('primary_phone'), empty='—'), body),
             ],
         ]
         _cs_aadhaar = _aadhaar_display(payload)
@@ -4823,14 +5405,15 @@ class PDFService:
         ]
         any_section = False
         for title, text in sections:
-            text = (text or '').strip()
+            text = str(text or '').strip()
             if not text:
                 continue
             any_section = True
-            elements.append(Paragraph(title.upper(), heading))
+            elements.append(Paragraph(title.upper(), _paragraph_style(
+                'CSHeadingKWN', parent=heading, keepWithNext=1)))
             for line in text.split('\n'):
                 if line.strip():
-                    elements.append(Paragraph(line.strip().replace('&', '&amp;').replace('<', '&lt;'), body))
+                    elements.append(Paragraph(_esc(line.strip()), body))
             elements.append(_spacer(1, 4))
 
         if not any_section:
@@ -4843,7 +5426,8 @@ class PDFService:
             elements.append(_spacer(1, 8))
 
         elements.append(_spacer(1, 12))
-        elements.append(Paragraph("SIGNATURES", heading))
+        elements.append(Paragraph("SIGNATURES", _paragraph_style(
+            'CSHeadingSig', parent=heading, keepWithNext=1)))
         sig_table = Table(
             [[
                 Paragraph(
@@ -4906,25 +5490,29 @@ class PDFService:
         elements.append(Paragraph("DEATH CERTIFICATE", _paragraph_style('DC', parent=self.styles['Normal'],
             fontSize=14, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=6)))
         if cert_data.get('death_certificate_number'):
-            elements.append(Paragraph(f"Certificate No: {cert_data['death_certificate_number']}",
+            elements.append(Paragraph(f"Certificate No: {_esc(cert_data['death_certificate_number'])}",
                 _paragraph_style('CN', parent=self.styles['Normal'], fontSize=10, alignment=1, textColor=colors.black)))
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
         elements.append(_spacer(1, 10))
 
+        def _cell(v):
+            # Table rows cannot split across pages: cap extreme free text.
+            return _esc(None if v is None else str(v)[:2000])
+
         rows = [
-            [Paragraph("Name of Deceased:", label), Paragraph(str(cert_data.get('patient_name', '')), value)],
-            [Paragraph("Age / Gender:", label), Paragraph(_age_gender_str(cert_data, gender=cert_data.get('gender', ''), age_key='age') or str(cert_data.get('gender', '')), value)],
-            [Paragraph("MRN:", label), Paragraph(str(cert_data.get('mrn', '')), value)],
-            [Paragraph("Admission No:", label), Paragraph(str(cert_data.get('admission_number', '')), value)],
+            [Paragraph("Name of Deceased:", label), Paragraph(_cell(cert_data.get('patient_name')), value)],
+            [Paragraph("Age / Gender:", label), Paragraph(_esc(_age_gender_str(cert_data, gender=cert_data.get('gender') or '', age_key='age') or cert_data.get('gender')), value)],
+            [Paragraph("MRN:", label), Paragraph(_esc(cert_data.get('mrn')), value)],
+            [Paragraph("Admission No:", label), Paragraph(_esc(cert_data.get('admission_number')), value)],
             [Paragraph("Admitted On:", label), Paragraph(_fmt_system_dt(cert_data.get('admission_date', ''), fmt="%d/%m/%Y", empty=""), value)],
             [Paragraph("Date of Death:", label), Paragraph(_fmt_system_dt(cert_data.get('discharge_date', ''), fmt="%d/%m/%Y", empty=""), value)],
             [Paragraph("Time of Death:", label), Paragraph(_fmt_system_dt(cert_data.get('time_of_death', ''), fmt="%d/%m/%Y %H:%M", empty=""), value)],
-            [Paragraph("Cause of Death:", label), Paragraph(str(cert_data.get('cause_of_death', '')), value)],
-            [Paragraph("Treating Doctor:", label), Paragraph(str(cert_data.get('treating_doctor', '')), value)],
+            [Paragraph("Cause of Death:", label), Paragraph(_cell(cert_data.get('cause_of_death')), value)],
+            [Paragraph("Treating Doctor:", label), Paragraph(_esc(cert_data.get('treating_doctor')), value)],
             [Paragraph("MLC Required:", label), Paragraph("Yes" if cert_data.get('mlc_required') else "No", value)],
         ]
         if cert_data.get('mlc_required') and cert_data.get('mlc_number'):
-            rows.append([Paragraph("MLC No:", label), Paragraph(str(cert_data['mlc_number']), value)])
+            rows.append([Paragraph("MLC No:", label), Paragraph(_esc(cert_data['mlc_number']), value)])
         _cert_aadhaar = _aadhaar_display(cert_data)
         if _cert_aadhaar:
             rows.insert(3, [Paragraph("Aadhaar:", label), Paragraph(_cert_aadhaar, value)])
@@ -4945,10 +5533,10 @@ class PDFService:
             elements.append(_spacer(1, 10))
             elements.append(Paragraph("BODY HANDOVER", heading))
             handover_rows = [
-                [Paragraph("Handed over to:", label), Paragraph(str(cert_data.get('body_handed_over_to', '')), value)],
-                [Paragraph("Relationship:", label), Paragraph(str(cert_data.get('body_handover_relationship', '')), value)],
+                [Paragraph("Handed over to:", label), Paragraph(_cell(cert_data.get('body_handed_over_to')), value)],
+                [Paragraph("Relationship:", label), Paragraph(_cell(cert_data.get('body_handover_relationship')), value)],
                 [Paragraph("Date/Time:", label), Paragraph(_fmt_system_dt(cert_data.get('body_handover_time', ''), fmt="%d/%m/%Y %H:%M", empty=""), value)],
-                [Paragraph("ID Proof:", label), Paragraph(str(cert_data.get('body_handover_id_proof', '')), value)],
+                [Paragraph("ID Proof:", label), Paragraph(_cell(cert_data.get('body_handover_id_proof')), value)],
             ]
             h_table = Table(handover_rows, colWidths=[page_width * 0.3, page_width * 0.7])
             h_table.setStyle(_table_style([
@@ -5015,15 +5603,15 @@ class PDFService:
         elements.append(_spacer(1, 10))
 
         meta_rows = [
-            [Paragraph("Patient Name:", label), Paragraph(str(dama_data.get('patient_name', '')), value)],
-            [Paragraph("MRN:", label), Paragraph(str(dama_data.get('mrn', '')), value)],
+            [Paragraph("Patient Name:", label), Paragraph(_esc(dama_data.get('patient_name')), value)],
+            [Paragraph("MRN:", label), Paragraph(_esc(dama_data.get('mrn')), value)],
             [Paragraph("Age / Gender:", label),
-             Paragraph(f"{dama_data.get('age', '')} / {dama_data.get('gender', '')}", value)],
-            [Paragraph("Admission No:", label), Paragraph(str(dama_data.get('admission_number', '')), value)],
-            [Paragraph("Attending Doctor:", label), Paragraph(str(dama_data.get('doctor_name', '')), value)],
+             Paragraph(f"{_esc(dama_data.get('age'))} / {_esc(dama_data.get('gender'))}", value)],
+            [Paragraph("Admission No:", label), Paragraph(_esc(dama_data.get('admission_number')), value)],
+            [Paragraph("Attending Doctor:", label), Paragraph(_esc(dama_data.get('doctor_name')), value)],
             [Paragraph("Admission Date:", label), Paragraph(_fmt_system_dt(dama_data.get('admission_date', ''), fmt="%d/%m/%Y", empty=""), value)],
             [Paragraph("Discharge Date/Time:", label), Paragraph(_fmt_system_dt(dama_data.get('discharge_date', ''), fmt="%d/%m/%Y %H:%M", empty=""), value)],
-            [Paragraph("Language Used:", label), Paragraph(str(dama_data.get('language_used', '')).title(), value)],
+            [Paragraph("Language Used:", label), Paragraph(_esc(str(dama_data.get('language_used') or '').title()), value)],
         ]
         _dama_aadhaar = _aadhaar_display(dama_data)
         if _dama_aadhaar:
@@ -5039,10 +5627,10 @@ class PDFService:
         elements.append(meta_table)
 
         elements.append(Paragraph("MEDICAL ADVICE GIVEN", heading))
-        elements.append(Paragraph((dama_data.get('medical_advice_given') or '').replace('\n', '<br/>'), body))
+        elements.append(Paragraph(_esc(dama_data.get('medical_advice_given')), body))
 
         elements.append(Paragraph("RISKS EXPLAINED", heading))
-        elements.append(Paragraph((dama_data.get('risks_explained') or '').replace('\n', '<br/>'), body))
+        elements.append(Paragraph(_esc(dama_data.get('risks_explained')), body))
 
         elements.append(Paragraph("DECLARATION", heading))
         decl = (
@@ -5055,29 +5643,34 @@ class PDFService:
         )
         elements.append(Paragraph(decl, body))
 
+        # Additional notes belong to the declaration, before the signatures.
+        _dama_notes = _esc(dama_data.get('notes'))
+        if _dama_notes:
+            elements.append(Paragraph("ADDITIONAL NOTES", heading))
+            elements.append(Paragraph(_dama_notes, body))
+
         # Signatures
         elements.append(_spacer(1, 14))
         signed_label = "Patient Signature" if dama_data.get('signed_by') == 'patient' else "Guardian Signature"
-        primary_sig_text = dama_data.get('primary_signature') or ''
         if dama_data.get('primary_signature_type') == 'typed':
-            sig_para = Paragraph(f"<i>{primary_sig_text}</i>", value)
+            sig_text = f"<i>{_esc(dama_data.get('primary_signature'))}</i>"
         else:
-            sig_para = Paragraph("(signed)", value)
+            sig_text = "(signed)"
 
         guardian_block = ""
         if dama_data.get('signed_by') == 'guardian':
             guardian_block = (
-                f"<br/>Guardian: {dama_data.get('guardian_name', '')}"
-                f"<br/>Relationship: {dama_data.get('guardian_relationship', '')}"
+                f"<br/>Guardian: {_esc(dama_data.get('guardian_name'))}"
+                f"<br/>Relationship: {_esc(dama_data.get('guardian_relationship'))}"
             )
 
         sig_table = Table([
             [
-                Paragraph(f"____________________<br/><b>{signed_label}</b>{guardian_block}<br/>{sig_para.text if hasattr(sig_para, 'text') else primary_sig_text}", value),
+                Paragraph(f"____________________<br/><b>{signed_label}</b>{guardian_block}<br/>{sig_text}", value),
                 Paragraph(
                     f"____________________<br/><b>Witness</b><br/>"
-                    f"{dama_data.get('witness_name', '')}"
-                    f"{(' (' + dama_data['witness_designation'] + ')') if dama_data.get('witness_designation') else ''}",
+                    f"{_esc(dama_data.get('witness_name'))}"
+                    f"{(' (' + _esc(dama_data['witness_designation']) + ')') if dama_data.get('witness_designation') else ''}",
                     value),
             ]
         ], colWidths=[page_width / 2, page_width / 2])
@@ -5086,11 +5679,6 @@ class PDFService:
             ('TOPPADDING', (0, 0), (-1, -1), 30),
         ]))
         elements.append(sig_table)
-
-        if dama_data.get('notes'):
-            elements.append(_spacer(1, 10))
-            elements.append(Paragraph("ADDITIONAL NOTES", heading))
-            elements.append(Paragraph(dama_data['notes'].replace('\n', '<br/>'), body))
 
         elements.append(_spacer(1, 14))
         elements.append(Paragraph(
@@ -5202,15 +5790,18 @@ class PDFService:
         elements.append(_spacer(1, 8))
 
         # Detail table
+        def gv(key):
+            return _esc(payload.get(key), empty='-')
+
         rows = [
-            [Paragraph("Pass Number", label), Paragraph(payload.get('pass_number', '-'), value),
-             Paragraph("Issued at", label), Paragraph(_fmt_system_dt(payload.get('issued_at', '-'), fmt="%d/%m/%Y %H:%M", empty="-"), value)],
-            [Paragraph("Admission No", label), Paragraph(payload.get('admission_number', '-'), value),
-             Paragraph("MRN", label), Paragraph(payload.get('mrn', '-'), value)],
-            [Paragraph("Patient Name", label), Paragraph(payload.get('patient_name', '-'), value),
-             Paragraph("Attendant", label), Paragraph(payload.get('attendant_name', '-'), value)],
-            [Paragraph("Vehicle No.", label), Paragraph(payload.get('vehicle_no', '-'), value),
-             Paragraph("Relationship", label), Paragraph(payload.get('attendant_relationship', '-'), value)],
+            [Paragraph("Pass Number", label), Paragraph(gv('pass_number'), value),
+             Paragraph("Issued at", label), Paragraph(_fmt_system_dt(payload.get('issued_at'), fmt="%d/%m/%Y %H:%M", empty="-"), value)],
+            [Paragraph("Admission No", label), Paragraph(gv('admission_number'), value),
+             Paragraph("MRN", label), Paragraph(gv('mrn'), value)],
+            [Paragraph("Patient Name", label), Paragraph(gv('patient_name'), value),
+             Paragraph("Attendant", label), Paragraph(gv('attendant_name'), value)],
+            [Paragraph("Vehicle No.", label), Paragraph(gv('vehicle_no'), value),
+             Paragraph("Relationship", label), Paragraph(gv('attendant_relationship'), value)],
         ]
         _gp_aadhaar = _aadhaar_display(payload)
         if _gp_aadhaar:
@@ -5235,20 +5826,20 @@ class PDFService:
         # default Helvetica font and renders as a tofu square).
         if payload.get('override_balance'):
             elements.append(Paragraph(
-                f"OVERRIDE issued with Rs. {float(payload.get('outstanding_at_issue') or 0):,.2f} outstanding",
+                f"OVERRIDE issued with Rs. {_money(payload.get('outstanding_at_issue'))} outstanding",
                 warn))
-            if payload.get('override_reason'):
-                elements.append(Paragraph(f"Reason: {payload['override_reason']}", value))
+            if _esc(payload.get('override_reason')):
+                elements.append(Paragraph(f"Reason: {_esc(payload.get('override_reason'))}", value))
             elements.append(_spacer(1, 10))
         else:
             elements.append(Paragraph("Bill cleared — outstanding balance Rs. 0.00", value))
             elements.append(_spacer(1, 10))
 
-        if payload.get('notes'):
-            elements.append(Paragraph(f"<b>Notes:</b> {payload['notes']}", value))
+        if _esc(payload.get('notes')):
+            elements.append(Paragraph(f"<b>Notes:</b> {_esc(payload.get('notes'))}", value))
             elements.append(_spacer(1, 10))
 
-        elements.append(Paragraph(f"QR Token: {payload.get('qr_token', '-')}",
+        elements.append(Paragraph(f"QR Token: {gv('qr_token')}",
             _paragraph_style('GPQR', parent=self.styles['Normal'],
                 fontSize=7, fontName='Courier', textColor=colors.grey, alignment=1)))
 
@@ -5271,7 +5862,7 @@ class PDFService:
         elements.append(_spacer(1, 14))
         elements.append(_hr_flowable(width="100%", thickness=0.4, color=colors.grey))
         elements.append(_spacer(1, 4))
-        issued_by = payload.get('issued_by_name', '-') or '-'
+        issued_by = gv('issued_by_name')
         footer_data = [[
             lv('Issued by', issued_by),
             lv('Printed by', issued_by),
@@ -5303,7 +5894,8 @@ class PDFService:
         doc = _doc_template(buffer, pagesize=landscape(A4),
             rightMargin=20, leftMargin=20, topMargin=PDF_TOP_MARGIN_PT, bottomMargin=_bottom_margin(24, footer_gap_pt))
         elements = []
-        page_width = landscape(A4)[0] - 40
+        # Frame width from the doc's real page size and margins.
+        page_width = doc.pagesize[0] - doc.leftMargin - doc.rightMargin
 
         title_style = _paragraph_style('Title', parent=self.styles['Title'],
             fontSize=13, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
@@ -5321,17 +5913,17 @@ class PDFService:
             elements.append(_spacer(1, 4))
             elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         else:
-            elements.append(_spacer(1, 50))
+            elements.append(_spacer(1, letterhead_gap_pt))
 
         elements.append(_spacer(1, 6))
         elements.append(Paragraph(
-            f"DOCTOR PRODUCTIVITY — {payload.get('date_from', '')} to {payload.get('date_to', '')}",
+            f"DOCTOR PRODUCTIVITY — {_esc(payload.get('date_from'))} to {_esc(payload.get('date_to'))}",
             _paragraph_style('H', parent=self.styles['Normal'], fontSize=12, alignment=1,
                 fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=2)))
-        elements.append(Paragraph(f"{payload.get('doctor_count', 0)} doctor(s)", sub_style))
+        elements.append(Paragraph(f"{_esc(payload.get('doctor_count'), empty='0')} doctor(s)", sub_style))
         elements.append(_spacer(1, 6))
 
-        rows = payload.get("rows", [])
+        rows = payload.get("rows") or []
         if not rows:
             elements.append(Paragraph("No activity in this date range.",
                 _paragraph_style('N', parent=self.styles['Normal'], fontSize=10, alignment=1)))
@@ -5339,37 +5931,47 @@ class PDFService:
             header = ["Doctor", "Adm", "Dis", "Death", "Re-30d",
                       "OT-Sur", "OT-An", "Visits", "Avg LOS",
                       "Visit (Rs.)", "OT Surgeon (Rs.)", "OT Anaes (Rs.)", "Total (Rs.)"]
-            data_rows = [[Paragraph(h, cell_b) for h in header]]
+            head_style = _paragraph_style('CellH', parent=cell_b, fontSize=7.5, leading=9)
+            data_rows = [[Paragraph(h, head_style) for h in header]]
+
+            def _cnt(v):
+                return _esc(v, empty='0')
+
             for r in rows:
+                los = r.get("average_los_days")
                 data_rows.append([
-                    Paragraph(r["doctor_name"], cell),
-                    Paragraph(str(r["admissions"]), cell),
-                    Paragraph(str(r["discharges"]), cell),
-                    Paragraph(str(r["deaths"]), cell),
-                    Paragraph(str(r["readmissions_30d"]), cell),
-                    Paragraph(str(r["ot_as_surgeon"]), cell),
-                    Paragraph(str(r["ot_as_anaesthetist"]), cell),
-                    Paragraph(str(r["visits"]), cell),
-                    Paragraph(str(r["average_los_days"]) if r["average_los_days"] is not None else "—", cell),
-                    Paragraph(f'{r["visit_fees_billed"]:,.0f}', cell),
-                    Paragraph(f'{r["ot_surgeon_fees"]:,.0f}', cell),
-                    Paragraph(f'{r["ot_anaesthetist_fees"]:,.0f}', cell),
-                    Paragraph(f'{r["total_billed_attributable"]:,.0f}', cell_b),
+                    Paragraph(_esc(r.get("doctor_name"), empty='—'), cell),
+                    Paragraph(_cnt(r.get("admissions")), cell),
+                    Paragraph(_cnt(r.get("discharges")), cell),
+                    Paragraph(_cnt(r.get("deaths")), cell),
+                    Paragraph(_cnt(r.get("readmissions_30d")), cell),
+                    Paragraph(_cnt(r.get("ot_as_surgeon")), cell),
+                    Paragraph(_cnt(r.get("ot_as_anaesthetist")), cell),
+                    Paragraph(_cnt(r.get("visits")), cell),
+                    Paragraph(_esc(los) if los is not None else "—", cell),
+                    Paragraph(_money(r.get("visit_fees_billed"), decimals=0), cell),
+                    Paragraph(_money(r.get("ot_surgeon_fees"), decimals=0), cell),
+                    Paragraph(_money(r.get("ot_anaesthetist_fees"), decimals=0), cell),
+                    Paragraph(_money(r.get("total_billed_attributable"), decimals=0), cell_b),
                 ])
-            # Column widths sized so the doctor name has room and money cols don't wrap
-            col_widths = [
-                page_width * 0.18,  # doctor
-                page_width * 0.04, page_width * 0.04, page_width * 0.04, page_width * 0.05,  # adm, dis, death, re30
-                page_width * 0.04, page_width * 0.04, page_width * 0.05,  # ot s, ot a, visits
-                page_width * 0.05,  # avg LOS
-                page_width * 0.10, page_width * 0.11, page_width * 0.11, page_width * 0.15,  # money
+            # Fractions sum to 1.0. Count columns are wide enough for their
+            # headers ("Death", "OT-Sur", "Re-30d") at 7.5pt with 4pt padding.
+            fractions = [
+                0.160,                          # doctor
+                0.045, 0.045, 0.050, 0.055,     # adm, dis, death, re30
+                0.055, 0.050, 0.050,            # ot s, ot a, visits
+                0.055,                          # avg LOS
+                0.100, 0.110, 0.110, 0.115,     # money
             ]
+            col_widths = [page_width * f for f in fractions]
             t = Table(data_rows, colWidths=col_widths, repeatRows=1)
             t.setStyle(_table_style([
                 ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e0e0e0')),
                 ('GRID', (0, 0), (-1, -1), 0.4, colors.grey),
                 ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
                 ('ALIGN', (1, 0), (-1, -1), 'RIGHT'),
+                ('LEFTPADDING', (0, 0), (-1, -1), 4),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 4),
                 ('TOPPADDING', (0, 0), (-1, -1), 3),
                 ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
             ]))
@@ -5416,19 +6018,23 @@ class PDFService:
             elements.append(_spacer(1, 6))
             elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         else:
-            elements.append(_spacer(1, 60))
+            elements.append(_spacer(1, letterhead_gap_pt))
 
         elements.append(_spacer(1, 6))
-        elements.append(Paragraph(f"MONTHLY OUTCOMES — {payload.get('month', '')}",
+        elements.append(Paragraph(f"MONTHLY OUTCOMES — {_esc(payload.get('month'))}",
             _paragraph_style('H', parent=self.styles['Normal'], fontSize=14, alignment=1,
                 fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)))
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
 
         # Totals tiles
-        t = payload.get("totals", {})
+        t = payload.get("totals") or {}
+        tile_pad = 4
+        tile_cell_w = page_width / 5
+        tile_w = tile_cell_w - 2 * tile_pad   # exactly the cell's inner width
+
         def _tile(v, l):
-            tbl = Table([[Paragraph(str(v), big)], [Paragraph(l, bigsmall)]],
-                        colWidths=[page_width / 5 - 4])
+            tbl = Table([[Paragraph(_esc(v, empty='0'), big)], [Paragraph(l, bigsmall)]],
+                        colWidths=[tile_w])
             tbl.setStyle(_table_style([('VALIGN', (0, 0), (-1, -1), 'MIDDLE')]))
             return tbl
 
@@ -5437,11 +6043,14 @@ class PDFService:
             _tile(t.get("admissions", 0), "Admissions"),
             _tile(t.get("discharges", 0), "Discharges"),
             _tile(t.get("deaths", 0), "Deaths"),
-            _tile(f'{t.get("mortality_rate_pct", 0)}%', "Mortality"),
-            _tile(f'{t.get("readmission_rate_pct", 0)}%', "Readmit"),
-        ]], colWidths=[page_width / 5] * 5)
+            _tile(f'{_esc(t.get("mortality_rate_pct"), empty="0")}%', "Mortality"),
+            _tile(f'{_esc(t.get("readmission_rate_pct"), empty="0")}%', "Readmit"),
+        ]], colWidths=[tile_cell_w] * 5)
         tiles_row.setStyle(_table_style([
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('LEFTPADDING', (0, 0), (-1, -1), tile_pad),
+            ('RIGHTPADDING', (0, 0), (-1, -1), tile_pad),
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#fafafa')),
             ('BOX', (0, 0), (-1, -1), 0.4, colors.grey),
             ('GRID', (0, 0), (-1, -1), 0.3, colors.lightgrey),
@@ -5461,7 +6070,7 @@ class PDFService:
                 return
             rows = [[Paragraph(key_label, cell_b), Paragraph("Count", cell_b)]]
             for k, v in mapping.items():
-                rows.append([Paragraph(str(k), cell), Paragraph(str(v), cell)])
+                rows.append([Paragraph(_esc(k, empty='—'), cell), Paragraph(_esc(v, empty='0'), cell)])
             t = Table(rows, colWidths=[page_width * 0.7, page_width * 0.3], repeatRows=1)
             t.setStyle(_table_style([
                 ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e0e0e0')),
@@ -5498,7 +6107,8 @@ class PDFService:
                      Paragraph(str(overall.get("mean", '—')), cell), Paragraph(str(overall.get("median", '—')), cell),
                      Paragraph(str(overall.get("min", '—')), cell), Paragraph(str(overall.get("max", '—')), cell)])
         for dept, s in (los.get("by_department") or {}).items():
-            rows.append([Paragraph(dept, cell), Paragraph(str(s.get("count", 0)), cell),
+            s = s or {}
+            rows.append([Paragraph(_esc(dept, empty='—'), cell), Paragraph(str(s.get("count", 0)), cell),
                          Paragraph(str(s.get("mean", '—')), cell), Paragraph(str(s.get("median", '—')), cell),
                          Paragraph(str(s.get("min", '—')), cell), Paragraph(str(s.get("max", '—')), cell)])
         los_table = Table(rows, colWidths=[page_width * 0.34] + [page_width * 0.132] * 5, repeatRows=1)
@@ -5546,7 +6156,7 @@ class PDFService:
             elements.append(_spacer(1, 6))
             elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         else:
-            elements.append(_spacer(1, 80))
+            elements.append(_spacer(1, letterhead_gap_pt))
 
         elements.append(_spacer(1, 8))
         elements.append(Paragraph("NURSE SHIFT HANDOVER",
@@ -5556,16 +6166,16 @@ class PDFService:
         elements.append(_spacer(1, 6))
 
         meta_rows = [
-            [Paragraph("Patient:", label), Paragraph(str(payload.get('patient_name', '')), value)],
-            [Paragraph("MRN:", label), Paragraph(str(payload.get('mrn', '')), value)],
-            [Paragraph("Admission No:", label), Paragraph(str(payload.get('admission_number', '')), value)],
+            [Paragraph("Patient:", label), Paragraph(_esc(payload.get('patient_name')), value)],
+            [Paragraph("MRN:", label), Paragraph(_esc(payload.get('mrn')), value)],
+            [Paragraph("Admission No:", label), Paragraph(_esc(payload.get('admission_number')), value)],
             [Paragraph("Room / Bed:", label),
-             Paragraph(f"{payload.get('room', '')} / {payload.get('bed', '')}", value)],
-            [Paragraph("Shift Ending:", label), Paragraph(str(payload.get('from_shift', '')).title(), value)],
+             Paragraph(f"{_esc(payload.get('room'))} / {_esc(payload.get('bed'))}", value)],
+            [Paragraph("Shift Ending:", label), Paragraph(_esc(str(payload.get('from_shift') or '').title()), value)],
             [Paragraph("Handover At:", label), Paragraph(_fmt_system_dt(payload.get('handover_date', ''), fmt="%d/%m/%Y %H:%M", empty=""), value)],
-            [Paragraph("From Nurse:", label), Paragraph(str(payload.get('from_nurse', '')), value)],
-            [Paragraph("To Nurse:", label), Paragraph(str(payload.get('to_nurse', '') or '— (unassigned)'), value)],
-            [Paragraph("Acknowledged:", label), Paragraph(str(payload.get('acknowledged_at', '') or '— pending'), value)],
+            [Paragraph("From Nurse:", label), Paragraph(_esc(payload.get('from_nurse')), value)],
+            [Paragraph("To Nurse:", label), Paragraph(_esc(payload.get('to_nurse'), empty='— (unassigned)'), value)],
+            [Paragraph("Acknowledged:", label), Paragraph(_esc(payload.get('acknowledged_at'), empty='— pending'), value)],
         ]
         _ho_aadhaar = _aadhaar_display(payload)
         if _ho_aadhaar:
@@ -5585,16 +6195,17 @@ class PDFService:
             ("On-Call Contacts", "on_call_contacts"),
             ("Notes", "notes"),
         ]:
-            txt = (payload.get(key) or "").strip()
+            txt = _esc(str(payload.get(key) or "").strip())
             if not txt:
                 continue
-            elements.append(Paragraph(sec_title, section))
-            elements.append(Paragraph(txt.replace('\n', '<br/>'), body))
+            elements.append(Paragraph(sec_title, _paragraph_style(
+                'SectionKWN', parent=section, keepWithNext=1)))
+            elements.append(Paragraph(txt, body))
 
         elements.append(_spacer(1, 20))
         sig_table = Table([[
-            Paragraph(f"____________________<br/>Outgoing Nurse: {payload.get('from_nurse', '')}", value),
-            Paragraph(f"____________________<br/>Incoming Nurse: {payload.get('to_nurse', '') or '___________________'}", value),
+            Paragraph(f"____________________<br/>Outgoing Nurse: {_esc(payload.get('from_nurse'))}", value),
+            Paragraph(f"____________________<br/>Incoming Nurse: {_esc(payload.get('to_nurse'), empty='___________________')}", value),
         ]], colWidths=[page_width / 2, page_width / 2])
         sig_table.setStyle(_table_style([('VALIGN', (0, 0), (-1, -1), 'TOP'),
                                        ('TOPPADDING', (0, 0), (-1, -1), 30)]))
@@ -5637,7 +6248,7 @@ class PDFService:
             elements.append(_spacer(1, 6))
             elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         else:
-            elements.append(_spacer(1, 60))
+            elements.append(_spacer(1, letterhead_gap_pt))
 
         elements.append(_spacer(1, 6))
         as_of = payload.get("as_of", "")
@@ -5648,30 +6259,34 @@ class PDFService:
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
 
         # Totals strip — five tiles
-        t = payload.get("totals", {})
-        tile = lambda v, l: Table([[Paragraph(str(v), big)], [Paragraph(l, bigsmall)]],
-            colWidths=[page_width / 5 - 4])
-        for tbl in (tile(t.get("total_beds", 0), "Total beds"),
-                    tile(t.get("occupied", 0), "Occupied"),
-                    tile(t.get("free", 0), "Free"),
-                    tile(t.get("cleaning", 0), "Cleaning"),
-                    tile(f'{t.get("occupancy_pct", 0)}%', "Occupancy")):
+        t = payload.get("totals") or {}
+        tile_pad = 4
+        tile_cell_w = page_width / 5
+        tile_w = tile_cell_w - 2 * tile_pad   # exactly the cell's inner width
+
+        def tile(v, l):
+            tbl = Table([[Paragraph(_esc(v, empty='0'), big)], [Paragraph(l, bigsmall)]],
+                        colWidths=[tile_w])
             tbl.setStyle(_table_style([('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
                 ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f5f5f5')),
                 ('BOX', (0, 0), (-1, -1), 0.4, colors.grey)]))
+            return tbl
+
         elements.append(_spacer(1, 8))
         tiles_row = Table([[
             tile(t.get("total_beds", 0), "Total beds"),
             tile(t.get("occupied", 0), "Occupied"),
             tile(t.get("free", 0), "Free"),
             tile(t.get("cleaning", 0), "Cleaning"),
-            tile(f'{t.get("occupancy_pct", 0)}%', "Occupancy"),
-        ]], colWidths=[page_width / 5] * 5)
+            tile(f'{_esc(t.get("occupancy_pct"), empty="0")}%', "Occupancy"),
+        ]], colWidths=[tile_cell_w] * 5)
         tiles_row.setStyle(_table_style([
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#fafafa')),
-            ('BOX', (0, 0), (-1, -1), 0.4, colors.grey),
-            ('GRID', (0, 0), (-1, -1), 0.3, colors.lightgrey),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('LEFTPADDING', (0, 0), (-1, -1), tile_pad),
+            ('RIGHTPADDING', (0, 0), (-1, -1), tile_pad),
+            ('TOPPADDING', (0, 0), (-1, -1), tile_pad),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), tile_pad),
         ]))
         elements.append(tiles_row)
 
@@ -5685,17 +6300,17 @@ class PDFService:
         elements.append(Paragraph("Per-ward / department", section))
         rows = [[Paragraph(h, cell_b) for h in
                  ["Department", "Rooms", "Total beds", "Occupied", "Free", "Cleaning", "On leave"]]]
-        for d in payload.get("by_department", []):
+        for d in payload.get("by_department") or []:
             rows.append([
-                Paragraph(d["department"], cell),
-                Paragraph(str(d["rooms"]), cell),
-                Paragraph(str(d["total_beds"]), cell),
-                Paragraph(str(d["occupied"]), cell),
-                Paragraph(str(d["free"]), cell),
-                Paragraph(str(d["cleaning"]), cell),
-                Paragraph(str(d.get("on_leave", 0)), cell),
+                Paragraph(_esc(d.get("department"), empty='—'), cell),
+                Paragraph(_esc(d.get("rooms"), empty='0'), cell),
+                Paragraph(_esc(d.get("total_beds"), empty='0'), cell),
+                Paragraph(_esc(d.get("occupied"), empty='0'), cell),
+                Paragraph(_esc(d.get("free"), empty='0'), cell),
+                Paragraph(_esc(d.get("cleaning"), empty='0'), cell),
+                Paragraph(_esc(d.get("on_leave"), empty='0'), cell),
             ])
-        dept_table = Table(rows, colWidths=[page_width * 0.30] + [page_width * 0.117] * 6, repeatRows=1)
+        dept_table = Table(rows, colWidths=[page_width * 0.30] + [page_width * 0.70 / 6] * 6, repeatRows=1)
         dept_table.setStyle(_table_style([
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e0e0e0')),
             ('GRID', (0, 0), (-1, -1), 0.4, colors.grey),
@@ -5709,13 +6324,13 @@ class PDFService:
         elements.append(Paragraph("Per room type", section))
         rows = [[Paragraph(h, cell_b) for h in
                  ["Room type", "Total beds", "Occupied", "Free", "Cleaning"]]]
-        for ty in payload.get("by_room_type", []):
+        for ty in payload.get("by_room_type") or []:
             rows.append([
-                Paragraph(ty["room_type"], cell),
-                Paragraph(str(ty["total_beds"]), cell),
-                Paragraph(str(ty["occupied"]), cell),
-                Paragraph(str(ty["free"]), cell),
-                Paragraph(str(ty["cleaning"]), cell),
+                Paragraph(_esc(ty.get("room_type"), empty='—'), cell),
+                Paragraph(_esc(ty.get("total_beds"), empty='0'), cell),
+                Paragraph(_esc(ty.get("occupied"), empty='0'), cell),
+                Paragraph(_esc(ty.get("free"), empty='0'), cell),
+                Paragraph(_esc(ty.get("cleaning"), empty='0'), cell),
             ])
         type_table = Table(rows, colWidths=[page_width * 0.4] + [page_width * 0.15] * 4, repeatRows=1)
         type_table.setStyle(_table_style([
@@ -5776,12 +6391,17 @@ class PDFService:
             'attempted_suicide': 'Attempted Suicide', 'other': 'Other',
         }
 
+        def mv(key, empty='—'):
+            # Table cells cannot split across pages: cap extreme free text.
+            v = mlc_data.get(key)
+            return _esc(None if v is None else str(v)[:1500], empty=empty)
+
         mlc_meta = [
-            [Paragraph("MLC Number:", label), Paragraph(str(mlc_data.get('mlc_number') or '—'), value),
-             Paragraph("MLC Type:", label), Paragraph(mlc_type_labels.get(mlc_data.get('mlc_type'), mlc_data.get('mlc_type') or '—'), value)],
-            [Paragraph("Admission No:", label), Paragraph(str(mlc_data.get('admission_number', '')), value),
+            [Paragraph("MLC Number:", label), Paragraph(mv('mlc_number'), value),
+             Paragraph("MLC Type:", label), Paragraph(_esc(mlc_type_labels.get(mlc_data.get('mlc_type'), mlc_data.get('mlc_type')), empty='—'), value)],
+            [Paragraph("Admission No:", label), Paragraph(mv('admission_number', ''), value),
              Paragraph("Admission Date:", label), Paragraph(_fmt_system_dt(mlc_data.get('admission_date', ''), fmt="%d/%m/%Y %H:%M", empty=""), value)],
-            [Paragraph("Police Informed:", label), Paragraph(str(mlc_data.get('police_station_informed') or '—'), value),
+            [Paragraph("Police Informed:", label), Paragraph(mv('police_station_informed'), value),
              Paragraph("Informed At:", label), Paragraph(_fmt_system_dt(mlc_data.get('mlc_informed_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value)],
         ]
         t = Table(mlc_meta, colWidths=[page_width*0.18, page_width*0.32, page_width*0.18, page_width*0.32])
@@ -5790,12 +6410,12 @@ class PDFService:
 
         elements.append(Paragraph("PATIENT DETAILS", heading))
         pat_meta = [
-            [Paragraph("Name:", label), Paragraph(str(mlc_data.get('patient_name', '')), value),
-             Paragraph("Age / Gender:", label), Paragraph(f"{mlc_data.get('age', '')} / {mlc_data.get('gender', '')}", value)],
-            [Paragraph("Phone:", label), Paragraph(str(mlc_data.get('phone') or '—'), value),
-             Paragraph("Address:", label), Paragraph(str(mlc_data.get('address') or '—'), value)],
-            [Paragraph("Brought By:", label), Paragraph(str(mlc_data.get('brought_by') or '—'), value),
-             Paragraph("Arrival Mode:", label), Paragraph(str(mlc_data.get('arrival_mode') or '—').replace('_', ' ').title(), value)],
+            [Paragraph("Name:", label), Paragraph(mv('patient_name', ''), value),
+             Paragraph("Age / Gender:", label), Paragraph(f"{_esc(mlc_data.get('age'))} / {_esc(mlc_data.get('gender'))}", value)],
+            [Paragraph("Phone:", label), Paragraph(mv('phone'), value),
+             Paragraph("Address:", label), Paragraph(mv('address'), value)],
+            [Paragraph("Brought By:", label), Paragraph(mv('brought_by'), value),
+             Paragraph("Arrival Mode:", label), Paragraph(_esc(str(mlc_data.get('arrival_mode') or '—').replace('_', ' ').title()), value)],
         ]
         _mlc_aadhaar = _aadhaar_display(mlc_data)
         if _mlc_aadhaar:
@@ -5810,12 +6430,12 @@ class PDFService:
         elements.append(Paragraph("CLINICAL FINDINGS ON ARRIVAL", heading))
         body = _paragraph_style('B', parent=self.styles['Normal'],
             fontSize=10, fontName='Helvetica', spaceAfter=4, leading=14)
-        elements.append(Paragraph((mlc_data.get('chief_complaint') or '—').replace('\n', '<br/>'), body))
-        if mlc_data.get('ambulance_details'):
-            elements.append(Paragraph(f"<b>Ambulance:</b> {mlc_data.get('ambulance_details')}", body))
+        elements.append(Paragraph(_esc(mlc_data.get('chief_complaint'), empty='—'), body))
+        if _esc(mlc_data.get('ambulance_details')):
+            elements.append(Paragraph(f"<b>Ambulance:</b> {_esc(mlc_data.get('ambulance_details'))}", body))
 
         elements.append(Paragraph("ATTENDING DOCTOR", heading))
-        elements.append(Paragraph(str(mlc_data.get('doctor_name', '')), body))
+        elements.append(Paragraph(_esc(mlc_data.get('doctor_name')), body))
 
         # Signatures
         elements.append(_spacer(1, 30))
@@ -5870,15 +6490,21 @@ class PDFService:
         elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
         elements.append(_spacer(1, 10))
 
+        def rv(key, empty=''):
+            # Table cells cannot split across pages: cap extreme free text.
+            v = rel.get(key)
+            return _esc(None if v is None else str(v)[:1500], empty=empty)
+
+        _mlc_no = rv('mlc_number')
         meta = [
-            [Paragraph("Patient Name:", label), Paragraph(str(rel.get('patient_name', '')), value),
-             Paragraph("MRN:", label), Paragraph(str(rel.get('mrn', '')), value)],
-            [Paragraph("Age / Gender:", label), Paragraph(f"{rel.get('age', '')} / {rel.get('gender', '')}", value),
-             Paragraph("Admission No:", label), Paragraph(str(rel.get('admission_number', '')), value)],
+            [Paragraph("Patient Name:", label), Paragraph(rv('patient_name'), value),
+             Paragraph("MRN:", label), Paragraph(rv('mrn'), value)],
+            [Paragraph("Age / Gender:", label), Paragraph(f"{rv('age')} / {rv('gender')}", value),
+             Paragraph("Admission No:", label), Paragraph(rv('admission_number'), value)],
             [Paragraph("Date / Time of Death:", label), Paragraph(_fmt_system_dt(rel.get('death_date', ''), fmt="%d/%m/%Y %H:%M", empty=""), value),
-             Paragraph("Attending Doctor:", label), Paragraph(str(rel.get('doctor_name', '')), value)],
-            [Paragraph("MLC:", label), Paragraph(("Yes — " + rel.get('mlc_number', '')) if rel.get('is_mlc') else "No", value),
-             Paragraph("Mortuary Slot:", label), Paragraph(str(rel.get('mortuary_slot') or '—'), value)],
+             Paragraph("Attending Doctor:", label), Paragraph(rv('doctor_name'), value)],
+            [Paragraph("MLC:", label), Paragraph((f"Yes — {_mlc_no}" if _mlc_no else "Yes") if rel.get('is_mlc') else "No", value),
+             Paragraph("Mortuary Slot:", label), Paragraph(rv('mortuary_slot', '—'), value)],
         ]
         _rel_aadhaar = _aadhaar_display(rel)
         if _rel_aadhaar:
@@ -5894,15 +6520,15 @@ class PDFService:
         m = [
             [Paragraph("Body in mortuary:", label), Paragraph(_fmt_system_dt(rel.get('body_in_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value),
              Paragraph("Body out:", label), Paragraph(_fmt_system_dt(rel.get('body_out_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value)],
-            [Paragraph("Embalming:", label), Paragraph("Done — " + (rel.get('embalmed_by') or '') if rel.get('embalming_done') else "Not done", value),
+            [Paragraph("Embalming:", label), Paragraph((f"Done — {rv('embalmed_by')}" if rv('embalmed_by') else "Done") if rel.get('embalming_done') else "Not done", value),
              Paragraph("Embalmed at:", label), Paragraph(_fmt_system_dt(rel.get('embalming_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value)],
             [Paragraph("Post-mortem:", label),
-             Paragraph(("Required @ " + (rel.get('pm_hospital') or '—')) if rel.get('post_mortem_required') else "Not required", value),
+             Paragraph(("Required @ " + rv('pm_hospital', '—')) if rel.get('post_mortem_required') else "Not required", value),
              Paragraph("PM completed:", label), Paragraph(_fmt_system_dt(rel.get('pm_completed_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value)],
-            [Paragraph("PM Doctor:", label), Paragraph(str(rel.get('pm_doctor') or '—'), value),
-             Paragraph("PM Report No.:", label), Paragraph(str(rel.get('pm_report_number') or '—'), value)],
+            [Paragraph("PM Doctor:", label), Paragraph(rv('pm_doctor', '—'), value),
+             Paragraph("PM Report No.:", label), Paragraph(rv('pm_report_number', '—'), value)],
             [Paragraph("Police NOC:", label),
-             Paragraph(("Received #" + (rel.get('police_noc_number') or '')) if rel.get('police_noc_received') else "Not received", value),
+             Paragraph(("Received #" + rv('police_noc_number')) if rel.get('police_noc_received') else "Not received", value),
              Paragraph("NOC at:", label), Paragraph(_fmt_system_dt(rel.get('police_noc_received_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value)],
         ]
         tm = Table(m, colWidths=[page_width*0.18, page_width*0.32, page_width*0.18, page_width*0.32])
@@ -5911,21 +6537,42 @@ class PDFService:
 
         elements.append(Paragraph("RELEASED TO", heading))
         r = [
-            [Paragraph("Name:", label), Paragraph(str(rel.get('released_to_name', '')), value),
-             Paragraph("Relationship:", label), Paragraph(str(rel.get('released_to_relationship', '')), value)],
-            [Paragraph("Phone:", label), Paragraph(str(rel.get('released_to_phone') or '—'), value),
+            [Paragraph("Name:", label), Paragraph(rv('released_to_name'), value),
+             Paragraph("Relationship:", label), Paragraph(rv('released_to_relationship'), value)],
+            [Paragraph("Phone:", label), Paragraph(rv('released_to_phone', '—'), value),
              Paragraph("ID Proof:", label),
-             Paragraph(f"{rel.get('released_to_id_proof_type', '').title()} — {rel.get('released_to_id_proof_number', '')}", value)],
-            [Paragraph("Address:", label), Paragraph(str(rel.get('released_to_address') or '—'), value),
+             Paragraph(" — ".join(p for p in (
+                 _esc(str(rel.get('released_to_id_proof_type') or '').replace('_', ' ').title()),
+                 rv('released_to_id_proof_number'),
+             ) if p) or '—', value)],
+            [Paragraph("Address:", label), Paragraph(rv('released_to_address', '—'), value),
              Paragraph("Released at:", label), Paragraph(_fmt_system_dt(rel.get('body_released_at') or '', fmt="%d/%m/%Y %H:%M", empty="—"), value)],
         ]
         tr = Table(r, colWidths=[page_width*0.18, page_width*0.32, page_width*0.18, page_width*0.32])
         tr.setStyle(_table_style([('VALIGN', (0,0), (-1,-1), 'TOP'), ('BOTTOMPADDING', (0,0), (-1,-1), 4)]))
         elements.append(tr)
 
-        if rel.get('transport_details'):
+        if rv('witness_name') or rv('witness_phone') or rv('witness_id_proof'):
+            elements.append(Paragraph("WITNESS", heading))
+            w = [
+                [Paragraph("Name:", label), Paragraph(rv('witness_name', '—'), value),
+                 Paragraph("Phone:", label), Paragraph(rv('witness_phone', '—'), value)],
+                [Paragraph("ID Proof:", label), Paragraph(rv('witness_id_proof', '—'), value), '', ''],
+            ]
+            tw = Table(w, colWidths=[page_width*0.18, page_width*0.32, page_width*0.18, page_width*0.32])
+            tw.setStyle(_table_style([('VALIGN', (0,0), (-1,-1), 'TOP'), ('BOTTOMPADDING', (0,0), (-1,-1), 4),
+                                      ('SPAN', (1, 1), (3, 1))]))
+            elements.append(tw)
+
+        _transport = _esc(rel.get('transport_details'))
+        if _transport:
             elements.append(Paragraph("TRANSPORT", heading))
-            elements.append(Paragraph(str(rel.get('transport_details')), body))
+            elements.append(Paragraph(_transport, body))
+
+        _rel_notes = _esc(rel.get('notes'))
+        if _rel_notes:
+            elements.append(Paragraph("NOTES", heading))
+            elements.append(Paragraph(_rel_notes, body))
 
         elements.append(Paragraph("DECLARATION", heading))
         elements.append(Paragraph(
@@ -5984,19 +6631,19 @@ class PDFService:
                 full_logo_path = os.path.join(uploads_base, relative)
                 has_logo = os.path.exists(full_logo_path)
 
-            name = (hospital_info.get('name') or 'PHARMACY').upper()
-            header_text_elems = [Paragraph(name, title_style)]
+            name = str(hospital_info.get('name') or 'PHARMACY').upper()
+            header_text_elems = [Paragraph(_esc(name), title_style)]
             sub = hospital_info.get('hospital_subname')
             if sub:
-                header_text_elems.append(Paragraph(sub, sub_style))
+                header_text_elems.append(Paragraph(_esc(sub), sub_style))
             addr = hospital_info.get('address')
             if addr:
-                header_text_elems.append(Paragraph(addr, sub_style))
+                header_text_elems.append(Paragraph(_esc(addr), sub_style))
             contact_parts = []
             if hospital_info.get('email'):
-                contact_parts.append(f"Email: {hospital_info['email']}")
+                contact_parts.append(f"Email: {_esc(hospital_info['email'])}")
             if hospital_info.get('phone'):
-                contact_parts.append(f"Phone: {hospital_info['phone']}")
+                contact_parts.append(f"Phone: {_esc(hospital_info['phone'])}")
             if contact_parts:
                 header_text_elems.append(Paragraph("  |  ".join(contact_parts), sub_style))
 
@@ -6030,6 +6677,68 @@ class PDFService:
         elements.append(Paragraph(title, receipt_title))
         elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         elements.append(_spacer(1, 6))
+
+    @staticmethod
+    def _fit_cell_style(text, width, style, min_size=4.5):
+        """`style`, or a smaller copy so unbroken `text` (batch codes) fits
+        on one line of a `width`-wide cell instead of splitting mid-code."""
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        text = str(text or '')
+        size = float(style.fontSize)
+        if not text or ' ' in text.strip():
+            return style
+        avail = max(1.0, width - 2.5)
+        try:
+            needed = stringWidth(text, style.fontName, size)
+        except Exception:
+            return style
+        if needed <= avail:
+            return style
+        new_size = max(min_size, size * avail / needed)
+        return _paragraph_style(f'{style.name}Fit{new_size:.2f}', parent=style,
+                                fontSize=new_size, leading=max(new_size * 1.2, 1))
+
+    @staticmethod
+    def _items_table_with_tail(rows, col_widths, style_cmds, tail, keep_rows=1):
+        """Items table whose last `keep_rows` item rows, plus the `tail`
+        flowables (totals, footer), are never split across pages.
+
+        The tail goes in as full-width spanned rows guarded by NOSPLIT, so
+        the totals/signature block can't land alone on a page and the
+        continuation page repeats the column header (repeatRows=1). Row
+        index -1 in `style_cmds` means "last item row".
+        """
+        ncols = len(col_widths)
+        last_item = len(rows) - 1
+        data = [list(r) for r in rows]
+        start_tail = len(data)
+        if tail:
+            # One spanned row holding the whole tail: separate rows would
+            # each get the 12pt minimum height of the empty filler cells.
+            data.append([list(tail)] + [''] * (ncols - 1))
+
+        def _fix(coord):
+            c, r = coord
+            return (c, last_item if r == -1 else r)
+
+        cmds = []
+        for cmd in style_cmds:
+            cmds.append((cmd[0], _fix(cmd[1]), _fix(cmd[2]), *cmd[3:]))
+        for r in range(start_tail, len(data)):
+            cmds.extend([
+                ('SPAN', (0, r), (-1, r)),
+                ('ALIGN', (0, r), (-1, r), 'LEFT'),
+                ('LEFTPADDING', (0, r), (-1, r), 0),
+                ('RIGHTPADDING', (0, r), (-1, r), 0),
+                ('TOPPADDING', (0, r), (-1, r), 0),
+                ('BOTTOMPADDING', (0, r), (-1, r), 0),
+            ])
+        if len(data) > start_tail:
+            first_keep = max(1, start_tail - keep_rows)
+            cmds.append(('NOSPLIT', (0, first_keep), (-1, -1)))
+        tbl = Table(data, colWidths=col_widths, repeatRows=1)
+        tbl.setStyle(_table_style(cmds))
+        return tbl
 
     def generate_pharmacy_sale_invoice_pdf(self, sale_data, hospital_info, include_header=True, letterhead_gap_pt=DEFAULT_LETTERHEAD_GAP_PT, footer_gap_pt=0):
         """Retail-style cash/credit pharmacy bill (reference layout).
@@ -6092,7 +6801,7 @@ class PDFService:
             elements.append(Paragraph(esc(name), center_title))
             addr = hospital_info.get('address')
             if addr:
-                elements.append(Paragraph(esc(addr), center_sub))
+                elements.append(Paragraph(_esc(addr), center_sub))
             phone = hospital_info.get('phone')
             if phone:
                 elements.append(Paragraph(f"Phone No : {esc(phone)}", center_sub))
@@ -6147,7 +6856,8 @@ class PDFService:
         # ── Items: 12 columns matching reference ─────────────────────────
         # SNo | Medicine Name | Manufacturer | Sch | Batchno | Exp.Date |
         # Hsn | SGST% | CGST% | Qty | Price | Total Amt
-        col_ws = [22, 108, 58, 22, 48, 42, 38, 32, 32, 32, 42, 50]
+        # Batch gets room for codes like "BATCH-2026-000123" on one line.
+        col_ws = [18, 104, 54, 20, 66, 36, 34, 28, 28, 30, 40, 50]
         # Scale if sum != page_width
         col_sum = sum(col_ws)
         if abs(col_sum - page_width) > 0.5:
@@ -6184,30 +6894,30 @@ class PDFService:
                 return str(val)[:8]
 
         for i, it in enumerate(sale_data.get('items') or [], start=1):
-            qty_text = it.get('qty_display') or f"{it.get('quantity', 0):g}"
-            sgst = it.get('sgst_pct') or 0
-            cgst = it.get('cgst_pct') or 0
+            qty_text = it.get('qty_display') or f"{_num(it.get('quantity')):g}"
+            sgst = _num(it.get('sgst_pct'))
+            cgst = _num(it.get('cgst_pct'))
             # If only combined tax_pct is present, split evenly for display
-            if not sgst and not cgst and (it.get('tax_pct') or 0):
-                half = float(it.get('tax_pct') or 0) / 2.0
+            if not sgst and not cgst and _num(it.get('tax_pct')):
+                half = _num(it.get('tax_pct')) / 2.0
                 sgst = cgst = half
+            batch = str(it.get('batch_number') or '')
             rows.append([
                 Paragraph(str(i), cell_sm),
                 Paragraph(esc(it.get('medicine_name') or ''), cell_sm),
                 Paragraph(esc(it.get('manufacturer') or ''), cell_sm),
                 Paragraph(esc(it.get('schedule') or ''), cell_sm),
-                Paragraph(esc(it.get('batch_number') or ''), cell_sm),
+                Paragraph(esc(batch), self._fit_cell_style(batch, col_ws[4], cell_sm)),
                 Paragraph(esc(_fmt_exp(it.get('expiry_date'))), cell_sm),
                 Paragraph(esc(it.get('hsn_code') or ''), cell_sm),
-                Paragraph(f"{float(sgst):g}", cell_sm),
-                Paragraph(f"{float(cgst):g}", cell_sm),
-                Paragraph(str(qty_text), cell_sm),
-                Paragraph(f"{float(it.get('rate') or 0):.2f}", cell_sm),
-                Paragraph(f"{float(it.get('line_total') or 0):.2f}", cell_sm),
+                Paragraph(f"{sgst:g}", cell_sm),
+                Paragraph(f"{cgst:g}", cell_sm),
+                Paragraph(esc(qty_text), cell_sm),
+                Paragraph(f"{_num(it.get('rate')):.2f}", cell_sm),
+                Paragraph(f"{_num(it.get('line_total')):.2f}", cell_sm),
             ])
 
-        items_tbl = Table(rows, colWidths=col_ws, repeatRows=1)
-        items_tbl.setStyle(_table_style([
+        items_style = [
             ('LINEABOVE', (0, 0), (-1, 0), 0.5, colors.black),
             ('LINEBELOW', (0, 0), (-1, 0), 0.5, colors.black),
             ('LINEBELOW', (0, -1), (-1, -1), 0.5, colors.black),
@@ -6219,19 +6929,19 @@ class PDFService:
             ('RIGHTPADDING', (0, 0), (-1, -1), 1),
             ('TOPPADDING', (0, 0), (-1, -1), 0.5),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 0.5),
-        ]))
-        elements.append(items_tbl)
-        elements.append(_spacer(1, 3))
+        ]
+        # Totals + terms/signature are attached to the items table below so
+        # they never land alone on a page.
+        tail = [_spacer(1, 3)]
 
         # ── Totals: SGST/CGST left; Total/Net/Paid right ──────────────────
-        sgst_tax = float(sale_data.get('sgst_tax') or 0)
-        cgst_tax = float(sale_data.get('cgst_tax') or 0)
-        total_amt = float(sale_data.get('total_amt') if sale_data.get('total_amt') is not None
-                          else sale_data.get('grand_total') or 0)
-        net_amt = float(sale_data.get('net_amt') if sale_data.get('net_amt') is not None
-                        else sale_data.get('grand_total') or 0)
-        paid_amt = float(sale_data.get('paid_amt') if sale_data.get('paid_amt') is not None
-                         else net_amt)
+        sgst_tax = _num(sale_data.get('sgst_tax'))
+        cgst_tax = _num(sale_data.get('cgst_tax'))
+        total_amt = _num(sale_data.get('total_amt') if sale_data.get('total_amt') is not None
+                         else sale_data.get('grand_total'))
+        net_amt = _num(sale_data.get('net_amt') if sale_data.get('net_amt') is not None
+                       else sale_data.get('grand_total'))
+        paid_amt = _num(sale_data.get('paid_amt')) if sale_data.get('paid_amt') is not None else net_amt
         prepared = sale_data.get('prepared_by') or 'PHARMACY'
         printed = sale_data.get('printed_by') or prepared
 
@@ -6243,7 +6953,7 @@ class PDFService:
             Paragraph(f"<b>Printed By :</b> {esc(printed)}", cell),
         ]
         right_lines = []
-        disc = float(sale_data.get('discount_total') or 0)
+        disc = _num(sale_data.get('discount_total'))
         if disc > 0:
             right_lines.append(Paragraph(f"<b>Discount :</b> {disc:.2f}", cell))
         right_lines.extend([
@@ -6269,18 +6979,22 @@ class PDFService:
             ('TOPPADDING', (0, 0), (-1, -1), 0),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
         ]))
-        elements.append(tot_tbl)
+        tail.append(tot_tbl)
 
+        # Long free text stays outside the unsplittable tail (a table row
+        # can't break across pages).
+        after_tail = []
         if is_voided:
-            elements.append(_spacer(1, 3))
-            elements.append(Paragraph(
-                f"<i>VOIDED — {esc(sale_data.get('void_reason') or 'no reason recorded')}</i>",
-                _paragraph_style('PhVoid', parent=cell, fontSize=8, textColor=colors.red),
-            ))
+            void_p = Paragraph(
+                f"<i>VOIDED — {_esc(sale_data.get('void_reason'), empty='no reason recorded')}</i>",
+                _paragraph_style('PhVoid', parent=cell, fontSize=8, leading=10, textColor=colors.red),
+            )
+            short = len(str(sale_data.get('void_reason') or '')) <= 300
+            (tail if short else after_tail).extend([_spacer(1, 3), void_p])
 
-        elements.append(_spacer(1, 3))
-        elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
-        elements.append(_spacer(1, 2))
+        foot_block = [_spacer(1, 3),
+                      _hr_flowable(width="100%", thickness=0.5, color=colors.black),
+                      _spacer(1, 2)]
 
         # ── Footer: Terms | *bill* | Signature ────────────────────────────
         terms_style = _paragraph_style('PhTerms', parent=cell, fontSize=6, leading=7)
@@ -6293,11 +7007,11 @@ class PDFService:
         )
         bill_star = Paragraph(
             f"*{esc(sale_data.get('sale_number') or '')}*",
-            _paragraph_style('PhBillStar', parent=cell, alignment=1, fontSize=7),
+            _paragraph_style('PhBillStar', parent=cell, alignment=1, fontSize=7, leading=8.5),
         )
         sig = Paragraph(
             "<br/>Signature",
-            _paragraph_style('PhSig', parent=cell, alignment=2, fontSize=7),
+            _paragraph_style('PhSig', parent=cell, alignment=2, fontSize=7, leading=8.5),
         )
         foot = Table(
             [[terms, bill_star, sig]],
@@ -6311,7 +7025,14 @@ class PDFService:
             ('TOPPADDING', (0, 0), (-1, -1), 2),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
         ]))
-        elements.append(foot)
+        if after_tail:
+            from reportlab.platypus import KeepTogether
+            elements.append(self._items_table_with_tail(rows, col_ws, items_style, tail))
+            elements.extend(after_tail)
+            elements.append(KeepTogether(foot_block + [foot]))
+        else:
+            elements.append(self._items_table_with_tail(
+                rows, col_ws, items_style, tail + foot_block + [foot]))
 
         _finalize(doc, elements, hospital_info, watermark=watermark)
         buffer.seek(0)
@@ -6383,7 +7104,7 @@ class PDFService:
             elements.append(Paragraph(esc(name), center_title))
             addr = hospital_info.get('address')
             if addr:
-                elements.append(Paragraph(esc(addr), center_sub))
+                elements.append(Paragraph(_esc(addr), center_sub))
             phone = hospital_info.get('phone')
             if phone:
                 elements.append(Paragraph(f"Phone No : {esc(phone)}", center_sub))
@@ -6443,11 +7164,12 @@ class PDFService:
         if gst_treatment == 'none':
             gst_cols = []
         elif gst_treatment == 'inter':
-            gst_cols = [("IGST%", 32)]
+            gst_cols = [("IGST%", 28)]
         else:
-            gst_cols = [("SGST%", 32), ("CGST%", 32)]
-        name_w = 108 + (64 - sum(w for _, w in gst_cols))
-        col_ws = [22, name_w, 58, 22, 48, 42, 38] + [w for _, w in gst_cols] + [32, 42, 50]
+            gst_cols = [("SGST%", 28), ("CGST%", 28)]
+        name_w = 104 + (56 - sum(w for _, w in gst_cols))
+        # Batch wide enough for "BATCH-2026-000123" on one line.
+        col_ws = [18, name_w, 54, 20, 66, 36, 34] + [w for _, w in gst_cols] + [30, 40, 50]
         col_sum = sum(col_ws)
         if abs(col_sum - page_width) > 0.5:
             scale = page_width / col_sum
@@ -6484,35 +7206,35 @@ class PDFService:
         for i, it in enumerate(purchase_data.get('items') or [], start=1):
             qty_text = it.get('qty_display')
             if not qty_text:
-                qty = float(it.get('quantity') or 0)
-                free = float(it.get('free_quantity') or 0)
+                qty = _num(it.get('quantity'))
+                free = _num(it.get('free_quantity'))
                 qty_text = f"{qty:g}+{free:g}" if free > 0 else f"{qty:g}"
-            sgst = float(it.get('sgst_pct') or 0)
-            cgst = float(it.get('cgst_pct') or 0)
-            igst = float(it.get('igst_pct') or 0) or (sgst + cgst)
+            sgst = _num(it.get('sgst_pct'))
+            cgst = _num(it.get('cgst_pct'))
+            igst = _num(it.get('igst_pct')) or (sgst + cgst)
             if gst_treatment == 'none':
                 gst_cells = []
             elif gst_treatment == 'inter':
                 gst_cells = [Paragraph(f"{igst:g}", cell_sm)]
             else:
                 gst_cells = [Paragraph(f"{sgst:g}", cell_sm), Paragraph(f"{cgst:g}", cell_sm)]
-            rate = float(it.get('purchase_rate') or it.get('rate') or 0)
+            rate = _num(it.get('purchase_rate') or it.get('rate'))
+            batch = str(it.get('batch_number') or '')
             rows.append([
                 Paragraph(str(i), cell_sm),
                 Paragraph(esc(it.get('medicine_name') or ''), cell_sm),
                 Paragraph(esc(it.get('manufacturer') or ''), cell_sm),
                 Paragraph(esc(it.get('schedule') or ''), cell_sm),
-                Paragraph(esc(it.get('batch_number') or ''), cell_sm),
+                Paragraph(esc(batch), self._fit_cell_style(batch, col_ws[4], cell_sm)),
                 Paragraph(esc(_fmt_exp(it.get('expiry_date'))), cell_sm),
                 Paragraph(esc(it.get('hsn_code') or ''), cell_sm),
                 *gst_cells,
-                Paragraph(str(qty_text), cell_sm),
+                Paragraph(esc(qty_text), cell_sm),
                 Paragraph(f"{rate:.2f}", cell_sm),
-                Paragraph(f"{float(it.get('line_total') or 0):.2f}", cell_sm),
+                Paragraph(f"{_num(it.get('line_total')):.2f}", cell_sm),
             ])
 
-        items_tbl = Table(rows, colWidths=col_ws, repeatRows=1)
-        items_tbl.setStyle(_table_style([
+        items_style = [
             ('LINEABOVE', (0, 0), (-1, 0), 0.5, colors.black),
             ('LINEBELOW', (0, 0), (-1, 0), 0.5, colors.black),
             ('LINEBELOW', (0, -1), (-1, -1), 0.5, colors.black),
@@ -6524,24 +7246,24 @@ class PDFService:
             ('RIGHTPADDING', (0, 0), (-1, -1), 1),
             ('TOPPADDING', (0, 0), (-1, -1), 0.5),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 0.5),
-        ]))
-        elements.append(items_tbl)
-        elements.append(_spacer(1, 3))
+        ]
+        # Totals + terms/signature ride on the items table (see sale invoice).
+        tail = [_spacer(1, 3)]
 
         # ── Totals: SGST/CGST left; discounts + grand total right ─────────
-        sgst_tax = float(purchase_data.get('sgst_tax') or 0)
-        cgst_tax = float(purchase_data.get('cgst_tax') or 0)
-        total_amt = float(purchase_data.get('total_amt') if purchase_data.get('total_amt') is not None
-                          else purchase_data.get('subtotal') or 0)
-        net_amt = float(purchase_data.get('net_amt') if purchase_data.get('net_amt') is not None
-                        else purchase_data.get('grand_total') or 0)
+        sgst_tax = _num(purchase_data.get('sgst_tax'))
+        cgst_tax = _num(purchase_data.get('cgst_tax'))
+        total_amt = _num(purchase_data.get('total_amt') if purchase_data.get('total_amt') is not None
+                         else purchase_data.get('subtotal'))
+        net_amt = _num(purchase_data.get('net_amt') if purchase_data.get('net_amt') is not None
+                       else purchase_data.get('grand_total'))
         prepared = purchase_data.get('prepared_by') or 'PHARMACY'
         printed = purchase_data.get('printed_by') or prepared
 
-        bill_disc = float(purchase_data.get('bill_discount_amount') or 0)
-        line_disc = max(0.0, float(purchase_data.get('total_discount') or 0) - bill_disc)
+        bill_disc = _num(purchase_data.get('bill_discount_amount'))
+        line_disc = max(0.0, _num(purchase_data.get('total_discount')) - bill_disc)
 
-        igst_tax = float(purchase_data.get('igst_tax') or 0)
+        igst_tax = _num(purchase_data.get('igst_tax'))
         if gst_treatment == 'none':
             gst_lines = [Paragraph(
                 f"<i>GST not applicable — {esc((supplier_gst_type or 'unregistered').lower())} supplier</i>",
@@ -6561,13 +7283,13 @@ class PDFService:
             Paragraph(f"<b>Printed By :</b> {esc(printed)}", cell),
         ]
         right_lines = [
-            Paragraph(f"<b>Subtotal :</b> {float(purchase_data.get('subtotal') or 0):.2f}", cell),
+            Paragraph(f"<b>Subtotal :</b> {_num(purchase_data.get('subtotal')):.2f}", cell),
         ]
         if line_disc > 0:
             right_lines.append(Paragraph(f"<b>Line Discount :</b> {line_disc:.2f}", cell))
         if bill_disc > 0:
             right_lines.append(Paragraph(f"<b>Bill Discount :</b> {bill_disc:.2f}", cell))
-        total_tax = float(purchase_data.get('total_tax') or 0)
+        total_tax = _num(purchase_data.get('total_tax'))
         if gst_treatment != 'none' and total_tax > 0 and (sgst_tax + cgst_tax + igst_tax) < 0.01:
             right_lines.append(Paragraph(f"<b>Tax :</b> {total_tax:.2f}", cell))
         right_lines.extend([
@@ -6586,25 +7308,31 @@ class PDFService:
             ('TOPPADDING', (0, 0), (-1, -1), 0),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
         ]))
-        elements.append(tot_tbl)
+        tail.append(tot_tbl)
 
+        # Free text joins the unsplittable tail only while short; a long
+        # reason/notes would make a table row taller than the page.
+        extra = []
+        extra_len = 0
         if status in ('revoked', 'revoked_partial'):
-            elements.append(_spacer(1, 3))
-            elements.append(Paragraph(
-                f"<i>REVOKED — {esc(purchase_data.get('revoke_reason') or 'no reason recorded')}</i>",
-                _paragraph_style('PhPurchRev', parent=cell, fontSize=8, textColor=colors.red),
-            ))
+            extra_len += len(str(purchase_data.get('revoke_reason') or ''))
+            extra.extend([_spacer(1, 3), Paragraph(
+                f"<i>REVOKED — {_esc(purchase_data.get('revoke_reason'), empty='no reason recorded')}</i>",
+                _paragraph_style('PhPurchRev', parent=cell, fontSize=8, leading=10, textColor=colors.red),
+            )])
 
         if purchase_data.get('notes'):
-            elements.append(_spacer(1, 2))
-            elements.append(Paragraph(
-                f"<b>Notes :</b> {esc(purchase_data.get('notes'))}",
-                _paragraph_style('PhPurchNotes', parent=cell, fontSize=6.5),
-            ))
+            extra_len += len(str(purchase_data.get('notes') or ''))
+            extra.extend([_spacer(1, 2), Paragraph(
+                f"<b>Notes :</b> {_esc(purchase_data.get('notes'))}",
+                _paragraph_style('PhPurchNotes', parent=cell, fontSize=6.5, leading=8),
+            )])
+        after_tail = []
+        (tail if extra_len <= 300 else after_tail).extend(extra)
 
-        elements.append(_spacer(1, 3))
-        elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
-        elements.append(_spacer(1, 2))
+        foot_block = [_spacer(1, 3),
+                      _hr_flowable(width="100%", thickness=0.5, color=colors.black),
+                      _spacer(1, 2)]
 
         # ── Footer: Terms | *purchase#* | Signature ───────────────────────
         terms_style = _paragraph_style('PhPurchTerms', parent=cell, fontSize=6, leading=7)
@@ -6617,11 +7345,11 @@ class PDFService:
         )
         purch_star = Paragraph(
             f"*{esc(purchase_data.get('purchase_number') or '')}*",
-            _paragraph_style('PhPurchStar', parent=cell, alignment=1, fontSize=7),
+            _paragraph_style('PhPurchStar', parent=cell, alignment=1, fontSize=7, leading=8.5),
         )
         sig = Paragraph(
             "<br/>Signature",
-            _paragraph_style('PhPurchSig', parent=cell, alignment=2, fontSize=7),
+            _paragraph_style('PhPurchSig', parent=cell, alignment=2, fontSize=7, leading=8.5),
         )
         foot = Table(
             [[terms, purch_star, sig]],
@@ -6635,7 +7363,14 @@ class PDFService:
             ('TOPPADDING', (0, 0), (-1, -1), 2),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
         ]))
-        elements.append(foot)
+        if after_tail:
+            from reportlab.platypus import KeepTogether
+            elements.append(self._items_table_with_tail(rows, col_ws, items_style, tail))
+            elements.extend(after_tail)
+            elements.append(KeepTogether(foot_block + [foot]))
+        else:
+            elements.append(self._items_table_with_tail(
+                rows, col_ws, items_style, tail + foot_block + [foot]))
 
         _finalize(doc, elements, hospital_info, watermark=watermark)
         buffer.seek(0)
@@ -6655,15 +7390,15 @@ class PDFService:
         cell = _paragraph_style('C', parent=self.styles['Normal'], fontSize=8,
             fontName='Helvetica', textColor=colors.black, leading=11)
         def lv(label, value):
-            return Paragraph(f"<b>{label}:</b> {value}", cell)
+            return Paragraph(f"<b>{label}:</b> {_esc(value)}", cell)
 
         meta_rows = [
-            [lv("Transfer #", transfer_data.get('transfer_number', '')),
-             lv("Date", str(transfer_data.get('entry_date') or '')),
-             lv("Status", (transfer_data.get('status') or '—').upper())],
+            [lv("Transfer #", transfer_data.get('transfer_number') or '—'),
+             lv("Date", _fmt_bill_date(transfer_data.get('entry_date'), empty="—") or '—'),
+             lv("Status", str(transfer_data.get('status') or '—').upper())],
             [lv("From", transfer_data.get('from_store_name') or '—'),
              lv("To", transfer_data.get('to_store_name') or '—'),
-             lv("Items", str(transfer_data.get('item_count') or 0))],
+             lv("Items", str(transfer_data.get('item_count') or len(transfer_data.get('items') or [])))],
         ]
         meta = Table(meta_rows, colWidths=[page_width / 3] * 3)
         meta.setStyle(_table_style([
@@ -6682,24 +7417,27 @@ class PDFService:
         rows = [[Paragraph("#", header_p), Paragraph("Medicine", header_p),
                  Paragraph("Batch", header_p), Paragraph("Qty", header_p)]]
         for i, it in enumerate(transfer_data.get('items') or [], start=1):
+            qty = it.get('quantity')
             rows.append([
                 Paragraph(str(i), cell),
-                Paragraph(str(it.get('medicine_name') or ''), cell),
-                Paragraph(str(it.get('batch_number') or ''), cell),
-                Paragraph(str(it.get('quantity') or ''), cell),
+                Paragraph(_esc(it.get('medicine_name')), cell),
+                Paragraph(_esc(it.get('batch_number')), cell),
+                Paragraph(f"{qty:g}" if isinstance(qty, (int, float)) else _esc(qty), cell),
             ])
-        tbl = Table(rows, colWidths=[page_width * 0.06, page_width * 0.44, page_width * 0.25, page_width * 0.25])
+        tbl = Table(rows, colWidths=[page_width * 0.06, page_width * 0.44, page_width * 0.25, page_width * 0.25],
+                    repeatRows=1)
         tbl.setStyle(_table_style([
             ('BOX', (0, 0), (-1, -1), 0.5, colors.black),
             ('INNERGRID', (0, 0), (-1, -1), 0.25, colors.grey),
             ('BACKGROUND', (0, 0), (-1, 0), colors.lightgrey),
+            ('ALIGN', (3, 1), (3, -1), 'RIGHT'),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ]))
         elements.append(tbl)
 
         if transfer_data.get('notes'):
             elements.append(_spacer(1, 10))
-            elements.append(Paragraph(f"<b>Notes:</b> {transfer_data['notes']}",
+            elements.append(Paragraph(f"<b>Notes:</b> {_esc(transfer_data['notes'])}",
                 _paragraph_style('N', parent=cell, fontSize=8, leading=11)))
 
         _finalize(doc, elements, hospital_info)
@@ -6725,10 +7463,10 @@ class PDFService:
         cell = _paragraph_style('C', parent=self.styles['Normal'], fontSize=8,
             fontName='Helvetica', textColor=colors.black, leading=11)
         def lv(label, value):
-            return Paragraph(f"<b>{label}:</b> {value}", cell)
+            return Paragraph(f"<b>{label}:</b> {_esc(value)}", cell)
 
         meta_rows = [
-            [lv("Rx #", dispense_data.get('prescription_number', '')),
+            [lv("Rx #", dispense_data.get('prescription_number') or '—'),
              lv("Patient", dispense_data.get('patient_name') or '—')],
             [lv("Doctor", dispense_data.get('doctor_name') or '—'),
              lv("Dispensed by", dispense_data.get('dispensed_by') or '—')],
@@ -6761,17 +7499,20 @@ class PDFService:
             Paragraph("Batch", header_p), Paragraph("Quantity", header_p),
         ]]
         for i, ln in enumerate(dispense_data.get('lines') or [], start=1):
+            qty = ln.get('quantity')
             rows.append([
                 Paragraph(str(i), cell),
-                Paragraph(str(ln.get('medicine_name') or ''), cell),
-                Paragraph(str(ln.get('batch_number') or '—'), cell),
-                Paragraph(f"{ln.get('quantity', 0)}", cell),
+                Paragraph(_esc(ln.get('medicine_name')), cell),
+                Paragraph(_esc(ln.get('batch_number'), empty='—'), cell),
+                Paragraph(f"{qty:g}" if isinstance(qty, (int, float)) else _esc(qty, empty='0'), cell),
             ])
-        tbl = Table(rows, colWidths=[20, page_width - 200, 80, 80])
+        # '#' wide enough for 3 digits; widths sum to page_width.
+        tbl = Table(rows, colWidths=[28, page_width - 188, 80, 80], repeatRows=1)
         tbl.setStyle(_table_style([
             ('BOX', (0, 0), (-1, -1), 0.5, colors.black),
             ('INNERGRID', (0, 0), (-1, -1), 0.25, colors.grey),
             ('BACKGROUND', (0, 0), (-1, 0), colors.lightgrey),
+            ('ALIGN', (0, 1), (0, -1), 'CENTER'),
             ('ALIGN', (3, 1), (3, -1), 'RIGHT'),
             ('FONTSIZE', (0, 0), (-1, -1), 8),
         ]))
@@ -6779,7 +7520,7 @@ class PDFService:
 
         if dispense_data.get('notes'):
             elements.append(_spacer(1, 8))
-            elements.append(Paragraph(f"<b>Notes:</b> {dispense_data['notes']}",
+            elements.append(Paragraph(f"<b>Notes:</b> {_esc(dispense_data['notes'])}",
                 _paragraph_style('N', parent=cell, fontSize=8, leading=11)))
 
         _finalize(doc, elements, hospital_info)
@@ -6807,8 +7548,8 @@ class PDFService:
             fontName='Helvetica', textColor=colors.black, leading=10)
         if period:
             elements.append(Paragraph(
-                f"<b>Period:</b> {period.get('from') or '—'} to {period.get('to') or '—'} "
-                f"&nbsp;&nbsp;&nbsp;<b>Entries:</b> {len(rows)}",
+                f"<b>Period:</b> {_esc(period.get('from'), empty='—')} to {_esc(period.get('to'), empty='—')} "
+                f"&nbsp;&nbsp;&nbsp;<b>Entries:</b> {len(rows or [])}",
                 _paragraph_style('P', parent=cell, fontSize=9)))
             elements.append(_spacer(1, 6))
 
@@ -6822,21 +7563,23 @@ class PDFService:
         ]]
         for r in rows or []:
             d_str = _fmt_bill_date(r.get('sale_date'), empty="")
+            qty = r.get('quantity')
             out.append([
-                Paragraph(d_str, cell),
-                Paragraph(str(r.get('sale_number') or ''), cell),
-                Paragraph(str(r.get('medicine_name') or ''), cell),
-                Paragraph(str(r.get('schedule') or '').replace('_', ' ').title(), cell),
-                Paragraph(f"{r.get('quantity', 0)}", cell),
-                Paragraph(str(r.get('batch_number') or '—'), cell),
-                Paragraph(str(r.get('patient_name') or '—'), cell),
-                Paragraph(str(r.get('patient_phone') or '—'), cell),
-                Paragraph(str(r.get('doctor_name') or '—'), cell),
+                Paragraph(_esc(d_str), cell),
+                Paragraph(_esc(r.get('sale_number')), cell),
+                Paragraph(_esc(r.get('medicine_name')), cell),
+                Paragraph(_esc(str(r.get('schedule') or '').replace('_', ' ').title()), cell),
+                Paragraph(f"{qty:g}" if isinstance(qty, (int, float)) else _esc(qty, empty='0'), cell),
+                Paragraph(_esc(r.get('batch_number'), empty='—'), cell),
+                Paragraph(_esc(r.get('patient_name'), empty='—'), cell),
+                Paragraph(_esc(r.get('patient_phone'), empty='—'), cell),
+                Paragraph(_esc(r.get('doctor_name'), empty='—'), cell),
             ])
-        tbl = Table(out, colWidths=[
-            65, 70, page_width * 0.18, 55, 28, 55,
-            page_width * 0.15, 60, page_width * 0.13,
-        ], repeatRows=1)
+        # Relative weights scaled to the page (the old fixed widths ran
+        # ~45pt past the right margin on A4).
+        weights = [60, 66, 92, 50, 28, 58, 82, 58, 70]
+        col_ws = [page_width * w / sum(weights) for w in weights]
+        tbl = Table(out, colWidths=col_ws, repeatRows=1)
         tbl.setStyle(_table_style([
             ('BOX', (0, 0), (-1, -1), 0.5, colors.black),
             ('INNERGRID', (0, 0), (-1, -1), 0.25, colors.grey),
@@ -6901,11 +7644,11 @@ class PDFService:
         sub_bits = []
         if period:
             sub_bits.append(
-                f"<b>Period:</b> {period.get('from') or '—'} to {period.get('to') or '—'}"
+                f"<b>Period:</b> {_esc(period.get('from'), empty='—')} to {_esc(period.get('to'), empty='—')}"
             )
         sub_bits.append(f"<b>Rows:</b> {row_count}")
         for k, v in (meta or {}).items():
-            sub_bits.append(f"<b>{k}:</b> {v}")
+            sub_bits.append(f"<b>{_esc(k)}:</b> {_esc(v)}")
         elements.append(Paragraph("&nbsp;&nbsp;&nbsp;".join(sub_bits), sub))
         elements.append(_spacer(1, 6))
 
@@ -6915,11 +7658,15 @@ class PDFService:
             heading = spec.get("title")
             if heading and len(table_specs) > 1:
                 elements.append(Paragraph(heading, section_p))
-            out = [[Paragraph(c.get('label', c['key']), header_p) for c in cols]]
+            out = [[Paragraph(_esc(c.get('label') or c.get('key')), header_p) for c in cols]]
             for r in spec_rows:
                 cells = []
                 for c in cols:
-                    val = r.get(c['key']) if isinstance(r, dict) else getattr(r, c['key'], None)
+                    key = c.get('key')
+                    if key is None:
+                        val = None
+                    else:
+                        val = r.get(key) if isinstance(r, dict) else getattr(r, key, None)
                     fmt = c.get('formatter')
                     if fmt is not None:
                         s = fmt(val)
@@ -6931,11 +7678,13 @@ class PDFService:
                         s = f"{val:,}"
                     else:
                         s = str(val)
-                    cells.append(Paragraph(s, cell))
+                    s = '' if s is None else str(s)
+                    cells.append(Paragraph(s.replace('\r\n', '\n').replace('\n', '<br/>'), cell))
                 out.append(cells)
             if not cols:
                 return
-            weights = [float(c.get('width', 1)) for c in cols]
+            # width is a relative weight; None/0/junk falls back to 1.
+            weights = [(_num(c.get('width'), 1.0) if _num(c.get('width'), 1.0) > 0 else 1.0) for c in cols]
             total = sum(weights) or 1.0
             col_widths = [page_width * w / total for w in weights]
             tbl = Table(out, colWidths=col_widths, repeatRows=1)
@@ -6947,9 +7696,10 @@ class PDFService:
                 ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ]
             for col_idx, c in enumerate(cols):
-                a = (c.get('align') or 'LEFT').upper()
+                a = str(c.get('align') or 'LEFT').upper()
                 if a in ('RIGHT', 'CENTER'):
-                    style.append(('ALIGN', (col_idx, 1), (col_idx, -1), a))
+                    # Header follows its column so labels sit over the figures.
+                    style.append(('ALIGN', (col_idx, 0), (col_idx, -1), a))
             tbl.setStyle(_table_style(style))
             elements.append(tbl)
 
@@ -6985,21 +7735,21 @@ class PDFService:
         )
 
         def lv(label, value):
-            return Paragraph(f"<b>{label}:</b> {value}", cell)
+            return Paragraph(f"<b>{label}:</b> {_esc(value)}", cell)
 
         sd_str = _fmt_bill_date(sale_data.get("sale_date"), empty="")
 
         meta = Table(
             [
                 [
-                    lv("Sale #", sale_data.get("sale_number", "")),
+                    lv("Sale #", sale_data.get("sale_number") or "—"),
                     lv("Date", sd_str),
-                    lv("Payment", (sale_data.get("payment_type") or "—").upper()),
+                    lv("Payment", str(sale_data.get("payment_type") or "—").upper()),
                 ],
                 [
                     lv("Customer", sale_data.get("customer_name") or "Walk-in"),
                     lv("Phone", sale_data.get("customer_phone") or "—"),
-                    lv("Status", (sale_data.get("status") or "—").upper()),
+                    lv("Status", str(sale_data.get("status") or "—").upper()),
                 ],
             ],
             colWidths=[page_width / 3] * 3,
@@ -7025,19 +7775,20 @@ class PDFService:
             Paragraph("Amount", header_p),
         ]]
         for i, it in enumerate(sale_data.get("items") or [], start=1):
+            qty = it.get("quantity")
             rows.append([
                 Paragraph(str(i), cell),
-                Paragraph(str(it.get("item_name") or ""), cell),
-                Paragraph(str(it.get("quantity") or 0), cell),
-                Paragraph(f"{float(it.get('unit_price') or 0):.2f}", cell),
-                Paragraph(f"{float(it.get('line_total') or 0):.2f}", cell),
+                Paragraph(_esc(it.get("item_name")), cell),
+                Paragraph(f"{qty:g}" if isinstance(qty, (int, float)) else _esc(qty, empty="0"), cell),
+                Paragraph(_money(it.get('unit_price')), cell),
+                Paragraph(_money(it.get('line_total')), cell),
             ])
-        tbl = Table(rows, colWidths=[30, page_width - 210, 50, 65, 65])
+        tbl = Table(rows, colWidths=[30, page_width - 210, 50, 65, 65], repeatRows=1)
         tbl.setStyle(_table_style([
             ("BOX", (0, 0), (-1, -1), 0.5, colors.black),
             ("INNERGRID", (0, 0), (-1, -1), 0.25, colors.grey),
             ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-            ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
+            ("ALIGN", (2, 0), (-1, -1), "RIGHT"),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LEFTPADDING", (0, 0), (-1, -1), 4),
             ("RIGHTPADDING", (0, 0), (-1, -1), 4),
@@ -7049,13 +7800,14 @@ class PDFService:
 
         totals = Table(
             [
-                [Paragraph("<b>Subtotal</b>", cell), Paragraph(f"₹{float(sale_data.get('subtotal') or 0):.2f}", cell)],
-                [Paragraph("Discount", cell), Paragraph(f"₹{float(sale_data.get('discount_amount') or 0):.2f}", cell)],
-                [Paragraph("<b>Grand Total</b>", cell), Paragraph(f"<b>₹{float(sale_data.get('grand_total') or 0):.2f}</b>", cell)],
+                # "Rs." — the base-14 Helvetica has no ₹ glyph (printed ■).
+                [Paragraph("<b>Subtotal</b>", cell), Paragraph(_money(sale_data.get('subtotal'), prefix="Rs. "), cell)],
+                [Paragraph("Discount", cell), Paragraph(_money(sale_data.get('discount_amount'), prefix="Rs. "), cell)],
+                [Paragraph("<b>Grand Total</b>", cell), Paragraph(f"<b>{_money(sale_data.get('grand_total'), prefix='Rs. ')}</b>", cell)],
             ] + ([
-                [Paragraph("Paid", cell), Paragraph(f"₹{float(sale_data.get('amount_paid') or 0):.2f}", cell)],
-                [Paragraph("<b>Balance</b>", cell), Paragraph(f"<b>₹{float(sale_data.get('balance_due') or 0):.2f}</b>", cell)],
-            ] if float(sale_data.get('balance_due') or 0) > 0.005 else []),
+                [Paragraph("Paid", cell), Paragraph(_money(sale_data.get('amount_paid'), prefix="Rs. "), cell)],
+                [Paragraph("<b>Balance</b>", cell), Paragraph(f"<b>{_money(sale_data.get('balance_due'), prefix='Rs. ')}</b>", cell)],
+            ] if _num(sale_data.get('balance_due')) > 0.005 else []),
             colWidths=[page_width - 100, 100],
         )
         totals.setStyle(_table_style([
@@ -7067,18 +7819,18 @@ class PDFService:
 
         if sale_data.get("notes"):
             elements.append(_spacer(1, 6))
-            elements.append(Paragraph(f"<b>Notes:</b> {sale_data['notes']}", cell))
+            elements.append(Paragraph(f"<b>Notes:</b> {_esc(sale_data['notes'])}", cell))
         if is_voided:
             elements.append(_spacer(1, 8))
             void_style = _paragraph_style(
-                "Void", parent=self.styles["Normal"], fontSize=14,
+                "Void", parent=self.styles["Normal"], fontSize=14, leading=17,
                 alignment=1, fontName="Helvetica-Bold", textColor=colors.red,
             )
             elements.append(Paragraph("*** VOIDED ***", void_style))
             if sale_data.get("void_reason"):
-                elements.append(Paragraph(f"Reason: {sale_data['void_reason']}", cell))
+                elements.append(Paragraph(f"Reason: {_esc(sale_data['void_reason'])}", cell))
 
-        doc.build(elements)
+        _finalize(doc, elements, hospital_info, watermark="VOIDED" if is_voided else None)
         buffer.seek(0)
         return buffer
 
@@ -7114,17 +7866,20 @@ class PDFService:
         )
 
         def lv(label, value):
-            return Paragraph(f"<b>{label}:</b> {value}", cell)
+            if not label:
+                # Blank filler cell: no stray bold ":".
+                return Paragraph("", cell)
+            return Paragraph(f"<b>{label}:</b> {_esc(value)}", cell)
 
         col_w = page_width / 2
         meta = Table(
             [
-                [lv("Settlement #", statement.get("settlement_number", "")),
-                 lv("Generated", _fmt_system_dt(statement.get("generated_at", ""), fmt="%d/%m/%Y %H:%M", empty=""))],
-                [lv("Business Unit", statement.get("unit_label", "")),
+                [lv("Settlement #", statement.get("settlement_number") or "—"),
+                 lv("Generated", _fmt_system_dt(statement.get("generated_at") or "", fmt="%d/%m/%Y %H:%M", empty=""))],
+                [lv("Business Unit", statement.get("unit_label") or ""),
                  lv("Status", str(statement.get("status") or "paid").upper())],
-                [lv("Period", f"{statement.get('period_from', '')} to {statement.get('period_to', '')}"),
-                 lv("Bills covered", statement.get("bill_count", 0))],
+                [lv("Period", f"{statement.get('period_from') or ''} to {statement.get('period_to') or ''}"),
+                 lv("Bills covered", statement.get("bill_count") or 0)],
                 [lv("Payment Mode", str(statement.get("payment_method") or "—").replace("_", " ").title()),
                  lv("Reference", statement.get("payment_reference") or "—")],
                 [lv("Payment Date", _fmt_bill_date(statement.get("payment_date"), empty="—") or "—"),
@@ -7143,15 +7898,16 @@ class PDFService:
         elements.append(meta)
         elements.append(_spacer(1, 10))
 
-        gross = float(statement.get("gross_amount") or 0)
-        pct = float(statement.get("payout_percentage") or 0)
-        payout = float(statement.get("payout_amount") or 0)
-        hosp = float(statement.get("hospital_share") or 0)
+        gross = _num(statement.get("gross_amount"))
+        pct = _num(statement.get("payout_percentage"))
+        payout = _num(statement.get("payout_amount"))
+        hosp = _num(statement.get("hospital_share"))
 
+        # "Rs." — the base-14 Helvetica has no ₹ glyph (printed ■).
         summary = Table(
             [
-                [Paragraph("<b>Description</b>", cell), Paragraph("<b>Amount (₹)</b>", cell)],
-                [Paragraph(f"Gross revenue generated ({statement.get('unit_label', '')})", cell),
+                [Paragraph("<b>Description</b>", cell), Paragraph("<b>Amount (Rs.)</b>", cell)],
+                [Paragraph(f"Gross revenue generated ({_esc(statement.get('unit_label'))})", cell),
                  Paragraph(f"{gross:,.2f}", cell)],
                 [Paragraph(f"Payout share ({pct:g}%)", cell),
                  Paragraph(f"{payout:,.2f}", cell)],
@@ -7185,21 +7941,21 @@ class PDFService:
             hdr = _paragraph_style("SettleHdr", parent=small, fontName="Helvetica-Bold")
             rows = [[
                 Paragraph("Bill #", hdr), Paragraph("Date", hdr),
-                Paragraph("Patient", hdr), Paragraph("Amount (₹)", hdr),
+                Paragraph("Patient", hdr), Paragraph("Amount (Rs.)", hdr),
             ]]
             for b in bills:
                 rows.append([
-                    Paragraph(str(b.get("bill_number") or ""), small),
-                    Paragraph(str(b.get("bill_date") or ""), small),
-                    Paragraph(str(b.get("patient_name") or ""), small),
-                    Paragraph(f"{float(b.get('amount') or 0):,.2f}", small),
+                    Paragraph(_esc(b.get("bill_number")), small),
+                    Paragraph(_esc(_fmt_bill_date(b.get("bill_date"), empty="") or b.get("bill_date")), small),
+                    Paragraph(_esc(b.get("patient_name")), small),
+                    Paragraph(_money(b.get('amount')), small),
                 ])
             btbl = Table(rows, colWidths=[110, 90, page_width - 300, 100], repeatRows=1)
             btbl.setStyle(_table_style([
                 ("BOX", (0, 0), (-1, -1), 0.5, colors.black),
                 ("INNERGRID", (0, 0), (-1, -1), 0.25, colors.grey),
                 ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-                ("ALIGN", (3, 1), (3, -1), "RIGHT"),
+                ("ALIGN", (3, 0), (3, -1), "RIGHT"),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("FONTSIZE", (0, 0), (-1, -1), 8),
             ]))
@@ -7207,12 +7963,12 @@ class PDFService:
 
         if statement.get("notes"):
             elements.append(_spacer(1, 10))
-            elements.append(Paragraph(f"<b>Notes:</b> {statement['notes']}", cell))
+            elements.append(Paragraph(f"<b>Notes:</b> {_esc(statement['notes'])}", cell))
 
         if str(statement.get("status")) == "cancelled":
             elements.append(_spacer(1, 10))
             void_style = _paragraph_style(
-                "SettleVoid", parent=self.styles["Normal"], fontSize=14,
+                "SettleVoid", parent=self.styles["Normal"], fontSize=14, leading=17,
                 alignment=1, fontName="Helvetica-Bold", textColor=colors.red,
             )
             elements.append(Paragraph("*** CANCELLED ***", void_style))
@@ -7314,6 +8070,8 @@ class PDFService:
         elements.append(_spacer(1, 8))
 
         items = doc_data.get("items") or []
+        # Sums to page_width; Rate/Amount fit "1,234,567.00" on one line.
+        col_ws = [28, page_width - 293, 80, 40, 70, 75]
         # items may be pydantic dump dicts or nested
         rows = [[
             Paragraph("#", header_p),
@@ -7329,34 +8087,36 @@ class PDFService:
             rate = it.get("rate")
             if rate is None:
                 rate = it.get("purchase_rate", 0)
+            batch = str(it.get("batch_number") or "")
             rows.append([
                 Paragraph(str(idx), cell),
                 Paragraph(esc(it.get("medicine_name") or it.get("medicine_id") or ""), cell),
-                Paragraph(esc(it.get("batch_number") or ""), cell),
-                Paragraph(f"{float(it.get('quantity') or 0):g}", cell),
-                Paragraph(f"{float(rate or 0):.2f}", cell),
-                Paragraph(f"{float(it.get('line_total') or 0):.2f}", cell),
+                Paragraph(esc(batch), self._fit_cell_style(batch, col_ws[2] - 10, cell, min_size=6)),
+                Paragraph(f"{_num(it.get('quantity')):g}", cell),
+                Paragraph(_money(rate), cell),
+                Paragraph(_money(it.get('line_total')), cell),
             ])
         if len(rows) == 1:
             rows.append([Paragraph("—", cell), Paragraph("No line items", cell),
                          "", "", "", ""])
-        it_table = Table(rows, colWidths=[28, page_width - 220, 70, 40, 50, 50])
+        it_table = Table(rows, colWidths=col_ws, repeatRows=1)
         it_table.setStyle(_table_style([
             ("BACKGROUND", (0, 0), (-1, 0), colors.Color(0.92, 0.92, 0.92)),
             ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("TOPPADDING", (0, 0), (-1, -1), 3),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-            ("ALIGN", (3, 1), (-1, -1), "RIGHT"),
+            ("ALIGN", (3, 0), (-1, -1), "RIGHT"),
         ]))
         elements.append(it_table)
         elements.append(_spacer(1, 8))
-        total = float(doc_data.get("grand_total") or doc_data.get("amount") or 0)
-        elements.append(Paragraph(f"<b>Grand Total: {total:.2f}</b>", cell))
+        total = _num(doc_data.get("grand_total") or doc_data.get("amount"))
+        elements.append(Paragraph(f"<b>Grand Total: {_money(total)}</b>",
+                                  _paragraph_style('PhDocTot', parent=cell, alignment=2)))
         reason = doc_data.get("reason") or doc_data.get("notes")
         if reason:
             elements.append(_spacer(1, 4))
-            elements.append(Paragraph(f"<b>Notes:</b> {esc(reason)}", cell))
+            elements.append(Paragraph(f"<b>Notes:</b> {_esc(reason)}", cell))
 
         _finalize(doc, elements, hospital_info)
         buffer.seek(0)
@@ -7486,13 +8246,14 @@ class PDFService:
             return table
 
         if include_header:
-            elements.append(Paragraph(hospital_info.get('name', 'HOSPITAL').upper(), title_style))
+            elements.append(Paragraph(_esc(str(hospital_info.get('name') or 'HOSPITAL').upper()), title_style))
             if hospital_info.get('address'):
-                elements.append(Paragraph(hospital_info['address'], sub_style))
+                elements.append(Paragraph(_esc(hospital_info['address']), sub_style))
             elements.append(_spacer(1, 6))
             elements.append(_hr_flowable(width="100%", thickness=1, color=colors.black))
         else:
-            elements.append(_spacer(1, letterhead_gap_pt or 60))
+            # 0 is a valid gap (stationery with no letterhead band).
+            elements.append(_spacer(1, letterhead_gap_pt if letterhead_gap_pt is not None else 60))
 
         elements.append(_spacer(1, 6))
         elements.append(Paragraph(
@@ -7509,9 +8270,9 @@ class PDFService:
         specialization = payload.get("specialization") or ""
         date_from = payload.get("date_from") or payload.get("appointment_date") or ""
         date_to = payload.get("date_to") or date_from
-        meta_bits = [doctor_name]
+        meta_bits = [_esc(doctor_name)]
         if specialization:
-            meta_bits.append(specialization)
+            meta_bits.append(_esc(specialization))
         elements.append(Paragraph(" · ".join(meta_bits), sub_style))
         if date_from and date_to and date_from != date_to:
             elements.append(Paragraph(

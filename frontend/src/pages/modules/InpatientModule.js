@@ -701,6 +701,7 @@ const InpatientModule = () => {
       body.append('file', file);
       const res = await axios.post('/api/inpatient/rooms/import', body, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       });
       setRoomImportResult(res.data);
       if (res.data?.ok) {
@@ -1042,6 +1043,7 @@ const InpatientModule = () => {
       body.append('file', file);
       const res = await axios.post('/api/inpatient/room-type-rates/import', body, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       });
       setRoomTypeImportResult(res.data);
       if (res.data?.ok) {

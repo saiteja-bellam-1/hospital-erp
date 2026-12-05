@@ -523,6 +523,10 @@ app.include_router(system.router, prefix="/api/system", tags=["System"])
 app.include_router(module_admin.router, prefix="/api/modules", tags=["Module Administration"])
 app.include_router(hospital_admin.router, prefix="/api/hospital", tags=["Hospital Administration"])
 app.include_router(expenses.router, prefix="/api/hospital", tags=["Front desk expenses"])
+from app.routes import billing_audit_reports as _billing_audit_reports  # noqa: E402
+app.include_router(_billing_audit_reports.router, prefix="/api/hospital", tags=["Billing audit reports"])
+from app.routes import billing_finance_reports as _billing_finance_reports  # noqa: E402
+app.include_router(_billing_finance_reports.router, prefix="/api/hospital", tags=["Billing finance reports"])
 app.include_router(onboarding.router, prefix="/api/onboarding", tags=["Hospital Onboarding"])
 app.include_router(appointments.router, prefix="/api/appointments", tags=["Appointments"])
 app.include_router(consultations.router, prefix="/api/consultations", tags=["Consultations"])
@@ -532,6 +536,12 @@ app.include_router(medicines.router, prefix="/api/medicines", tags=["Medicines"]
 app.include_router(doctor_availability.router, prefix="/api/doctor-availability", tags=["Doctor Availability"])
 app.include_router(lab.router, prefix="/api/lab", tags=["Laboratory"])
 app.include_router(pharmacy.router, prefix="/api/pharmacy", tags=["Pharmacy"])
+from app.routes import pharmacy_reports_ext as _pharmacy_reports_ext  # noqa: E402
+app.include_router(_pharmacy_reports_ext.router, prefix="/api/pharmacy", tags=["Pharmacy reports"])
+from app.routes import pharmacy_item_insights as _pharmacy_item_insights  # noqa: E402
+app.include_router(_pharmacy_item_insights.router, prefix="/api/pharmacy", tags=["Pharmacy item insights"])
+from app.routes import pharmacy_inventory_reports as _pharmacy_inventory_reports  # noqa: E402
+app.include_router(_pharmacy_inventory_reports.router, prefix="/api/pharmacy", tags=["Pharmacy inventory reports"])
 # Additional module routers will be added as they are implemented
 # app.include_router(billing.router, prefix="/api/billing", tags=["Billing"])
 app.include_router(ehr.router, prefix="/api/ehr", tags=["EHR"])

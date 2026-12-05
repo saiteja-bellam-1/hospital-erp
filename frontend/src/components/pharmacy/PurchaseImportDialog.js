@@ -257,6 +257,7 @@ export default function PurchaseImportDialog({ open, onOpenChange, onImported })
         fd.append('row_end', String(Number(re)));
       }
       const res = await axios.post('/api/pharmacy/purchases/import/inspect', fd, {
+        timeout: 120000,
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       setInspect(res.data);
@@ -381,6 +382,7 @@ export default function PurchaseImportDialog({ open, onOpenChange, onImported })
       appendImportFields(fd);
       fd.append('dry_run', dryRun ? 'true' : 'false');
       const res = await axios.post('/api/pharmacy/purchases/import', fd, {
+        timeout: 120000,
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       if (dryRun) {

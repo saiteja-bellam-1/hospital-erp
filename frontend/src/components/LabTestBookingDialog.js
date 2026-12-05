@@ -253,7 +253,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
             {patient ? (
               <div className="shrink-0 rounded-lg bg-blue-50 px-3 py-2">
                 <p className="text-sm font-semibold">{selectedPatient?.first_name} {selectedPatient?.last_name}</p>
-                <p className="text-xs text-gray-500">{selectedPatient?.primary_phone} | {selectedPatient?.gender} | ID: {selectedPatient?.patient_id}</p>
+                <p className="text-xs text-gray-500">{selectedPatient?.primary_phone} | {selectedPatient?.gender} | {selectedPatient?.mrn ? 'MRN' : 'ID'}: {selectedPatient?.mrn || selectedPatient?.patient_id}</p>
               </div>
             ) : (
               <div className="shrink-0">

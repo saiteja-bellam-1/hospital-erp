@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 import io
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, List, Optional
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
@@ -164,6 +164,7 @@ LABEL_LAYOUT_OVERRIDE_KEYS = frozenset({
     "margin_top_mm",
     "margin_left_mm",
     "gutter_mm",
+    "gutter_v_mm",
     "sheet_mode",
     "sheet_width_mm",
     "sheet_height_mm",
@@ -188,6 +189,12 @@ class LabelLayoutConfig:
     show_pharmacy_name: bool = True
     pharmacy_name_override: Optional[str] = None
     dpi: int = DEFAULT_LABEL_DPI
+    # Vertical gap between label rows. None = same as gutter_mm (horizontal).
+    gutter_v_mm: Optional[float] = None
+
+    @property
+    def gap_v_mm(self) -> float:
+        return self.gutter_mm if self.gutter_v_mm is None else self.gutter_v_mm
 
     @classmethod
     def from_dict(cls, data: Optional[dict[str, Any]]) -> "LabelLayoutConfig":
@@ -210,7 +217,17 @@ class LabelLayoutConfig:
             show_pharmacy_name=bool(normalized.get("show_pharmacy_name", True)),
             pharmacy_name_override=normalized.get("pharmacy_name_override") or None,
             dpi=normalize_label_dpi(normalized.get("dpi", DEFAULT_LABEL_DPI)),
+            gutter_v_mm=_optional_gutter(normalized.get("gutter_v_mm")),
         )
+
+
+def _optional_gutter(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        return max(0.0, min(20.0, float(value)))
+    except (TypeError, ValueError):
+        return None
 
 
 def layout_overrides_from_params(
@@ -226,6 +243,7 @@ def layout_overrides_from_params(
     sheet_width_mm: Optional[float] = None,
     sheet_height_mm: Optional[float] = None,
     dpi: Optional[int] = None,
+    gutter_v_mm: Optional[float] = None,
 ) -> dict[str, Any]:
     """Collect non-None layout query params for merge_label_layout."""
     raw = {
@@ -240,6 +258,7 @@ def layout_overrides_from_params(
         "sheet_width_mm": sheet_width_mm,
         "sheet_height_mm": sheet_height_mm,
         "dpi": dpi,
+        "gutter_v_mm": gutter_v_mm,
     }
     return {k: v for k, v in raw.items() if v is not None}
 
@@ -652,13 +671,33 @@ def _draw_patient_file_label(
             _draw_band_text(c, left, font, pt, ix, slot_bottom, line_h, iw)
 
 
+# Smallest bar band worth drawing on the calibration sticker.
+TEST_MIN_BAR_MM = 4.0
+
+
 def _draw_test_label(
     c: canvas.Canvas,
     layout: LabelLayoutConfig,
     x0: float,
     y0: float,
+    configured: Optional[LabelLayoutConfig] = None,
 ) -> None:
-    """Calibration sticker: exclusive header / barcode / footer bands."""
+    """Calibration sticker: exclusive header / barcode / footer bands.
+
+    On short stickers the ruler and then the scan hint are dropped so the
+    barcode keeps its own band instead of overprinting the text.
+    `configured` is the layout as saved (before thermal margin insets) and
+    only feeds the printed "Configured W×H" line.
+    """
+    shown = configured or layout
+
+    # Text extents in points (the canvas unit). _text_ascent_mm() returns a
+    # millimetre count, which the old code added to point values.
+    def asc(pt: float) -> float:
+        return pt * 0.72
+
+    def desc(pt: float) -> float:
+        return pt * 0.28
     w = layout.width_mm * mm
     h = layout.height_mm * mm
     pad = 1.5 * mm
@@ -666,29 +705,41 @@ def _draw_test_label(
     meta_pt = 5.5
     digit_pt = 6.0
     hint_pt = 5.0
+    ruler_h = 3.5 * mm  # ruler ticks + numbers
+    hint_h = 1.6 * mm + asc(hint_pt) + desc(hint_pt)
 
-    header_h = (
-        _text_ascent_mm(title_pt)
+    base_header_h = (
+        asc(title_pt)
         + 2.2 * mm
-        + _text_ascent_mm(meta_pt)
-        + _text_descent_mm(meta_pt)
-        + 3.5 * mm  # ruler ticks + numbers
+        + asc(meta_pt)
+        + desc(meta_pt)
     )
-    footer_h = (
-        _text_ascent_mm(digit_pt)
-        + 1.6 * mm
-        + _text_ascent_mm(hint_pt)
-        + _text_descent_mm(hint_pt)
-    )
+    digit_h = asc(digit_pt) + desc(digit_pt)
     usable_top = y0 + h - pad
     usable_bottom = y0 + pad
+    usable_h = usable_top - usable_bottom
+
+    def _bar_room(with_ruler: bool, with_hint: bool) -> float:
+        header = base_header_h + (ruler_h if with_ruler else 0.0)
+        footer = digit_h + (hint_h if with_hint else 0.0)
+        return usable_h - header - footer - 2 * TEXT_BARCODE_GAP
+
+    show_ruler, show_hint = True, True
+    if _bar_room(True, True) < TEST_MIN_BAR_MM * mm:
+        show_ruler = False
+    if _bar_room(show_ruler, True) < TEST_MIN_BAR_MM * mm:
+        show_hint = False
+
+    header_h = base_header_h + (ruler_h if show_ruler else 0.0)
+    footer_h = digit_h + (hint_h if show_hint else 0.0)
     header_bottom = usable_top - header_h
     footer_top = usable_bottom + footer_h
     bar_bottom = footer_top + TEXT_BARCODE_GAP
     bar_top = header_bottom - TEXT_BARCODE_GAP
-    bar_h = max(4.0 * mm, bar_top - bar_bottom)
+    # Never taller than the space between the bands.
+    bar_h = bar_top - bar_bottom
 
-    title_baseline = usable_top - _text_ascent_mm(title_pt)
+    title_baseline = usable_top - asc(title_pt)
     meta_baseline = title_baseline - 2.2 * mm
     c.setFont("Helvetica-Bold", title_pt)
     c.drawString(x0 + pad, title_baseline, "KT HEALTH — TEST LABEL")
@@ -696,22 +747,23 @@ def _draw_test_label(
     c.drawString(
         x0 + pad,
         meta_baseline,
-        f"Configured {layout.width_mm:.1f}×{layout.height_mm:.1f} mm — measure edge",
+        f"Configured {shown.width_mm:.1f}×{shown.height_mm:.1f} mm — measure edge",
     )
 
-    tick_y = meta_baseline - 1.2 * mm
-    c.setStrokeColorRGB(0, 0, 0)
-    c.setLineWidth(0.4)
-    c.line(x0 + pad, tick_y, x0 + w - pad, tick_y)
-    n_ticks = max(1, int(layout.width_mm // 10))
-    for i in range(n_ticks + 1):
-        tx = x0 + pad + i * 10 * mm
-        if tx > x0 + w - pad + 0.1:
-            break
-        c.line(tx, tick_y, tx, tick_y - 2.0 * mm)
-        if i > 0:
-            c.setFont("Helvetica", 4)
-            c.drawCentredString(tx, tick_y - 3.6 * mm, f"{i * 10}")
+    if show_ruler:
+        tick_y = meta_baseline - 1.2 * mm
+        c.setStrokeColorRGB(0, 0, 0)
+        c.setLineWidth(0.4)
+        c.line(x0 + pad, tick_y, x0 + w - pad, tick_y)
+        n_ticks = max(1, int(layout.width_mm // 10))
+        for i in range(n_ticks + 1):
+            tx = x0 + pad + i * 10 * mm
+            if tx > x0 + w - pad + 0.1:
+                break
+            c.line(tx, tick_y, tx, tick_y - 2.0 * mm)
+            if i > 0:
+                c.setFont("Helvetica", 4)
+                c.drawCentredString(tx, tick_y - 3.6 * mm, f"{i * 10}")
 
     if bar_h >= 3.5 * mm:
         draw_linear_barcode(
@@ -729,15 +781,53 @@ def _draw_test_label(
         )
 
     c.setFont("Helvetica", digit_pt)
-    digit_baseline = footer_top - TEXT_BARCODE_GAP / 2 - _text_ascent_mm(digit_pt)
-    digit_baseline = max(usable_bottom + _text_descent_mm(hint_pt) + 1.6 * mm, digit_baseline)
+    digit_baseline = footer_top - asc(digit_pt)
     c.drawCentredString(x0 + w / 2, digit_baseline, TEST_LABEL_BARCODE)
-    c.setFont("Helvetica", hint_pt)
-    c.drawCentredString(
-        x0 + w / 2,
-        usable_bottom + _text_descent_mm(hint_pt),
-        "Scan this Code128 — should read the digits above",
+    if show_hint:
+        c.setFont("Helvetica", hint_pt)
+        c.drawCentredString(
+            x0 + w / 2,
+            usable_bottom + desc(hint_pt),
+            "Scan this Code128 — should read the digits above",
+        )
+
+@dataclass(frozen=True)
+class AveryGrid:
+    """Label grid that actually fits the sheet (millimetres)."""
+
+    cols: int
+    rows: int
+    left_mm: float
+    top_mm: float
+    gutter_h_mm: float
+    gutter_v_mm: float
+
+
+def avery_grid(layout: LabelLayoutConfig) -> AveryGrid:
+    """Columns/rows of the configured grid that fit on the sheet.
+
+    Settings like 3 × 70 mm + gutters on A4, or more rows than the sheet
+    height holds, used to draw labels off the paper. Extra columns/rows are
+    dropped (labels flow to the next sheet) and margins are pulled in when
+    even one label would hang off the edge.
+    """
+    lw, lh = layout.width_mm, layout.height_mm
+    gx, gy = max(0.0, layout.gutter_mm), max(0.0, layout.gap_v_mm)
+    sw, sh = layout.sheet_width_mm, layout.sheet_height_mm
+    left = min(max(0.0, layout.margin_left_mm), max(0.0, sw - lw))
+    top = min(max(0.0, layout.margin_top_mm), max(0.0, sh - lh))
+    eps = 1e-6
+    cols_fit = max(1, int((sw - left + gx + eps) // (lw + gx)))
+    rows_fit = max(1, int((sh - top + gy + eps) // (lh + gy)))
+    return AveryGrid(
+        cols=max(1, min(layout.labels_per_row, cols_fit)),
+        rows=max(1, min(layout.labels_per_column, rows_fit)),
+        left_mm=left,
+        top_mm=top,
+        gutter_h_mm=gx,
+        gutter_v_mm=gy,
     )
+
 
 def _page_size(layout: LabelLayoutConfig) -> tuple[float, float]:
     if layout.sheet_mode == "avery":
@@ -745,7 +835,7 @@ def _page_size(layout: LabelLayoutConfig) -> tuple[float, float]:
     lw = layout.width_mm * mm
     lh = layout.height_mm * mm
     gx = layout.gutter_mm * mm
-    gy = layout.gutter_mm * mm
+    gy = layout.gap_v_mm * mm
     page_w = layout.labels_per_row * lw + max(0, layout.labels_per_row - 1) * gx
     page_h = layout.labels_per_column * lh + max(0, layout.labels_per_column - 1) * gy
     return page_w, page_h
@@ -762,24 +852,38 @@ def _label_positions(layout: LabelLayoutConfig) -> List[tuple[float, float]]:
     lw = layout.width_mm * mm
     lh = layout.height_mm * mm
     gx = layout.gutter_mm * mm
-    gy = layout.gutter_mm * mm
+    gy = layout.gap_v_mm * mm
 
-    if layout.sheet_mode == "thermal":
+    if layout.sheet_mode != "avery":
         for row in range(layout.labels_per_column):
             for col in range(layout.labels_per_row):
                 positions.append((col * (lw + gx), row * (lh + gy)))
         return positions
 
-    top = layout.margin_top_mm * mm
-    left = layout.margin_left_mm * mm
+    grid = avery_grid(layout)
+    top = grid.top_mm * mm
+    left = grid.left_mm * mm
     page_h = layout.sheet_height_mm * mm
 
-    for row in range(layout.labels_per_column):
-        for col in range(layout.labels_per_row):
+    for row in range(grid.rows):
+        for col in range(grid.cols):
             x = left + col * (lw + gx)
             y = page_h - top - lh - row * (lh + gy)
             positions.append((x, y))
     return positions
+
+
+def _draw_layout(layout: LabelLayoutConfig) -> tuple[LabelLayoutConfig, float, float]:
+    """Layout to draw a sticker with, plus its (dx, dy) offset in the slot.
+
+    Thermal margins (margin_left_mm / margin_top_mm) inset the content from
+    the sticker edge; the sticker is laid out in what remains. Avery sheets
+    use the margins to place the grid instead (see avery_grid).
+    """
+    if layout.sheet_mode == "avery":
+        return layout, 0.0, 0.0
+    cx, cy, cw, ch = _content_rect(layout, 0.0, 0.0)
+    return replace(layout, width_mm=cw / mm, height_mm=ch / mm), cx, cy
 
 
 def build_label_pdf(
@@ -800,6 +904,7 @@ def build_label_pdf(
     slots_per_page = len(slots)
     lw = layout.width_mm * mm
     lh = layout.height_mm * mm
+    inner, dx, dy = _draw_layout(layout)
 
     c = canvas.Canvas(buf, pagesize=(page_w, page_h))
 
@@ -807,19 +912,20 @@ def build_label_pdf(
         if idx > 0 and idx % slots_per_page == 0:
             c.showPage()
         slot_idx = idx % slots_per_page
-        x0, y0 = slots[slot_idx]
+        sx, sy = slots[slot_idx]
+        x0, y0 = sx + dx, sy + dy
         c.saveState()
         clip = c.beginPath()
-        clip.rect(x0, y0, lw, lh)
+        clip.rect(sx, sy, lw, lh)
         c.clipPath(clip, stroke=0)
         if label_type == "lab_sample":
-            _draw_lab_label(c, layout, x0, y0, label, lab_display_name)
+            _draw_lab_label(c, inner, x0, y0, label, lab_display_name)
         elif label_type == "patient_file":
-            _draw_patient_file_label(c, layout, x0, y0, label)
+            _draw_patient_file_label(c, inner, x0, y0, label)
         elif label_type == "test":
-            _draw_test_label(c, layout, x0, y0)
+            _draw_test_label(c, inner, x0, y0, configured=layout)
         else:
-            _draw_pharmacy_label(c, layout, x0, y0, label, pharmacy_display_name)
+            _draw_pharmacy_label(c, inner, x0, y0, label, pharmacy_display_name)
         c.restoreState()
 
     c.save()
@@ -987,6 +1093,10 @@ def _html_lab_sticker(
     fonts: dict[str, float],
 ) -> str:
     sample = label.get("sample_ean13") or ""
+    mrn = str(label.get("mrn") or "").strip()
+    if not mrn:
+        # Like the PDF: no "MRN:" line, and the barcode takes the footer's room.
+        bands = lab_sticker_bands(bands.width_mm, bands.height_mm, show_footer=False)
     bar = ""
     if sample:
         bar = _html_barcode_block(
@@ -999,17 +1109,22 @@ def _html_lab_sticker(
         )
     lab = layout.lab_name_override or lab_name or "Laboratory"
     patient = _html_sized("l name", label.get("patient_name") or "", fonts["name_pt"], bands.inner_w_mm * 0.62, bold=True, tag="span")
-    lab_fit = _html_sized("r meta", lab, fonts["meta_pt"], bands.inner_w_mm * 0.36, bold=True, tag="span")
+    lab_fit = ""
+    if layout.show_lab_name:
+        lab_fit = _html_sized("r meta", lab, fonts["meta_pt"], bands.inner_w_mm * 0.36, bold=True, tag="span")
     sample_line = _html_sized("meta", f"Sample: {label.get('sample_id') or ''}", fonts["meta_pt"], bands.inner_w_mm)
-    mrn_line = _html_sized("meta", f"MRN: {label.get('mrn') or ''}", fonts["meta_pt"], bands.inner_w_mm)
+    footer = ""
+    if mrn:
+        mrn_line = _html_sized("meta", f"MRN: {mrn}", fonts["meta_pt"], bands.inner_w_mm)
+        footer = f'<div class="zone-footer">{mrn_line}</div>'
     return (
         f'<div class="sticker lab">'
-        f'<div class="zone-header">'
+        f'<div class="zone-header" style="height:{bands.header_mm:.3f}mm">'
         f'<div class="row">{patient}{lab_fit}</div>'
         f'{sample_line}'
         f'</div>'
         f'{bar}'
-        f'<div class="zone-footer">{mrn_line}</div>'
+        f'{footer}'
         f'</div>'
     )
 
@@ -1087,6 +1202,7 @@ def _html_patient_sticker(
 
 
 def _html_test_sticker(layout: LabelLayoutConfig, bands: StickerBands) -> str:
+    """`layout` is the configured layout (ruler + "Configured" line)."""
     bar = _html_barcode_block(
         TEST_LABEL_BARCODE,
         max_width_mm=bands.inner_w_mm,
@@ -1121,9 +1237,11 @@ def build_label_html(
     pharmacy_display_name: str = "",
 ) -> str:
     """
-    Browser thermal print sheet with exact @page size in millimetres.
+    Browser print sheet with exact @page size in millimetres.
 
-    Prefer this path for thermal roll printing; use PDF for Avery / download.
+    Mirrors build_label_pdf: same slots per page (thermal row or the Avery
+    grid that fits the sheet), Avery margins and separate horizontal /
+    vertical gutters, thermal margin insets, and a page break per sheet.
     """
     if not labels and label_type != "test":
         raise ValueError("No labels to print")
@@ -1131,25 +1249,44 @@ def build_label_html(
     page_w_mm, page_h_mm = page_size_mm(layout)
     lw = layout.width_mm
     lh = layout.height_mm
-    gutter = layout.gutter_mm if layout.sheet_mode == "thermal" else layout.gutter_mm
-    cols = max(1, layout.labels_per_row)
+    gutter_h = layout.gutter_mm
+    gutter_v = layout.gap_v_mm
+    if layout.sheet_mode == "avery":
+        grid = avery_grid(layout)
+        cols = grid.cols
+        sheet_pad_top, sheet_pad_left = grid.top_mm, grid.left_mm
+    else:
+        cols = max(1, layout.labels_per_row)
+        sheet_pad_top = sheet_pad_left = 0.0
+    slots_per_page = max(1, len(_label_positions(layout)))
+
+    # Thermal margins inset the sticker content (same as the PDF).
+    inner, dx_pt, dy_pt = _draw_layout(layout)
+    inset_l = dx_pt / mm
+    inset_b = dy_pt / mm
+    inset_r = max(0.0, lw - inner.width_mm - inset_l)
+    inset_t = max(0.0, lh - inner.height_mm - inset_b)
 
     kind, bands, body_lines = _html_layout_for(
-        layout, label_type, work, pharmacy_display_name,
+        inner, label_type, work, pharmacy_display_name,
     )
     fonts = _html_fonts(kind, bands, body_lines)
     stickers: List[str] = []
     for label in work:
         if label_type == "lab_sample":
-            stickers.append(_html_lab_sticker(label, layout, lab_display_name, bands, fonts))
+            stickers.append(_html_lab_sticker(label, inner, lab_display_name, bands, fonts))
         elif label_type == "patient_file":
             stickers.append(_html_patient_sticker(label, bands, fonts, layout.dpi))
         elif label_type == "test":
             stickers.append(_html_test_sticker(layout, bands))
         else:
-            stickers.append(_html_pharmacy_sticker(label, layout, pharmacy_display_name, bands, fonts))
+            stickers.append(_html_pharmacy_sticker(label, inner, pharmacy_display_name, bands, fonts))
 
-    cells = "\n".join(stickers)
+    pages = [
+        "\n".join(stickers[i:i + slots_per_page])
+        for i in range(0, len(stickers), slots_per_page)
+    ]
+    sheets = "\n".join(f'<div class="page"><div class="sheet">\n{p}\n</div></div>' for p in pages)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1170,19 +1307,29 @@ def build_label_html(
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }}
+  .page {{
+    width: {page_w_mm:.3f}mm;
+    height: {page_h_mm:.3f}mm;
+    padding: {sheet_pad_top:.3f}mm 0 0 {sheet_pad_left:.3f}mm;
+    box-sizing: border-box;
+    overflow: hidden;
+    break-after: page;
+    page-break-after: always;
+  }}
+  .page:last-child {{ break-after: auto; page-break-after: auto; }}
   .sheet {{
     display: grid;
     grid-template-columns: repeat({cols}, {lw:.3f}mm);
-    column-gap: {gutter:.3f}mm;
-    row-gap: {gutter:.3f}mm;
-    width: {page_w_mm:.3f}mm;
+    grid-auto-rows: {lh:.3f}mm;
+    column-gap: {gutter_h:.3f}mm;
+    row-gap: {gutter_v:.3f}mm;
     box-sizing: border-box;
   }}
   .sticker {{
     width: {lw:.3f}mm;
     height: {lh:.3f}mm;
     box-sizing: border-box;
-    padding: {bands.pad_y_mm:.3f}mm {bands.pad_x_mm:.3f}mm;
+    padding: {inset_t + bands.pad_y_mm:.3f}mm {inset_r + bands.pad_x_mm:.3f}mm {inset_b + bands.pad_y_mm:.3f}mm {inset_l + bands.pad_x_mm:.3f}mm;
     overflow: hidden;
     page-break-inside: avoid;
     display: flex;
@@ -1237,9 +1384,7 @@ def build_label_html(
 </style>
 </head>
 <body>
-<div class="sheet">
-{cells}
-</div>
+{sheets}
 <script>
   window.addEventListener('load', function () {{
     setTimeout(function () {{

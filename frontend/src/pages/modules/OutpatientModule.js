@@ -589,7 +589,7 @@ const OutpatientModule = () => {
                         <h3 className="font-semibold text-lg">
                           {selectedPatient.first_name} {selectedPatient.last_name}
                         </h3>
-                        <p className="text-sm text-gray-600">Patient ID: {selectedPatient.patient_id}</p>
+                        <p className="text-sm text-gray-600">{selectedPatient.mrn ? 'MRN' : 'Patient ID'}: {selectedPatient.mrn || selectedPatient.patient_id}</p>
                         <p className="text-sm text-gray-600">Phone: {selectedPatient.primary_phone}</p>
                         {selectedPatient.date_of_birth && (
                           <p className="text-sm text-gray-600">
@@ -649,7 +649,7 @@ const OutpatientModule = () => {
                               </div>
                               <div className="text-sm text-gray-600 space-y-1">
                                 <p>📱 {patient.primary_phone}</p>
-                                <p>🆔 {patient.patient_id}</p>
+                                <p>🆔 {patient.mrn || patient.patient_id}</p>
                                 <div className="flex items-center gap-4">
                                   <span>👤 {getAgeDisplay(patient.date_of_birth, patient.age, patient.age_months)}</span>
                                   <span>📅 {patient.total_appointments} visits</span>

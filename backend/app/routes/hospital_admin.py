@@ -1029,6 +1029,39 @@ async def preview_print_settings(
     )
 
 
+class PrintCalibrationRequest(BaseModel):
+    pdf_layout: Optional[dict] = None
+    include_header_on_pdfs: bool = True
+    letterhead_gap_mm: float = 0.0
+    footer_gap_mm: float = 0.0
+
+
+@router.post("/print-settings/calibration")
+async def print_settings_calibration_page(
+    data: PrintCalibrationRequest,
+    current_user: User = Depends(require_print_settings_editor),
+):
+    """One-page alignment test (rulers + crosshairs) using the draft layout."""
+    from fastapi.responses import Response
+    from app.utils.pdf_calibration import generate_calibration_pdf
+    from app.utils.pdf_settings import clamp_footer_gap_mm, clamp_letterhead_gap_mm
+
+    try:
+        buf = generate_calibration_pdf(
+            data.pdf_layout,
+            include_header=data.include_header_on_pdfs,
+            letterhead_gap_mm=clamp_letterhead_gap_mm(data.letterhead_gap_mm),
+            footer_gap_mm=clamp_footer_gap_mm(data.footer_gap_mm),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="print-alignment-test.pdf"'},
+    )
+
+
 @router.put("/print-settings")
 async def update_print_settings(
     data: PrintSettingsUpdate,
@@ -1321,6 +1354,7 @@ async def get_inpatient_settlements_summary(
             "bill_number": bill.bill_number,
             "bill_date": bill.bill_date.isoformat() if bill.bill_date else None,
             "patient_id": patient.patient_id,
+            "patient_mrn": patient.mrn,
             "patient_name": f"{patient.first_name} {patient.last_name}".strip(),
             "admission_id": bill.reference_id,
             "admission_number": admission.admission_number if admission else "",

@@ -749,7 +749,7 @@ const ReceptionistDashboard = () => {
                               </p>
                               <p className="flex items-center gap-1">
                                 <User className="h-3 w-3" />
-                                ID: {patient.patient_id}
+                                {patient.mrn ? 'MRN' : 'ID'}: {patient.mrn || patient.patient_id}
                               </p>
                               {patient.address && (
                                 <p className="flex items-center gap-1">

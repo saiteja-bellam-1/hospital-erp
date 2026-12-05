@@ -53,19 +53,28 @@ def _confirm_purchase(client, headers, setup, *, qty=20, rate=10.0, mrp=25.0,
         "items": [{
             "medicine_id": setup["medicine_id"],
             "batch_number": f"B-{uuid.uuid4().hex[:5]}",
+            "expiry_date": (date.today() + timedelta(days=365)).isoformat(),
             "mrp": mrp, "quantity": qty, "free_quantity": 0,
             "purchase_rate": rate, "discount_pct": 0,
             "hsn_id": setup["hsn_id"],
         }],
     }
-    p = client.post("/api/pharmacy/purchases", headers=headers, json=body).json()
-    client.post(f"/api/pharmacy/purchases/{p['id']}/confirm", headers=headers)
+    resp = client.post("/api/pharmacy/purchases", headers=headers, json=body)
+    assert resp.status_code in (200, 201), resp.text
+    p = resp.json()
+    c = client.post(f"/api/pharmacy/purchases/{p['id']}/confirm", headers=headers)
+    assert c.status_code == 200, c.text
     return p
 
 
 def _make_sale(client, headers, setup, *, qty=2, rate=25.0):
+    # The fixture medicine is a narcotic (scheduled), which requires
+    # patient + doctor details on the sale.
     return client.post("/api/pharmacy/sales", headers=headers, json={
         "payment_type": "cash",
+        "patient_name": "Report Patient", "patient_phone": "9000000001",
+        "patient_address": "Test Address",
+        "doctor_name": "Dr Report", "doctor_number": "REG-1",
         "items": [{
             "medicine_id": setup["medicine_id"], "quantity": qty,
             "rate": rate, "rate_tier": "A",

@@ -105,6 +105,7 @@ function ImportPanel({
       }
       const response = await axios.post(importUrl, formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       });
       setResult(response.data);
       const pharmacyOk = variant === 'pharmacy'

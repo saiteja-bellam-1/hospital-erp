@@ -19,6 +19,7 @@ import { errMsg } from '../../PharmacyModule';
 import { usePharmacyStore } from '../../../../contexts/PharmacyStoreContext';
 import { displayPharmacyNumericInput, formatMoney, pharmacyNoSpinInputClass } from '../../../../utils/pharmacyUnits';
 import { usePharmacyPermissions } from '../../../../hooks/usePharmacyPermissions';
+import MedicineInsightsDialog from '../../../../components/pharmacy/MedicineInsightsDialog';
 
 const SEARCH_PLACEHOLDERS = {
   stock: 'Code, name, manufacturer, rack, supplier',
@@ -51,6 +52,8 @@ export default function InventoryTab() {
   const { storeParams } = usePharmacyStore();
   const { hasPerm } = usePharmacyPermissions();
   const canAdjustStock = hasPerm('adjust_stock');
+  const canViewInsights = hasPerm('view_reports');
+  const [insightsFor, setInsightsFor] = useState(null);
   const initialView = (() => {
     if (searchParams.get('low') === '1') return 'low';
     if (searchParams.get('expiring') != null) return 'expiring';
@@ -461,10 +464,17 @@ export default function InventoryTab() {
                 selectedBatchIds={selectedBatchIds}
                 onToggleBatch={view === 'batches' ? toggleBatchSelect : null}
                 onPrintLabel={view === 'batches' ? printBatchLabel : null}
+                onInsights={canViewInsights ? setInsightsFor : null}
               />
             )}
         </CardContent>
       </Card>
+
+      <MedicineInsightsDialog
+        open={!!insightsFor}
+        onOpenChange={(v) => { if (!v) setInsightsFor(null); }}
+        medicine={insightsFor}
+      />
 
       <OpeningStockDialog
         open={openingOpen}
@@ -621,8 +631,18 @@ export default function InventoryTab() {
 
 function TableForView({
   view, data, onAdjust, onCorrect, canAdjust, onDeleteLedger,
-  selectedBatchIds = [], onToggleBatch, onPrintLabel,
+  selectedBatchIds = [], onToggleBatch, onPrintLabel, onInsights,
 }) {
+  const medName = (id, name) => (onInsights ? (
+    <button
+      type="button"
+      className="text-left hover:text-indigo-700 hover:underline"
+      title="View sales, purchase and margin insights"
+      onClick={() => onInsights({ id, name })}
+    >
+      {name}
+    </button>
+  ) : name);
   if (view === 'stock' || view === 'low') {
     return (
       <table className="w-full text-sm">
@@ -645,7 +665,7 @@ function TableForView({
             return (
               <tr key={r.medicine_id} className="border-b hover:bg-gray-50">
                 <td className="py-2 pr-4 font-mono text-xs">{r.medicine_code}</td>
-                <td className="py-2 pr-4">{r.name}</td>
+                <td className="py-2 pr-4">{medName(r.medicine_id, r.name)}</td>
                 <td className="py-2 pr-4 text-xs">{r.manufacturer || '—'}</td>
                 <td className="py-2 pr-4 text-xs">{r.rack_code || '—'}</td>
                 <td className="py-2 pr-4 text-xs">{r.uom || '—'}</td>
@@ -736,7 +756,7 @@ function TableForView({
                     <input type="checkbox" checked={selected} onChange={() => onToggleBatch(b.id)} />
                   </td>
                 ) : null}
-                <td className="py-2 pr-4">{b.medicine_name}</td>
+                <td className="py-2 pr-4">{medName(b.medicine_id, b.medicine_name)}</td>
                 <td className="py-2 pr-4 text-xs">{b.manufacturer || '—'}</td>
                 <td className="py-2 pr-4 font-mono text-xs">{b.batch_number}</td>
                 <td className="py-2 pr-4 tabular-nums">

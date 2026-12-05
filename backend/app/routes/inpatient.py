@@ -4818,6 +4818,8 @@ def get_discharge_pdf(
             "discharge_date": format_system_dt(discharge.discharge_date, fmt="%d-%b-%Y %H:%M", empty=""),
             "surgery_date": format_system_dt(surgery_dt, fmt="%d-%b-%Y", empty=""),
             "discharge_type": discharge.discharge_type,
+            "time_of_death": format_system_dt(discharge.time_of_death, fmt="%d-%b-%Y %H:%M", empty=""),
+            "cause_of_death": discharge.cause_of_death or "",
             "allergies_summary": _allergies_summary_line(db, admission.patient_id),
             "physical_examination": _admission_vitals_for_summary(db, admission_id),
             "diagnosis": discharge.diagnosis_on_discharge or "",
@@ -11561,8 +11563,11 @@ def get_deposit_receipt_pdf(
         "hospital_subname": getattr(hospital, "hospital_subname", "") or "",
     }
     if (d.deposit_type or "").lower() == "refund":
-        # Route to the dedicated refund template (red, all-caps amount, refund-specific layout).
-        pdf_buffer = pdf_service.generate_refund_receipt_pdf(deposit_data, hospital_info, **pdf_gen_kwargs(db, current_user.hospital_id, 'refund_receipt'))
+        # Deposit refunds use the deposit template's refund branch: it reads
+        # deposit_number/received_at/notes. generate_refund_receipt_pdf is for
+        # reversed bill payments and expects refund_number/bill_number/etc.
+        deposit_data["deposit_type"] = "refund"
+        pdf_buffer = pdf_service.generate_deposit_receipt_pdf(deposit_data, hospital_info, **pdf_gen_kwargs(db, current_user.hospital_id, 'refund_receipt'))
     else:
         pdf_buffer = pdf_service.generate_deposit_receipt_pdf(deposit_data, hospital_info, **pdf_gen_kwargs(db, current_user.hospital_id, 'deposit_receipt'))
     return StreamingResponse(

@@ -110,7 +110,7 @@ export default function PatientSearchPicker({
             {!compact && (
               <p className="text-sm text-green-600">
                 {value.primary_phone}
-                {value.patient_id ? ` • ID: ${String(value.patient_id).slice(0, 8)}…` : ''}
+                {value.mrn ? ` • MRN: ${value.mrn}` : value.patient_id ? ` • ID: ${String(value.patient_id).slice(0, 8)}…` : ''}
               </p>
             )}
           </div>
@@ -180,7 +180,7 @@ export default function PatientSearchPicker({
                             <p className="text-xs text-gray-500">
                               {patient.primary_phone}
                               {patient.admission_number ? ` • ${patient.admission_number}` : ''}
-                              {patient.patient_id ? ` • ID: ${String(patient.patient_id).slice(0, 8)}…` : ''}
+                              {patient.mrn ? ` • MRN: ${patient.mrn}` : patient.patient_id ? ` • ID: ${String(patient.patient_id).slice(0, 8)}…` : ''}
                             </p>
                           </div>
                           {(patient.gender || age) && (

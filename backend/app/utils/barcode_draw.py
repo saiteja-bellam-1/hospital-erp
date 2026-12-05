@@ -57,6 +57,22 @@ def dot_size_pt(dpi: int = DEFAULT_LABEL_DPI) -> float:
 DEFAULT_BAR_WIDTH_PT = 0.33 * mm  # GS1 nominal X before fit/snap
 # Share of a barcode band reserved for the digits under the bars.
 DIGIT_BAND_RATIO = 0.22
+# Narrowest bar a typical handheld scanner still reads (~0.21 mm). Below
+# this the symbol is unreadable, so callers get None and print text only.
+MIN_READABLE_MODULE_PT = 0.6
+# Documents (bills, prescriptions, lab reports) go to laser/inkjet printers
+# at 300–600 dpi and are read with imagers, which resolve much finer bars
+# than a thermal head prints. The patient MRN strip relies on this.
+MIN_DOCUMENT_MODULE_PT = 0.3
+
+
+def code128_encodable(value: str) -> bool:
+    """True when every character is in Code128 sets A/B (ASCII 0-127).
+
+    ReportLab silently drops anything else (e.g. "Ä", Telugu), producing a
+    barcode that scans as a different value than the one printed.
+    """
+    return all(ord(ch) < 128 for ch in value or "")
 
 
 def digits_only(value: str) -> str:
@@ -96,6 +112,8 @@ def barcode_payload(value: str, symbology: Symbology) -> Optional[str]:
     # Code128: keep alphanumeric payloads (human MRN e.g. KTH-2026-00042).
     # Collapse to digits only when the value is already a pure digit barcode
     # (internal EAN-13 / sample / batch codes).
+    if not code128_encodable(raw):
+        return None
     if raw.isdigit():
         return raw
     if digits == raw and digits:
@@ -181,6 +199,7 @@ def build_barcode_drawing(
     human_readable: bool = False,
     bar_width: float = DEFAULT_BAR_WIDTH_PT,
     dpi: int = DEFAULT_LABEL_DPI,
+    min_module_pt: float = MIN_READABLE_MODULE_PT,
 ) -> Optional[Tuple[Drawing, Symbology, float]]:
     """
     Build a Drawing that fills max_width × max_height (points).
@@ -197,6 +216,11 @@ def build_barcode_drawing(
 
     dot = dot_size_pt(dpi)
     bar_h = max(max_height * 0.98, 2 * mm)
+    # Whole-dot floor that is also scanner-readable (2 dots at 203 dpi,
+    # 3 at 300, 5 at 600).
+    min_dots = max(MIN_MODULE_DOTS, int(-(-min_module_pt // dot)))
+    if min_dots * dot + 1e-9 < min_module_pt:
+        min_dots += 1
 
     def _make(module_pt: float):
         src = _raw_barcode_drawing(
@@ -217,7 +241,7 @@ def build_barcode_drawing(
     # Largest whole-dot module that still fits the sticker.
     best_src = None
     best_module = 0.0
-    lo, hi = MIN_MODULE_DOTS, MAX_MODULE_DOTS
+    lo, hi = min_dots, MAX_MODULE_DOTS
     while lo <= hi:
         mid = (lo + hi) // 2
         src = _make(mid * dot)
@@ -235,7 +259,8 @@ def build_barcode_drawing(
         scale, module_pt = _fit_scale(
             float(src.width), float(src.height), max_width, max_height, bar_width, dot,
         )
-        if scale <= 0:
+        if scale <= 0 or module_pt + 1e-9 < min_module_pt:
+            # Payload too long for the box: bars would be unreadable.
             return None
         return _scaled_drawing(src, scale), sym, module_pt
 
@@ -245,7 +270,7 @@ def build_barcode_drawing(
     module_pt = best_module
     if src.width < max_width * 0.92:
         grown_module = best_module * (max_width / float(src.width))
-        nearest = max(MIN_MODULE_DOTS, int(round(grown_module / dot)))
+        nearest = max(min_dots, int(round(grown_module / dot)))
         nearest = min(MAX_MODULE_DOTS, nearest)
         snapped = _make(nearest * dot)
         if (
@@ -260,6 +285,8 @@ def build_barcode_drawing(
     if src.width > max_width + 1e-6 or src.height > max_height + 1e-6:
         scale = min(max_width / float(src.width), max_height / float(src.height))
         module_pt *= scale
+        if module_pt + 1e-9 < min_module_pt:
+            return None
         return _scaled_drawing(src, scale), sym, module_pt
     return src, sym, module_pt
 
@@ -381,7 +408,13 @@ def draw_barcode_with_digits_below(
         human_readable=False,
         dpi=dpi,
     )
+    text = payload_preview[:32]
     if not built:
+        # Unencodable / too long to scan: print the value as text only, so
+        # the sticker never carries bars that read as something else.
+        if text:
+            c.setFont("Helvetica", digit_pt)
+            c.drawCentredString(center_x, zone_bottom + descent, text)
         return None
     drawing, sym, _module = built
     dw = float(drawing.width)
@@ -393,7 +426,6 @@ def draw_barcode_with_digits_below(
     if bar_y + dh > zone_bottom + zone_height:
         bar_y = max(bars_bottom, zone_bottom + zone_height - dh)
     renderPDF.draw(drawing, c, bar_x, bar_y)
-    text = payload_preview[:32]
     if text:
         c.setFont("Helvetica", digit_pt)
         digit_baseline = zone_bottom + descent
@@ -452,6 +484,7 @@ def vertical_mrn_barcode_drawing(
         max_height=depth,
         symbology="code128",
         human_readable=False,
+        min_module_pt=MIN_DOCUMENT_MODULE_PT,
     )
     if not built:
         return None

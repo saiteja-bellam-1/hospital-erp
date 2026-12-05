@@ -474,7 +474,7 @@ const SettlementsPage = () => {
                         </td>
                         <td className="px-4 py-4">
                           <p className="font-medium text-slate-800">{bill.patient_name || 'Unknown'}</p>
-                          <p className="mt-0.5 text-xs text-slate-500">{bill.patient_id || '—'}</p>
+                          <p className="mt-0.5 text-xs text-slate-500">{bill.patient_mrn || bill.patient_id || '—'}</p>
                         </td>
                         <td className="px-4 py-4 text-slate-600">
                           {bill.admission_number || (bill.admission_id ? `#${bill.admission_id}` : '—')}

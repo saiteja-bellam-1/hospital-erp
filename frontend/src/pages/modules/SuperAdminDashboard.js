@@ -414,7 +414,7 @@ const SuperAdminDashboard = () => {
             return (
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b text-left text-muted-foreground">
+                  <tr key="login-header" className="border-b text-left text-muted-foreground">
                     <th className="py-2 pr-3 font-medium">User</th>
                     <th className="py-2 pr-3 font-medium">Role</th>
                     <th className="py-2 pr-3 font-medium">Time</th>
@@ -423,7 +423,7 @@ const SuperAdminDashboard = () => {
                 </thead>
                 <tbody>
                   {rows.map((login, i) => (
-                    <tr key={i} className="border-b">
+                    <tr key={`login-${login.time || ''}-${login.user_name || ''}-${login.ip || ''}-${i}`} className="border-b">
                       <td className="py-2 pr-3">{login.user_name || '—'}</td>
                       <td className="py-2 pr-3 capitalize text-xs">{(login.user_role || '').replace(/_/g, ' ') || '—'}</td>
                       <td className="py-2 pr-3 text-xs">{formatTime(login.time)}</td>
@@ -437,7 +437,7 @@ const SuperAdminDashboard = () => {
           return (
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b text-left text-muted-foreground">
+                <tr key="user-header" className="border-b text-left text-muted-foreground">
                   <th className="py-2 pr-3 font-medium">Name</th>
                   <th className="py-2 pr-3 font-medium">Username</th>
                   <th className="py-2 pr-3 font-medium">Role</th>
@@ -446,8 +446,8 @@ const SuperAdminDashboard = () => {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((u) => (
-                  <tr key={u.id} className="border-b">
+                {rows.map((u, i) => (
+                  <tr key={u.id != null ? `user-${u.id}` : `user-${u.user_id || u.username || i}`} className="border-b">
                     <td className="py-2 pr-3">{u.full_name || [u.first_name, u.last_name].filter(Boolean).join(' ') || '—'}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{u.username || '—'}</td>
                     <td className="py-2 pr-3 capitalize text-xs">

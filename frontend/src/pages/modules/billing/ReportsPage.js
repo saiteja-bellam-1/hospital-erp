@@ -18,6 +18,14 @@ import {
 } from './BillingReportControls';
 import { localMonthStart } from '../../../utils/localDate';
 import FrontDeskExpensesPanel from '../reception/FrontDeskExpensesPanel';
+import {
+  FINANCE_REPORTS, FINANCE_PATHS, FINANCE_EXPORTS, FINANCE_DEFAULT_PARAMS, FinanceFilters, FinanceReportView,
+  downloadFinanceFile, financeCsv, financeParamsFor,
+} from './FinanceReports';
+import {
+  AUDIT_REPORT_CATALOG, AUDIT_PATHS, AUDIT_PATIENT_API, AuditExtraFilters, AuditReportView,
+  auditCsv, auditExportPaths, auditExtraParams, isAuditReport,
+} from './BillingAuditReports';
 
 /** Billing-style reports that accept a module query param — scoped when a module is selected. */
 const BILLING_MODULES_WITH_SCOPE = [
@@ -57,6 +65,9 @@ const REPORT_CATALOG = [
   { id: 'physio-summary', label: 'Physio utilization', modules: ['physiotherapy'], requires: 'physiotherapy', uses: ['period', 'therapist'], hint: 'Sessions, no-shows, therapist load, collections' },
 
   { id: 'canteen-activity', label: 'Canteen activity', modules: ['canteen'], requires: 'inpatient', uses: ['period'], hint: 'POS sales and IP food orders' },
+
+  ...FINANCE_REPORTS,
+  ...AUDIT_REPORT_CATALOG,
 ];
 
 const PATHS = {
@@ -80,6 +91,8 @@ const PATHS = {
   'daycare-volume': '/api/hospital/billing/reports/daycare-volume',
   'physio-summary': '/api/hospital/billing/reports/physio-summary',
   'canteen-activity': '/api/hospital/billing/reports/canteen-activity',
+  ...FINANCE_PATHS,
+  ...AUDIT_PATHS,
 };
 
 function occupancyPct(occupied, total) {
@@ -192,6 +205,19 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [pdfOpen, setPdfOpen] = useState(false);
+  const [financeParams, setFinanceParams] = useState(FINANCE_DEFAULT_PARAMS);
+  const [auditFilters, setAuditFilters] = useState({});
+  // Typed filter inputs (share %, opening cash, min discount %…) would
+  // otherwise refetch on every keystroke; feed the query a debounced copy.
+  const [debouncedFinanceParams, setDebouncedFinanceParams] = useState(FINANCE_DEFAULT_PARAMS);
+  const [debouncedAuditFilters, setDebouncedAuditFilters] = useState({});
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedFinanceParams(financeParams);
+      setDebouncedAuditFilters(auditFilters);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [financeParams, auditFilters]);
   const [enabledModules, setEnabledModules] = useState({});
 
   useEffect(() => {
@@ -300,7 +326,8 @@ export default function ReportsPage() {
   const showContext = uses.includes('patient') || uses.includes('doctor') || uses.includes('test') || uses.includes('therapist');
 
   /** Reports that send patient_id to the API (vs client-side row filter). */
-  const patientViaApi = ['sales', 'daily-collection', 'tax-summary', 'outstanding', 'doctor-revenue', 'patient-revenue'].includes(kind);
+  const patientViaApi = ['sales', 'daily-collection', 'tax-summary', 'outstanding', 'doctor-revenue', 'patient-revenue'].includes(kind)
+    || AUDIT_PATIENT_API.includes(kind);
   const doctorViaApi = kind === 'doctor-productivity';
 
   const filterParams = useMemo(() => {
@@ -316,8 +343,10 @@ export default function ReportsPage() {
     if (needed.includes('patient') && patientViaApi && patient?.id) params.patient_id = patient.id;
     if (needed.includes('doctor') && doctorViaApi && doctorId) params.doctor_id = Number(doctorId);
     if (needed.includes('test') && testId) params.test_id = Number(testId);
+    if (needed.includes('finance')) Object.assign(params, financeParamsFor(kind, debouncedFinanceParams));
+    if (isAuditReport(kind)) Object.assign(params, auditExtraParams(kind, debouncedAuditFilters));
     return params;
-  }, [kind, dateFrom, dateTo, month, module, patient, patientViaApi, doctorId, doctorViaApi, testId]);
+  }, [kind, dateFrom, dateTo, month, module, patient, patientViaApi, doctorId, doctorViaApi, testId, debouncedFinanceParams, debouncedAuditFilters]);
 
   const endpoint = PATHS[kind] || PATHS.sales;
 
@@ -443,6 +472,26 @@ export default function ReportsPage() {
     }
   };
 
+  const downloadAuditExcel = async () => {
+    const path = auditExportPaths(kind).xlsx;
+    if (!path) return;
+    setExporting(true);
+    try {
+      const res = await axios.get(path, { params: filterParams, responseType: 'blob' });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${fileStem}.xlsx`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error(err);
+      alert('Could not export Excel');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const downloadCsv = () => {
     if (!displayData) return;
     const data = displayData;
@@ -554,6 +603,10 @@ export default function ReportsPage() {
     } else if (kind === 'canteen-activity') {
       header = ['Date', 'Number', 'Party', 'Billed', 'Status'];
       lines = (data.rows || []).map((r) => [r.date, r.number, r.party, r.billed, r.status]);
+    } else if (isAuditReport(kind)) {
+      ({ header, lines } = auditCsv(kind, data));
+    } else if (financeCsv(kind, data)) {
+      [header, lines] = financeCsv(kind, data);
     } else if (data.invoices) {
       header = ['Date', 'Number', 'Module', 'Party', 'Tax', 'Grand', 'Status'];
       lines = (data.invoices || []).map((r) => [
@@ -577,7 +630,7 @@ export default function ReportsPage() {
   };
 
   const moduleLabel = moduleOptions.find((m) => m.id === module)?.label || 'All';
-  const pdfPath = kind === 'sales'
+  const pdfPath = FINANCE_EXPORTS[kind]?.pdf || auditExportPaths(kind).pdf || (kind === 'sales'
     ? '/api/hospital/billing/reports/sales-summary.pdf'
     : kind === 'bed-occupancy'
       ? '/api/inpatient/reports/census/pdf'
@@ -585,7 +638,7 @@ export default function ReportsPage() {
         ? '/api/inpatient/reports/doctor-productivity/pdf'
         : kind === 'monthly-outcomes'
           ? '/api/inpatient/reports/monthly-outcomes/pdf'
-          : null;
+          : null);
 
   return (
     <div className="space-y-4">
@@ -613,6 +666,35 @@ export default function ReportsPage() {
             {kind === 'sales' && (
               <DropdownMenuItem onSelect={() => { downloadExcel(); }} disabled={exporting}>
                 <FileSpreadsheet className="h-4 w-4 mr-2" /> Export Excel (.xlsx)
+              </DropdownMenuItem>
+            )}
+            {FINANCE_EXPORTS[kind]?.xlsx && (
+              <DropdownMenuItem
+                onSelect={async () => {
+                  setExporting(true);
+                  await downloadFinanceFile(FINANCE_EXPORTS[kind].xlsx, filterParams, `${fileStem}.xlsx`);
+                  setExporting(false);
+                }}
+                disabled={exporting}
+              >
+                <FileSpreadsheet className="h-4 w-4 mr-2" /> Export Excel (.xlsx)
+              </DropdownMenuItem>
+            )}
+            {auditExportPaths(kind).xlsx && (
+              <DropdownMenuItem onSelect={() => { downloadAuditExcel(); }} disabled={exporting}>
+                <FileSpreadsheet className="h-4 w-4 mr-2" /> Export Excel (.xlsx)
+              </DropdownMenuItem>
+            )}
+            {FINANCE_EXPORTS[kind]?.xml && (
+              <DropdownMenuItem
+                onSelect={async () => {
+                  setExporting(true);
+                  await downloadFinanceFile(FINANCE_EXPORTS[kind].xml, filterParams, `${fileStem}.xml`);
+                  setExporting(false);
+                }}
+                disabled={exporting}
+              >
+                <FileText className="h-4 w-4 mr-2" /> Tally XML (.xml)
               </DropdownMenuItem>
             )}
             <DropdownMenuItem onSelect={() => downloadCsv()} disabled={!displayData && !data}>
@@ -752,6 +834,14 @@ export default function ReportsPage() {
                 </div>
               );
             })()}
+
+            {isAuditReport(kind) && (
+              <AuditExtraFilters kind={kind} value={auditFilters} onChange={setAuditFilters} />
+            )}
+
+            {uses.includes('finance') && (
+              <FinanceFilters kind={kind} value={financeParams} onChange={setFinanceParams} />
+            )}
 
             {uses.includes('patient') && (
               <div className="min-w-[12rem] w-[14rem] max-w-[18rem] shrink-0">
@@ -1740,6 +1830,9 @@ export default function ReportsPage() {
         </>
       )}
 
+      <FinanceReportView kind={kind} data={view} loading={loading} />
+      <AuditReportView kind={kind} data={view} loading={loading} />
+
       {pdfPath && (
         <PdfPreviewDialog
           open={pdfOpen}
@@ -1748,7 +1841,7 @@ export default function ReportsPage() {
           params={kind === 'monthly-outcomes' ? { month } : (kind === 'bed-occupancy' ? {} : filterParams)}
           title={`${kindMeta.label} PDF`}
           filename={`${fileStem}.pdf`}
-          letterheadReportType={kind === 'sales' ? 'billing_sales_summary' : null}
+          letterheadReportType={kind === 'sales' || isAuditReport(kind) ? 'billing_sales_summary' : null}
         />
       )}
     </div>
