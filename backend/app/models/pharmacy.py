@@ -934,6 +934,8 @@ class PrescriptionItem(Base):
     dosage = Column(String(100))  # 1 tablet twice daily
     duration = Column(String(50))  # 7 days
     instructions = Column(Text)
+    # Optional directions for the nurse giving this medicine. Not required.
+    nurse_note = Column(Text, nullable=True)
     unit_price = Column(Float, nullable=False)
     total_price = Column(Float, nullable=False)
     status = Column(String(20), default="pending")  # pending, dispensed, partial
@@ -987,4 +989,85 @@ class PharmacyMedicineImportAlias(Base):
     created_at = Column(DateTime(timezone=True), default=system_now)
     updated_at = Column(DateTime(timezone=True), onupdate=system_now)
 
+    medicine = relationship("Medicine")
+
+
+class PharmacyImportJob(Base):
+    """Background medicine-catalog import. Small files never create a row.
+
+    Status is queued, running, completed, or failed. The uploaded file is
+    removed when the job finishes.
+    """
+    __tablename__ = "pharmacy_import_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    hospital_id = Column(Integer, ForeignKey("hospitals.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    kind = Column(String(30), nullable=False, default="medicines")
+    status = Column(String(20), nullable=False, default="queued", index=True)
+    phase = Column(String(20), nullable=False, default="queued")
+    filename = Column(String(255), nullable=False, default="")
+    stored_path = Column(String(500), nullable=False, default="")
+    dry_run = Column(Boolean, nullable=False, default=False)
+    on_duplicate = Column(String(20), nullable=False, default="skip")
+    column_mapping = Column(JSON, nullable=True)
+    row_start = Column(Integer, nullable=True)
+    row_end = Column(Integer, nullable=True)
+    total_rows = Column(Integer, nullable=False, default=0)
+    processed = Column(Integer, nullable=False, default=0)
+    created_count = Column(Integer, nullable=False, default=0)
+    updated_count = Column(Integer, nullable=False, default=0)
+    skipped_count = Column(Integer, nullable=False, default=0)
+    error_count = Column(Integer, nullable=False, default=0)
+    preview_omitted = Column(Integer, nullable=False, default=0)
+    errors = Column(JSON, nullable=True)
+    preview = Column(JSON, nullable=True)
+    masters_created = Column(JSON, nullable=True)
+    message = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=system_now)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PharmacyMedicinePackage(Base):
+    """Named bundle of medicines sold from the pharmacy counter.
+
+    Like a lab package: one name and selling price, expanded at the POS into
+    the constituent medicines with their quantities.
+    """
+    __tablename__ = "pharmacy_medicine_packages"
+    __table_args__ = (
+        UniqueConstraint("hospital_id", "package_code", name="uq_pharmacy_package_code"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    package_code = Column(String(20), nullable=False)
+    name = Column(String(200), nullable=False)
+    description = Column(Text)
+    package_price = Column(Float, nullable=False, default=0.0)
+    actual_price = Column(Float, nullable=False, default=0.0)
+    is_active = Column(Boolean, default=True)
+    hospital_id = Column(Integer, ForeignKey("hospitals.id"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=system_now)
+    updated_at = Column(DateTime(timezone=True), onupdate=system_now)
+
+    items = relationship(
+        "PharmacyMedicinePackageItem",
+        back_populates="package",
+        cascade="all, delete-orphan",
+    )
+
+
+class PharmacyMedicinePackageItem(Base):
+    """One medicine and its base-unit quantity inside a pharmacy package."""
+    __tablename__ = "pharmacy_medicine_package_items"
+    __table_args__ = (
+        UniqueConstraint("package_id", "medicine_id", name="uq_pharmacy_package_medicine"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    package_id = Column(Integer, ForeignKey("pharmacy_medicine_packages.id"), nullable=False, index=True)
+    medicine_id = Column(Integer, ForeignKey("medicines.id"), nullable=False, index=True)
+    quantity = Column(Float, nullable=False)
+
+    package = relationship("PharmacyMedicinePackage", back_populates="items")
     medicine = relationship("Medicine")

@@ -178,6 +178,7 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
       add(items, make('Expenses', Wallet, '/dashboard/reception/expenses'));
     }
     if (hasAnyRole('hospital_admin', 'super_admin', 'billing_admin')) {
+      add(items, make('Insurance', Shield, '/dashboard/billing/insurance'));
       add(items, make('Reports', BarChart3, '/dashboard/billing/reports'));
       add(items, make('Sales Summary', TrendingUp, '/dashboard/billing/sales-summary'));
       if (enabledModules.pharmacy) {
@@ -247,6 +248,7 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
 
     const setup = [];
     add(setup, hasPharmacyPerm('manage_medicines') && make('Medicines', BookOpen, '/dashboard/pharmacy/medicines'));
+    add(setup, hasPharmacyPerm('manage_medicines') && make('Packages', Package, '/dashboard/pharmacy/packages'));
     add(setup, hasPharmacyPerm('manage_suppliers') && make('Suppliers', Warehouse, '/dashboard/pharmacy/suppliers'));
     add(setup, hasPharmacyPerm('manage_categories') && make('Categories', Tags, '/dashboard/pharmacy/masters/categories'));
     add(setup, hasPharmacyPerm('manage_companies') && make('Companies', Building2, '/dashboard/pharmacy/masters/companies'));

@@ -20,6 +20,7 @@ from sqlalchemy import func as sql_func, or_
 from sqlalchemy.orm import Session
 
 from app.models.billing import Bill
+from app.services.insurance_receivables import received_by_admission
 from app.models.expense import FrontDeskExpense
 from app.models.inpatient import (
     Admission, AdmissionDeposit, AdmissionSchemeApproval, BillSplit,
@@ -110,7 +111,8 @@ def insurance_claims(
       claimed  — Admission.claim_amount, else the payer split total
       approved — active scheme approvals, else approved pre-auth amounts
       billed_to_payer — insurance/TPA splits on non-cancelled admission bills
-      settled  — those splits marked received
+      settled  — insurer receipts on Billing → Insurance, or received
+                 insurance/TPA splits when that amount is larger
       outstanding — (billed_to_payer or claimed or approved) − settled; 0 when rejected
     """
     today = today or date.today()
@@ -155,6 +157,7 @@ def insurance_claims(
         ).all()
     ):
         splits[bill.reference_id].append(split)
+    receipt_settled = received_by_admission(db, adm_ids)
     scheme_ids = {a.payer_scheme_id for a, _ in candidates if a.payer_scheme_id}
     schemes = {}
     if scheme_ids:
@@ -199,7 +202,12 @@ def insurance_claims(
                     break
 
         billed_to_payer = _money(sum(float(s.amount or 0) for s in adm_splits))
-        settled = _money(sum(float(s.amount or 0) for s in adm_splits if (s.payment_status or "") == "received"))
+        split_settled = _money(sum(
+            float(s.amount or 0) for s in adm_splits if (s.payment_status or "") == "received"
+        ))
+        # The larger of the two ledgers. Recording the same money in both
+        # would otherwise count it twice.
+        settled = _money(max(split_settled, receipt_settled.get(adm.id, 0.0)))
         claimed = _money(adm.claim_amount) if adm.claim_amount else billed_to_payer
         preauth_approved = _money(sum(
             float(pa.approved_amount or 0) for pa in adm_preauths
@@ -295,7 +303,7 @@ def _claims_payload(d_from: date, d_to: date, rows: list) -> dict:
         "totals": totals,
         "notes": [
             "Claim date is the claim submission date, or the admission date when the claim was never submitted.",
-            "Settled = insurance/TPA bill splits marked received. Approved = scheme approvals, else approved pre-auths.",
+            "Settled is money the insurer has paid: receipts on Billing → Insurance, or a received TPA/insurance bill split when that amount is larger. Approved = scheme approvals, else approved pre-auths.",
         ],
     }
 

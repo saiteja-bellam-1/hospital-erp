@@ -4499,7 +4499,7 @@ def _parse_date_range(date_from: Optional[str], date_to: Optional[str]):
 
 
 @router.get("/billing/dashboard")
-async def get_billing_dashboard(
+def get_billing_dashboard(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4524,7 +4524,7 @@ def _filter_bills_by_module(query, module: Optional[str]):
 
 
 @router.get("/billing/reports/daily-collection")
-async def report_daily_collection(
+def report_daily_collection(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -4561,7 +4561,7 @@ async def report_daily_collection(
 
 
 @router.get("/billing/reports/doctor-revenue")
-async def report_doctor_revenue(
+def report_doctor_revenue(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -4585,7 +4585,7 @@ async def report_doctor_revenue(
 
 
 @router.get("/billing/reports/patient-revenue")
-async def report_patient_revenue(
+def report_patient_revenue(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     patient_id: Optional[int] = None,
@@ -4602,7 +4602,7 @@ async def report_patient_revenue(
 
 
 @router.get("/billing/reports/referral-revenue")
-async def report_referral_revenue(
+def report_referral_revenue(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     referral_id: Optional[int] = None,
@@ -4630,7 +4630,7 @@ async def report_referral_revenue(
 
 
 @router.get("/billing/reports/tax-summary")
-async def report_tax_summary(
+def report_tax_summary(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -4683,7 +4683,7 @@ def _gst_dates(date_from, date_to):
 
 
 @router.get("/billing/reports/sales-summary")
-async def report_sales_summary(
+def report_sales_summary(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -4703,7 +4703,7 @@ async def report_sales_summary(
 
 
 @router.get("/billing/reports/outstanding")
-async def report_outstanding(
+def report_outstanding(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -4721,7 +4721,7 @@ async def report_outstanding(
 
 
 @router.get("/billing/reports/purchase-summary")
-async def report_purchase_summary(
+def report_purchase_summary(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     group_by: str = Query("day"),
@@ -4735,7 +4735,7 @@ async def report_purchase_summary(
 
 
 @router.get("/billing/reports/bed-occupancy")
-async def report_bed_occupancy(
+def report_bed_occupancy(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -4746,7 +4746,7 @@ async def report_bed_occupancy(
 
 
 @router.get("/billing/reports/doctor-efficiency")
-async def report_doctor_efficiency(
+def report_doctor_efficiency(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4809,7 +4809,7 @@ async def report_doctor_efficiency(
 
 
 @router.get("/billing/reports/monthly-outcomes")
-async def report_monthly_outcomes(
+def report_monthly_outcomes(
     month: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -4821,7 +4821,7 @@ async def report_monthly_outcomes(
 
 
 @router.get("/billing/reports/opd-activity")
-async def report_opd_activity(
+def report_opd_activity(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4834,7 +4834,7 @@ async def report_opd_activity(
 
 
 @router.get("/billing/reports/lab-volume")
-async def report_lab_volume(
+def report_lab_volume(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     test_id: Optional[int] = None,
@@ -4848,7 +4848,7 @@ async def report_lab_volume(
 
 
 @router.get("/billing/reports/daycare-volume")
-async def report_daycare_volume(
+def report_daycare_volume(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4861,7 +4861,7 @@ async def report_daycare_volume(
 
 
 @router.get("/billing/reports/canteen-activity")
-async def report_canteen_activity(
+def report_canteen_activity(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4874,7 +4874,7 @@ async def report_canteen_activity(
 
 
 @router.get("/billing/reports/pharmacy-sales")
-async def report_pharmacy_sales_ops(
+def report_pharmacy_sales_ops(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4887,7 +4887,7 @@ async def report_pharmacy_sales_ops(
 
 
 @router.get("/billing/reports/pharmacy-stock")
-async def report_pharmacy_stock_ops(
+def report_pharmacy_stock_ops(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -4897,7 +4897,7 @@ async def report_pharmacy_stock_ops(
 
 
 @router.get("/billing/reports/physio-summary")
-async def report_physio_summary(
+def report_physio_summary(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -4910,7 +4910,7 @@ async def report_physio_summary(
 
 
 @router.get("/billing/reports/readmissions")
-async def report_readmissions(
+def report_readmissions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -4920,7 +4920,7 @@ async def report_readmissions(
 
 
 @router.get("/billing/reports/mortality")
-async def report_mortality_hub(
+def report_mortality_hub(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -5031,7 +5031,7 @@ def _build_summary_xlsx(sheets: list, hospital: dict, meta_rows: list) -> bytes:
 
 
 @router.get("/billing/reports/sales-summary.pdf")
-async def report_sales_summary_pdf(
+def report_sales_summary_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5085,7 +5085,7 @@ async def report_sales_summary_pdf(
 
 
 @router.get("/billing/reports/purchase-summary.pdf")
-async def report_purchase_summary_pdf(
+def report_purchase_summary_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     group_by: str = Query("day"),
@@ -5135,7 +5135,7 @@ async def report_purchase_summary_pdf(
 
 
 @router.get("/billing/reports/sales-summary.xlsx")
-async def report_sales_summary_xlsx(
+def report_sales_summary_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5184,7 +5184,7 @@ async def report_sales_summary_xlsx(
 
 
 @router.get("/billing/reports/purchase-summary.xlsx")
-async def report_purchase_summary_xlsx(
+def report_purchase_summary_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     group_by: str = Query("day"),
@@ -5232,7 +5232,7 @@ async def report_purchase_summary_xlsx(
 
 
 @router.get("/billing/reports/gst/outward-hsn")
-async def report_gst_outward_hsn(
+def report_gst_outward_hsn(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5246,7 +5246,7 @@ async def report_gst_outward_hsn(
 
 
 @router.get("/billing/reports/gst/inward-hsn")
-async def report_gst_inward_hsn(
+def report_gst_inward_hsn(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5260,7 +5260,7 @@ async def report_gst_inward_hsn(
 
 
 @router.get("/billing/reports/gst/b2b-b2c")
-async def report_gst_b2b_b2c(
+def report_gst_b2b_b2c(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5274,7 +5274,7 @@ async def report_gst_b2b_b2c(
 
 
 @router.get("/billing/reports/gst/exempt")
-async def report_gst_exempt(
+def report_gst_exempt(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5364,7 +5364,7 @@ def _gst_working_paper_pdf(kind: str, date_from, date_to, module, include_header
 
 
 @router.get("/billing/reports/gst/outward-hsn.xlsx")
-async def report_gst_outward_hsn_xlsx(
+def report_gst_outward_hsn_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5376,7 +5376,7 @@ async def report_gst_outward_hsn_xlsx(
 
 
 @router.get("/billing/reports/gst/outward-hsn.pdf")
-async def report_gst_outward_hsn_pdf(
+def report_gst_outward_hsn_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5389,7 +5389,7 @@ async def report_gst_outward_hsn_pdf(
 
 
 @router.get("/billing/reports/gst/inward-hsn.xlsx")
-async def report_gst_inward_hsn_xlsx(
+def report_gst_inward_hsn_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5401,7 +5401,7 @@ async def report_gst_inward_hsn_xlsx(
 
 
 @router.get("/billing/reports/gst/inward-hsn.pdf")
-async def report_gst_inward_hsn_pdf(
+def report_gst_inward_hsn_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5414,7 +5414,7 @@ async def report_gst_inward_hsn_pdf(
 
 
 @router.get("/billing/reports/gst/b2b-b2c.xlsx")
-async def report_gst_b2b_b2c_xlsx(
+def report_gst_b2b_b2c_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5426,7 +5426,7 @@ async def report_gst_b2b_b2c_xlsx(
 
 
 @router.get("/billing/reports/gst/b2b-b2c.pdf")
-async def report_gst_b2b_b2c_pdf(
+def report_gst_b2b_b2c_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5439,7 +5439,7 @@ async def report_gst_b2b_b2c_pdf(
 
 
 @router.get("/billing/reports/gst/exempt.xlsx")
-async def report_gst_exempt_xlsx(
+def report_gst_exempt_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5451,7 +5451,7 @@ async def report_gst_exempt_xlsx(
 
 
 @router.get("/billing/reports/gst/exempt.pdf")
-async def report_gst_exempt_pdf(
+def report_gst_exempt_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     module: Optional[str] = None,
@@ -5464,7 +5464,7 @@ async def report_gst_exempt_pdf(
 
 
 @router.get("/billing/reports/gst/cdnr")
-async def report_gst_cdnr(
+def report_gst_cdnr(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -5506,7 +5506,7 @@ def _xlsx_response(content: bytes, filename: str):
 
 
 @router.get("/billing/reports/gst/gstr1")
-async def report_gstr1(
+def report_gstr1(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5522,7 +5522,7 @@ async def report_gstr1(
 
 
 @router.get("/billing/reports/gst/gstr1.xlsx")
-async def report_gstr1_xlsx(
+def report_gstr1_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5542,7 +5542,7 @@ async def report_gstr1_xlsx(
 
 
 @router.get("/billing/reports/gst/gstr2")
-async def report_gstr2(
+def report_gstr2(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5558,7 +5558,7 @@ async def report_gstr2(
 
 
 @router.get("/billing/reports/gst/gstr2.xlsx")
-async def report_gstr2_xlsx(
+def report_gstr2_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5578,7 +5578,7 @@ async def report_gstr2_xlsx(
 
 
 @router.get("/billing/reports/gst/gstr3b")
-async def report_gstr3b(
+def report_gstr3b(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5594,7 +5594,7 @@ async def report_gstr3b(
 
 
 @router.get("/billing/reports/gst/gstr3b.xlsx")
-async def report_gstr3b_xlsx(
+def report_gstr3b_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5613,7 +5613,7 @@ async def report_gstr3b_xlsx(
 
 
 @router.get("/billing/reports/gst/gstr3b.pdf")
-async def report_gstr3b_pdf(
+def report_gstr3b_pdf(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,
@@ -5649,7 +5649,7 @@ async def report_gstr3b_pdf(
 
 
 @router.get("/billing/reports/gst/gstr9")
-async def report_gstr9(
+def report_gstr9(
     fy_start: Optional[int] = None,
     module: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -5663,7 +5663,7 @@ async def report_gstr9(
 
 
 @router.get("/billing/reports/gst/gstr9.xlsx")
-async def report_gstr9_xlsx(
+def report_gstr9_xlsx(
     fy_start: Optional[int] = None,
     module: Optional[str] = None,
     current_user: User = Depends(get_current_user),
@@ -5680,7 +5680,7 @@ async def report_gstr9_xlsx(
 
 
 @router.get("/billing/reports/gst/audit.xlsx")
-async def report_gst_audit_xlsx(
+def report_gst_audit_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     year: Optional[int] = None,

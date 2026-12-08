@@ -423,19 +423,35 @@ def _empty_summary(*, dry_run: bool) -> dict:
         "masters_created": [],
         "errors": [],
         "preview": [],
+        "preview_omitted": 0,
+        "background": False,
+        "job_id": None,
+        "job_status": None,
+        "phase": None,
+        "processed": 0,
+        "message": None,
         "form": None,
         "unmatched_medicines": [],
     }
+
+# How many preview / error rows to keep on the response. Counts stay exact.
+IMPORT_RESULT_CAP = 100
 
 
 # ---------------------------------------------------------------------------
 # Master resolver (auto-create FK targets during medicine import)
 # ---------------------------------------------------------------------------
 
+class _PlannedMaster:
+    """Stand-in used when a preview only needs to record a master it would create."""
+    id = None
+
+
 class _MasterResolver:
-    def __init__(self, db: Session, hospital_id: int):
+    def __init__(self, db: Session, hospital_id: int, *, plan_only: bool = False):
         self.db = db
         self.hospital_id = hospital_id
+        self.plan_only = plan_only
         self.masters_created: List[str] = []
         self._categories = {
             c.name.strip().lower(): c
@@ -472,65 +488,56 @@ class _MasterResolver:
         if label not in self.masters_created:
             self.masters_created.append(label)
 
-    def category(self, name: str) -> MedicineCategory:
-        key = name.strip().lower()
-        row = self._categories.get(key)
-        if row:
+    def _place(self, cache: dict, key: str, kind: str, label: str, factory):
+        row = cache.get(key)
+        if row is not None:
             return row
-        row = MedicineCategory(name=name.strip(), hospital_id=self.hospital_id, is_active=True)
+        if self.plan_only:
+            self._track(kind, label)
+            placeholder = _PlannedMaster()
+            cache[key] = placeholder
+            return placeholder
+        row = factory()
         self.db.add(row)
         self.db.flush()
-        self._categories[key] = row
-        self._track("category", name.strip())
+        cache[key] = row
+        self._track(kind, label)
         return row
+
+    def category(self, name: str) -> MedicineCategory:
+        key = name.strip().lower()
+        return self._place(
+            self._categories, key, "category", name.strip(),
+            lambda: MedicineCategory(name=name.strip(), hospital_id=self.hospital_id, is_active=True),
+        )
 
     def company(self, name: str) -> PharmacyCompany:
         key = name.strip().lower()
-        row = self._companies.get(key)
-        if row:
-            return row
-        row = PharmacyCompany(name=name.strip(), hospital_id=self.hospital_id, is_active=True)
-        self.db.add(row)
-        self.db.flush()
-        self._companies[key] = row
-        self._track("company", name.strip())
-        return row
+        return self._place(
+            self._companies, key, "company", name.strip(),
+            lambda: PharmacyCompany(name=name.strip(), hospital_id=self.hospital_id, is_active=True),
+        )
 
     def salt(self, name: str) -> PharmacySalt:
         key = name.strip().lower()
-        row = self._salts.get(key)
-        if row:
-            return row
-        row = PharmacySalt(name=name.strip(), hospital_id=self.hospital_id, is_active=True)
-        self.db.add(row)
-        self.db.flush()
-        self._salts[key] = row
-        self._track("salt", name.strip())
-        return row
+        return self._place(
+            self._salts, key, "salt", name.strip(),
+            lambda: PharmacySalt(name=name.strip(), hospital_id=self.hospital_id, is_active=True),
+        )
 
     def rack(self, code: str) -> PharmacyRack:
         key = code.strip().lower()
-        row = self._racks.get(key)
-        if row:
-            return row
-        row = PharmacyRack(code=code.strip(), hospital_id=self.hospital_id, is_active=True)
-        self.db.add(row)
-        self.db.flush()
-        self._racks[key] = row
-        self._track("rack", code.strip())
-        return row
+        return self._place(
+            self._racks, key, "rack", code.strip(),
+            lambda: PharmacyRack(code=code.strip(), hospital_id=self.hospital_id, is_active=True),
+        )
 
     def uom(self, name: str) -> PharmacyUoM:
         key = name.strip().lower()
-        row = self._uoms.get(key)
-        if row:
-            return row
-        row = PharmacyUoM(name=name.strip(), hospital_id=self.hospital_id, is_active=True)
-        self.db.add(row)
-        self.db.flush()
-        self._uoms[key] = row
-        self._track("uom", name.strip())
-        return row
+        return self._place(
+            self._uoms, key, "uom", name.strip(),
+            lambda: PharmacyUoM(name=name.strip(), hospital_id=self.hospital_id, is_active=True),
+        )
 
     def hsn(self, code: str, sgst: Optional[float], cgst: Optional[float]) -> PharmacyHSN:
         code_key = code.strip().lower()
@@ -545,6 +552,13 @@ class _MasterResolver:
         row = self._hsn.get(cache_key)
         if row:
             return row
+        label = f"{code.strip()}({s}+{c})"
+        if self.plan_only:
+            self._track("hsn", label)
+            placeholder = _PlannedMaster()
+            self._hsn[cache_key] = placeholder
+            self._hsn_by_code.setdefault(code_key, []).append(placeholder)
+            return placeholder
         row = PharmacyHSN(
             code=code.strip(), sgst_pct=s, cgst_pct=c, igst_pct=igst,
             hospital_id=self.hospital_id, is_active=True,
@@ -553,27 +567,13 @@ class _MasterResolver:
         self.db.flush()
         self._hsn[cache_key] = row
         self._hsn_by_code.setdefault(code_key, []).append(row)
-        self._track("hsn", f"{code.strip()}({s}+{c})")
+        self._track("hsn", label)
         return row
 
 
 # ---------------------------------------------------------------------------
 # Medicine import / export
 # ---------------------------------------------------------------------------
-
-def _find_medicine(db: Session, hospital_id: int, code: str) -> Tuple[Optional[Medicine], Optional[Medicine]]:
-    active = db.query(Medicine).filter(
-        Medicine.medicine_code == code,
-        Medicine.hospital_id == hospital_id,
-        Medicine.is_active == True,  # noqa: E712
-    ).first()
-    inactive = db.query(Medicine).filter(
-        Medicine.medicine_code == code,
-        Medicine.hospital_id == hospital_id,
-        Medicine.is_active == False,  # noqa: E712
-    ).first()
-    return active, inactive
-
 
 def _apply_medicine_row(med: Medicine, row: dict, resolver: _MasterResolver) -> None:
     med.name = _cell_str(row.get("name")) or med.name
@@ -648,13 +648,62 @@ def _apply_medicine_row(med: Medicine, row: dict, resolver: _MasterResolver) -> 
     apply_cost_pcs_from_mrp(med)
 
 
+def _push_capped(summary: dict, key: str, item: dict, *, omitted_key: str = "") -> None:
+    bucket = summary[key]
+    if len(bucket) < IMPORT_RESULT_CAP:
+        bucket.append(item)
+    elif omitted_key:
+        summary[omitted_key] = summary.get(omitted_key, 0) + 1
+
+
+def _index_medicines(db: Session, hospital_id: int, *, with_objects: bool):
+    """Map medicine_code -> row (or True) for active and inactive catalogs.
+
+    One query for the whole hospital. The import loop updates the maps so a
+    repeated code in the same file is seen without another lookup.
+    """
+    active: dict = {}
+    inactive: dict = {}
+    if with_objects:
+        meds = db.query(Medicine).filter(Medicine.hospital_id == hospital_id).all()
+        for med in meds:
+            code = med.medicine_code
+            if not code:
+                continue
+            if med.is_active:
+                active[code] = med
+            elif code not in inactive:
+                inactive[code] = med
+    else:
+        rows = db.query(Medicine.medicine_code, Medicine.is_active).filter(
+            Medicine.hospital_id == hospital_id,
+        ).all()
+        for code, is_active in rows:
+            if not code:
+                continue
+            if is_active:
+                active[code] = True
+            elif code not in inactive:
+                inactive[code] = True
+    return active, inactive
+
+
 def import_medicines(
     db: Session, user: User, content: bytes, filename: str,
     *, dry_run: bool, on_duplicate: str,
     column_mapping: Optional[dict] = None,
     row_start: Optional[int] = None,
     row_end: Optional[int] = None,
+    batch_commit: bool = False,
+    on_progress: Optional[Callable[[dict], None]] = None,
 ) -> dict:
+    """Import a medicine catalog.
+
+    ``dry_run`` checks rows and counts creates, updates, and skips without
+    writing medicines or masters. ``batch_commit`` saves every 100 rows so a
+    long import does not hold the database lock the whole time. ``on_progress``
+    receives ``processed``, ``total_rows``, and the running counts.
+    """
     summary = _empty_summary(dry_run=dry_run)
     try:
         rows = resolve_mapped_rows(
@@ -672,13 +721,42 @@ def import_medicines(
         })
         summary["error_count"] = 1
         return summary
-    hospital_id = user.hospital_id
-    resolver = _MasterResolver(db, hospital_id)
 
-    for row in rows:
+    hospital_id = user.hospital_id
+    resolver = _MasterResolver(db, hospital_id, plan_only=dry_run)
+    active_map, inactive_map = _index_medicines(
+        db, hospital_id, with_objects=(not dry_run and on_duplicate == "update"),
+    )
+    # End the read transaction before a long loop so other pharmacy writes
+    # are not blocked while a background job walks the file.
+    if on_progress or batch_commit:
+        db.commit()
+
+    total = len(rows)
+
+    def _report(done: int) -> None:
+        if not on_progress:
+            return
+        if batch_commit and not dry_run and done:
+            db.commit()
+        on_progress({
+            "phase": "checking" if dry_run else "saving",
+            "processed": done,
+            "total_rows": total,
+            "created": summary["created"],
+            "updated": summary["updated"],
+            "skipped": summary["skipped"],
+            "error_count": summary["error_count"],
+        })
+
+    _report(0)
+
+    for index, row in enumerate(rows, start=1):
         rownum = row.get("_row", 0)
         code = _cell_str(row.get("medicine_code"))
         if _key_skipped(code):
+            if index == total or index % 100 == 0:
+                _report(index)
             continue
         summary["total_rows"] += 1
         name = _cell_str(row.get("name"))
@@ -701,55 +779,82 @@ def import_medicines(
 
         if row_errs:
             msg = "; ".join(row_errs)
-            summary["errors"].append({"sheet": "Medicines", "row": rownum, "message": msg})
-            summary["preview"].append({
+            summary["error_count"] += 1
+            _push_capped(summary, "errors", {
+                "sheet": "Medicines", "row": rownum, "message": msg,
+            })
+            _push_capped(summary, "preview", {
                 "row": rownum, "key": code or "", "name": name or "", "status": "error",
                 "message": msg, "sheet": "Medicines",
-            })
+            }, omitted_key="preview_omitted")
+            if index == total or index % 100 == 0:
+                _report(index)
             continue
 
-        active, inactive = _find_medicine(db, hospital_id, code)
+        active = active_map.get(code)
+        inactive = inactive_map.get(code)
         target = active or inactive
 
         if active and on_duplicate == "skip":
             summary["skipped"] += 1
-            summary["preview"].append({
+            _push_capped(summary, "preview", {
                 "row": rownum, "key": code, "name": name, "status": "skip",
                 "message": "Medicine code already exists (active)", "sheet": "Medicines",
-            })
-            continue
-
-        if target and on_duplicate == "update":
-            if not active and inactive:
-                inactive.is_active = True
-            _apply_medicine_row(target, row, resolver)
+            }, omitted_key="preview_omitted")
+        elif target and on_duplicate == "update":
+            if dry_run:
+                if not active and inactive:
+                    active_map[code] = True
+                    inactive_map.pop(code, None)
+                _apply_medicine_row(Medicine(
+                    medicine_code=code, name=name, hospital_id=hospital_id, unit_price=0.0,
+                ), row, resolver)
+            else:
+                if not active and inactive:
+                    inactive.is_active = True
+                    active_map[code] = inactive
+                    inactive_map.pop(code, None)
+                _apply_medicine_row(active or inactive, row, resolver)
             summary["updated"] += 1
-            summary["preview"].append({
+            _push_capped(summary, "preview", {
                 "row": rownum, "key": code, "name": name, "status": "update", "sheet": "Medicines",
-            })
+            }, omitted_key="preview_omitted")
         elif not target:
-            cat = resolver.category(category)
-            med = Medicine(
-                medicine_code=code, name=name, category_id=cat.id,
-                hospital_id=hospital_id, unit_price=0.0,
-            )
-            _apply_medicine_row(med, row, resolver)
-            db.add(med)
-            db.flush()
+            if dry_run:
+                _apply_medicine_row(Medicine(
+                    medicine_code=code, name=name, hospital_id=hospital_id, unit_price=0.0,
+                ), row, resolver)
+                active_map[code] = True
+            else:
+                cat = resolver.category(category)
+                med = Medicine(
+                    medicine_code=code, name=name, category_id=cat.id,
+                    hospital_id=hospital_id, unit_price=0.0,
+                )
+                _apply_medicine_row(med, row, resolver)
+                db.add(med)
+                active_map[code] = med
             summary["created"] += 1
-            summary["preview"].append({
+            _push_capped(summary, "preview", {
                 "row": rownum, "key": code, "name": name, "status": "new", "sheet": "Medicines",
-            })
+            }, omitted_key="preview_omitted")
         else:
             summary["skipped"] += 1
-            summary["preview"].append({
+            _push_capped(summary, "preview", {
                 "row": rownum, "key": code, "name": name, "status": "skip",
                 "message": "Inactive medicine exists; use on_duplicate=update to reactivate",
                 "sheet": "Medicines",
-            })
+            }, omitted_key="preview_omitted")
 
-    summary["masters_created"] = resolver.masters_created
-    summary["error_count"] = len(summary["errors"])
+        if index == total or index % 100 == 0:
+            _report(index)
+
+    if not dry_run:
+        db.flush()
+    if batch_commit and not dry_run:
+        db.commit()
+    summary["masters_created"] = list(resolver.masters_created)
+    summary["processed"] = total
     return summary
 
 
@@ -2440,7 +2545,15 @@ def resolve_mapped_rows(
     """Letter-map rows when ``column_mapping`` is set; otherwise named-header parse."""
     mapping = column_mapping if isinstance(column_mapping, dict) and column_mapping else None
     if not mapping:
-        return _parse_upload(content, filename, named_sheet_names)
+        # row_start is the first data line. The header sits on the line above it.
+        header_row = None
+        if row_start is not None and int(row_start) > 1:
+            header_row = int(row_start) - 1
+        return _parse_upload(
+            content, filename, named_sheet_names,
+            header_row=header_row,
+            row_end=row_end,
+        )
 
     letter_map = _normalize_letter_mapping(mapping, valid_targets)
     missing = [f for f in required_fields if f not in letter_map]

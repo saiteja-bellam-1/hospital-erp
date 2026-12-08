@@ -143,3 +143,43 @@ class ServicePayment(Base):
     notes = Column(Text, nullable=True)
     received_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=system_now)
+
+
+class InsuranceReceivable(Base):
+    """Insurer or TPA amount still owed after an admission bill is closed.
+
+    The approval reduces what the patient owes so the bill can close.
+    It is not cash. Rows in ``insurance_receipts`` are the money the
+    insurer actually paid.
+    """
+    __tablename__ = "insurance_receivables"
+
+    id = Column(Integer, primary_key=True, index=True)
+    hospital_id = Column(Integer, ForeignKey("hospitals.id"), nullable=False, index=True)
+    bill_id = Column(Integer, ForeignKey("bills.id"), nullable=False, unique=True, index=True)
+    admission_id = Column(Integer, ForeignKey("admissions.id"), nullable=True, index=True)
+    payer_name = Column(String(200), nullable=False)
+    approval_reference = Column(String(100), nullable=True)
+    approved_amount = Column(Float, nullable=False)
+    # pending | partial | received | cancelled
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    created_at = Column(DateTime(timezone=True), default=system_now)
+    updated_at = Column(DateTime(timezone=True), onupdate=system_now)
+
+
+class InsuranceReceipt(Base):
+    """Money received from an insurer or TPA against one receivable."""
+    __tablename__ = "insurance_receipts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    receivable_id = Column(Integer, ForeignKey("insurance_receivables.id"), nullable=False, index=True)
+    amount = Column(Float, nullable=False)
+    payment_method = Column(String(30), nullable=False, default="neft")
+    payment_date = Column(DateTime(timezone=True), nullable=False, default=system_now, index=True)
+    reference = Column(String(100), nullable=True)
+    notes = Column(Text, nullable=True)
+    received_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=system_now)
+    voided_at = Column(DateTime(timezone=True), nullable=True)
+    voided_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    void_reason = Column(Text, nullable=True)

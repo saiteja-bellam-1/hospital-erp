@@ -32,6 +32,7 @@ class PrescriptionItemCreate(BaseModel):
     frequency_schedule: Optional[str] = Field("1-0-0", description="Morning-Afternoon-Night e.g. 1-0-1")
     food_timing: Optional[str] = Field("after_food", description="before_food, after_food, with_food, on_empty_stomach, anytime")
     instructions: Optional[str] = None
+    nurse_note: Optional[str] = Field(None, max_length=2000)
 
 
 class PrescriptionItemResponse(BaseModel):
@@ -45,6 +46,7 @@ class PrescriptionItemResponse(BaseModel):
     dosage: str
     duration: str
     instructions: Optional[str]
+    nurse_note: Optional[str] = None
     unit_price: float
     total_price: float
     status: str
@@ -201,6 +203,15 @@ def require_pharmacy_access(current_user: User = Depends(get_current_user)):
     return current_user
 
 
+def _optional_text(value: Optional[str], limit: int = 2000) -> Optional[str]:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return text[:limit]
+
+
 def generate_prescription_number(db: Session) -> str:
     import uuid
     import time
@@ -272,6 +283,7 @@ async def create_prescription(
             dosage=dosage_line,
             duration=item_data.duration,
             instructions=item_data.instructions,
+            nurse_note=_optional_text(item_data.nurse_note),
             unit_price=unit_price,
             total_price=item_total,
             status="pending",
@@ -433,6 +445,7 @@ def build_prescription_response(prescription: Prescription, db: Session) -> dict
             dosage=item.dosage,
             duration=item.duration,
             instructions=item.instructions,
+            nurse_note=item.nurse_note,
             unit_price=item.unit_price,
             total_price=item.total_price,
             status=item.status,

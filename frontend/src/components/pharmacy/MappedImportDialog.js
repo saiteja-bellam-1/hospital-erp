@@ -10,7 +10,7 @@ import {
 } from '../ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
 import { useToast } from '../../hooks/use-toast';
-import { downloadPharmacyBlob } from './PharmacyImportDialog';
+import { downloadPharmacyBlob, followImportJob, ImportJobProgress } from './PharmacyImportDialog';
 import {
   Upload, FileSpreadsheet, Loader2, CheckCircle2,
   AlertTriangle, RefreshCw, X, ArrowRight, Save, Trash2, Plus,
@@ -172,6 +172,7 @@ export default function MappedImportDialog({
   showUnmatchedMedicines = false,
   requireAny = null,
   commitLabel = 'Import',
+  jobStatusBase = '',
 }) {
   const { toast } = useToast();
   const fileInputRef = useRef(null);
@@ -195,6 +196,10 @@ export default function MappedImportDialog({
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [summary, setSummary] = useState(null);
   const [done, setDone] = useState(null);
+  const [jobProgress, setJobProgress] = useState(null);
+  const runIdRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
   const [mappingName, setMappingName] = useState('');
   const [mappingSaved, setMappingSaved] = useState(false);
   const [medicineDialogOpen, setMedicineDialogOpen] = useState(false);
@@ -202,6 +207,10 @@ export default function MappedImportDialog({
   const unmatchedQueueRef = useRef([]);
 
   const reset = () => {
+    runIdRef.current += 1;
+    setAnalyzing(false);
+    setImporting(false);
+    setJobProgress(null);
     setStep('details');
     setFile(null);
     setRowStart('');
@@ -221,9 +230,14 @@ export default function MappedImportDialog({
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
+  const backgroundRunning = jobProgress?.background
+    && (jobProgress.job_status === 'queued' || jobProgress.job_status === 'running');
+
   const handleClose = (v) => {
-    if (importing || analyzing || inspecting || savingMapping || medicineDialogOpen) return;
-    if (!v) reset();
+    if (medicineDialogOpen) return;
+    if ((importing || analyzing) && !backgroundRunning) return;
+    if (inspecting || savingMapping) return;
+    if (!v && !backgroundRunning) reset();
     onOpenChange(v);
   };
 
@@ -245,6 +259,8 @@ export default function MappedImportDialog({
     if (!open) return;
     loadSavedMappings();
   }, [open, mappingsUrl]);
+
+  useEffect(() => () => { runIdRef.current += 1; }, []);
 
   const inspectFile = async (f, { rowStart: rs, rowEnd: re, preserveRows = false, preserveMapping = false } = {}) => {
     setInspecting(true);
@@ -290,6 +306,10 @@ export default function MappedImportDialog({
   };
 
   const onFileChange = (e) => {
+    runIdRef.current += 1;
+    setAnalyzing(false);
+    setImporting(false);
+    setJobProgress(null);
     const f = e.target.files?.[0] || null;
     setFile(f);
     if (f) {
@@ -362,6 +382,7 @@ export default function MappedImportDialog({
 
   const runImport = async (dryRun) => {
     if (!file) return null;
+    const runId = ++runIdRef.current;
     const setBusy = dryRun ? setAnalyzing : setImporting;
     setBusy(true);
     try {
@@ -372,23 +393,41 @@ export default function MappedImportDialog({
         headers: { 'Content-Type': 'multipart/form-data' },
         timeout: 120000,
       });
-      if (dryRun) {
-        setSummary(res.data);
-        setStep('import');
-        return res.data;
+      let data = res.data;
+      if (jobStatusBase && data?.background && (data.job_status === 'queued' || data.job_status === 'running')) {
+        setJobProgress(data);
+        data = await followImportJob(
+          data,
+          jobStatusBase,
+          (snap) => { if (runId === runIdRef.current) setJobProgress(snap); },
+          () => runId !== runIdRef.current,
+        );
       }
-      setDone(res.data);
+      if (runId !== runIdRef.current) return data;
+      setJobProgress(null);
+      if (dryRun) {
+        setSummary(data);
+        setStep('import');
+        return data;
+      }
+      setDone(data);
       onImported?.();
-      feedback(
-        `Imported: ${res.data.created} new, ${res.data.updated} updated, ${res.data.skipped} skipped`,
-      );
-      return res.data;
+      if (openRef.current) {
+        feedback(
+          `Imported: ${data.created} new, ${data.updated} updated, ${data.skipped} skipped`,
+        );
+      }
+      return data;
     } catch (err) {
-      const detail = err.response?.data?.detail;
-      feedback(typeof detail === 'string' ? detail : 'Import failed', 'error');
+      if (runId !== runIdRef.current) return null;
+      setJobProgress(null);
+      if (openRef.current) {
+        const detail = err.importMessage || err.response?.data?.detail;
+        feedback(typeof detail === 'string' ? detail : 'Import failed', 'error');
+      }
       return null;
     } finally {
-      setBusy(false);
+      if (runId === runIdRef.current) setBusy(false);
     }
   };
 
@@ -434,7 +473,7 @@ export default function MappedImportDialog({
   const result = done || summary;
   const previewRows = result?.preview || [];
   const visiblePreview = previewRows.slice(0, PREVIEW_LIMIT);
-  const hiddenCount = Math.max(0, previewRows.length - PREVIEW_LIMIT);
+  const hiddenCount = (result?.preview_omitted || 0) + Math.max(0, previewRows.length - PREVIEW_LIMIT);
   const unmatched = showUnmatchedMedicines ? normalizeUnmatched(result?.unmatched_medicines) : [];
   const otherErrors = (result?.errors || []).filter((e) => {
     const m = String(e.message || '').toLowerCase();
@@ -480,7 +519,8 @@ export default function MappedImportDialog({
     && unmatched.length === 0
     && (summary.created + summary.updated + summary.skipped + (summary.error_count || 0) > 0
       || (summary.preview || []).length > 0)
-    && !importing;
+    && !importing
+    && !analyzing;
 
   return (
     <>
@@ -801,6 +841,8 @@ export default function MappedImportDialog({
                 </div>
               )}
 
+              <ImportJobProgress data={jobProgress} />
+
               {result && (
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                   <SummaryStat label="New" value={result.created} color="text-emerald-600" />
@@ -865,7 +907,8 @@ export default function MappedImportDialog({
                 <div className="border border-red-100 rounded-lg overflow-hidden">
                   <div className="flex items-center gap-2 px-3 py-2 bg-red-50 text-red-700 text-xs font-semibold">
                     <AlertTriangle className="h-3.5 w-3.5" />
-                    {otherErrors.length} row{otherErrors.length !== 1 ? 's' : ''} need fixing
+                    {(result?.error_count || otherErrors.length)} row{(result?.error_count || otherErrors.length) !== 1 ? 's' : ''} need fixing
+                    {result?.error_count > otherErrors.length ? ` (showing ${otherErrors.length})` : ''}
                   </div>
                   <div className="max-h-40 overflow-y-auto divide-y divide-red-50">
                     {otherErrors.map((e, i) => (
@@ -932,7 +975,12 @@ export default function MappedImportDialog({
                   <>
                     <Button variant="outline" size="sm" onClick={() => setStep('mapping')}>Back</Button>
                     <div className="flex gap-2">
-                      <Button variant="outline" size="sm" onClick={() => handleClose(false)} disabled={importing}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => handleClose(false)}
+                        disabled={(importing || analyzing) && !backgroundRunning}
+                      >
                         Cancel
                       </Button>
                       <Button

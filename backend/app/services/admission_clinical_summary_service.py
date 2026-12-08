@@ -33,6 +33,12 @@ def _as_naive_local(dt: datetime) -> datetime:
 def _fmt_dt(dt: Optional[datetime]) -> str:
     return format_system_dt(dt, fmt="%d/%m/%Y %H:%M", empty="")
 
+
+def _patient_aadhaar(patient) -> str:
+    if not patient:
+        return ""
+    return (getattr(patient, "aadhaar_number", None) or "").strip()
+
 def _mar_row(m: MedicationAdministration, db: Session) -> dict:
     pi = m.prescription_item
     medicine = None

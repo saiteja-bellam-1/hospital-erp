@@ -19,6 +19,7 @@ import axios from 'axios';
 import { format } from 'date-fns';
 import VitalsForm from '../../components/vitals/VitalsForm';
 import MedicineLookupInput from '../../components/inpatient/MedicineLookupInput';
+import NurseAdministrationNote, { NurseAdministrationNoteField } from '../../components/inpatient/NurseAdministrationNote';
 import PrescriptionScheduleFields, { FrequencySelect } from '../../components/prescription/PrescriptionScheduleFields';
 import { BLANK_INPATIENT_RX_ITEM, MEDICINE_QTY_HINT, buildDosageInstruction, frequencyScheduleLabel, medicineQuantityOrCalculated, patchMedicineLine } from '../../utils/prescriptionSchedule';
 import { canSeeLabTestRates, normalizeUserRoles } from '../../hooks/useNavigationSections';
@@ -333,6 +334,7 @@ const DoctorDashboard = () => {
         frequency_schedule: it.frequency_schedule || '1-0-0',
         food_timing: it.food_timing || 'after_food',
         instructions: it.instructions?.trim() || null,
+        nurse_note: it.nurse_note?.trim() || null,
       }))
       .filter(it => (it.medicine_id || it.medicine_name) && it.dosage && it.duration);
     if (items.length === 0) {
@@ -2152,9 +2154,12 @@ const DoctorDashboard = () => {
                           {rx.medicines?.length > 0 && (
                             <div className="bg-gray-50 rounded p-2 mt-1 space-y-0.5">
                               {rx.medicines.map((m, i) => (
-                                <div key={i} className="flex justify-between">
-                                  <span>{m.name} {m.dosage ? `· ${m.dosage}` : ''} {m.duration ? `(${m.duration})` : ''}</span>
-                                  {rx.type === 'pharmacy' && <span className="text-gray-600">₹{parseFloat(m.total_price || 0).toFixed(2)}</span>}
+                                <div key={i}>
+                                  <div className="flex justify-between">
+                                    <span>{m.name} {m.dosage ? `· ${m.dosage}` : ''} {m.duration ? `(${m.duration})` : ''}</span>
+                                    {rx.type === 'pharmacy' && <span className="text-gray-600">₹{parseFloat(m.total_price || 0).toFixed(2)}</span>}
+                                  </div>
+                                  <NurseAdministrationNote note={m.nurse_note} className="mt-1" />
                                 </div>
                               ))}
                             </div>
@@ -2280,6 +2285,10 @@ const DoctorDashboard = () => {
                     <Input placeholder="With water, avoid alcohol, etc." value={it.instructions}
                       onChange={e => setInpatientRxForm(p => { const next = [...p.items]; next[idx] = { ...next[idx], instructions: e.target.value }; return { ...p, items: next }; })} />
                   </div>
+                  <NurseAdministrationNoteField
+                    value={it.nurse_note}
+                    onChange={(v) => setInpatientRxForm(p => { const next = [...p.items]; next[idx] = { ...next[idx], nurse_note: v }; return { ...p, items: next }; })}
+                  />
                 </div>
               ))}
               <p className="text-[11px] text-gray-500">Catalog picks use pharmacy Rate-A for inpatient billing. Free-text entries are mapped by pharmacy before dispensing.</p>

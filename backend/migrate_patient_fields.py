@@ -341,6 +341,8 @@ NEW_COLUMNS = [
     ("canteen_sales", "amount_paid", "FLOAT"),
     # WhatsApp failover: which linked number sent the message
     ("whatsapp_message_log", "sent_via", "VARCHAR(20)"),
+    # Optional prescriber directions for the nurse giving an inpatient dose.
+    ("prescription_items", "nurse_note", "TEXT"),
 ]
 
 # B6 — body release table is created via create_all on startup; no column adds.

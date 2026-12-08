@@ -1,6 +1,7 @@
 """Excel roster export for Administration → Users.
 
-This is a directory dump, not an import template: passwords are never written.
+Column headers are ``USER_ROUNDTRIP_HEADERS`` — the same row the bulk importer
+accepts. Passwords are never written (the password column is left blank).
 Hospital branding follows the same helper used by billing / EHR exports.
 """
 from __future__ import annotations
@@ -14,31 +15,14 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy.orm import Session
 
 from app.models.user import User
+from app.services.user_csv_import import USER_ROUNDTRIP_HEADERS
 from app.utils.export_branding import apply_workbook_branding, hospital_brand_dict
 from app.utils.time import format_system_dt, system_now
 
-EXPORT_HEADERS = (
-    "username",
-    "email",
-    "first_name",
-    "last_name",
-    "phone",
-    "role",
-    "additional_roles",
-    "status",
-    "specialization",
-    "license_number",
-    "qualification",
-    "consultation_fee_inr",
-    "inpatient_fee_inr",
-    "inpatient_fee_charge_mode",
-    "emergency_fee_inr",
-    "experience_years",
-    "created_at",
-)
+EXPORT_HEADERS = USER_ROUNDTRIP_HEADERS
 
 _COL_WIDTHS = (
-    16, 28, 16, 16, 14, 18, 24, 12, 18, 16, 22, 16, 16, 22, 16, 16, 20,
+    16, 28, 16, 16, 14, 18, 24, 14, 12, 16, 18, 22, 16, 16, 16, 22, 16, 28, 22, 20,
 )
 
 
@@ -55,7 +39,7 @@ def _additional_roles(user: User) -> str:
         if name and name not in seen:
             seen.add(name)
             extras.append(name)
-    return ";".join(extras)
+    return "; ".join(extras)
 
 
 def _cell(value) -> object:
@@ -65,25 +49,40 @@ def _cell(value) -> object:
 
 
 def _user_row(user: User) -> list:
-    return [
-        user.username or "",
-        user.email or "",
-        user.first_name or "",
-        user.last_name or "",
-        user.phone or "",
-        _primary_role(user),
-        _additional_roles(user),
-        "Active" if user.is_active else "Inactive",
-        user.specialization or "",
-        user.license_number or "",
-        user.qualification or "",
-        _cell(user.consultation_fee_inr),
-        _cell(user.inpatient_fee_inr),
-        getattr(user, "inpatient_fee_charge_mode", None) or "",
-        _cell(user.emergency_fee_inr),
-        _cell(user.experience_years),
-        format_system_dt(user.created_at, empty=""),
-    ]
+    primary = _primary_role(user)
+    additional = _additional_roles(user)
+    role_names = {primary} | {part.strip() for part in additional.split(";") if part.strip()}
+    is_doctor = "doctor" in role_names
+    avail = user.availability_settings if is_doctor else None
+    duration = ""
+    if is_doctor and avail is not None and avail.default_consultation_duration is not None:
+        duration = avail.default_consultation_duration
+    charge = ""
+    if is_doctor:
+        charge = getattr(user, "inpatient_fee_charge_mode", None) or ""
+    values = {
+        "username": user.username or "",
+        "email": user.email or "",
+        "first_name": user.first_name or "",
+        "last_name": user.last_name or "",
+        "phone": user.phone or "",
+        "role": primary,
+        "additional_roles": additional,
+        "password": "",
+        "status": "Active" if user.is_active else "Inactive",
+        "license_number": user.license_number or "",
+        "specialization": user.specialization or "",
+        "qualification": user.qualification or "",
+        "experience_years": _cell(user.experience_years),
+        "consultation_fee_inr": _cell(user.consultation_fee_inr),
+        "inpatient_fee_inr": _cell(user.inpatient_fee_inr),
+        "inpatient_fee_charge_mode": charge,
+        "emergency_fee_inr": _cell(user.emergency_fee_inr),
+        "default_consultation_duration": duration,
+        "must_change_password": "Yes" if user.must_change_password else "No",
+        "created_at": format_system_dt(user.created_at, empty=""),
+    }
+    return [values[name] for name in EXPORT_HEADERS]
 
 
 def list_users_for_export(db: Session, *, include_super_admin: bool) -> list[User]:

@@ -276,6 +276,10 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
               {account?.tpaPending && (
                 <div className="border border-amber-200 bg-amber-50 rounded p-3 space-y-2">
                   <p className="text-xs font-medium text-amber-900">TPA approval is still pending</p>
+                  <p className="text-xs text-amber-800">
+                    Recording the approval lets the patient leave. The insurer still owes this amount
+                    until Billing → Insurance marks it received.
+                  </p>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <Label className="text-xs">Approved amount (₹)</Label>

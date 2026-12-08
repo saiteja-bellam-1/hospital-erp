@@ -15,7 +15,7 @@ from typing import List, Optional
 import io
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import String, cast, func as sa_func, or_
@@ -923,6 +923,7 @@ def _medicine_out(med: Medicine) -> MedicineOut:
 
 @router.get("/medicines", response_model=List[MedicineOut])
 def list_medicines(
+    response: Response,
     search: Optional[str] = None,
     category_id: Optional[int] = None,
     company_id: Optional[int] = None,
@@ -932,7 +933,8 @@ def list_medicines(
     ),
     active_only: bool = True,
     include_hidden: bool = False,
-    limit: int = 500,
+    limit: int = Query(500, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_catalog")),
 ):
@@ -965,7 +967,9 @@ def list_medicines(
         if col is None:
             raise HTTPException(status_code=400, detail="Invalid schedule filter")
         q = q.filter(col == True)  # noqa: E712
-    return q.order_by(Medicine.name).limit(limit).all()
+    total = q.count()
+    response.headers["X-Total-Count"] = str(total)
+    return q.order_by(Medicine.name).offset(offset).limit(limit).all()
 
 
 @router.get("/medicines/lookup", response_model=List[MedicineLookupOut])

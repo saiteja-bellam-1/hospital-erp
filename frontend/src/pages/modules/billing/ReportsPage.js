@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../components/ui/card';
@@ -203,6 +203,7 @@ export default function ReportsPage() {
   const [therapists, setTherapists] = useState([]);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [pdfOpen, setPdfOpen] = useState(false);
   const [financeParams, setFinanceParams] = useState(FINANCE_DEFAULT_PARAMS);
@@ -349,20 +350,29 @@ export default function ReportsPage() {
   }, [kind, dateFrom, dateTo, month, module, patient, patientViaApi, doctorId, doctorViaApi, testId, debouncedFinanceParams, debouncedAuditFilters]);
 
   const endpoint = PATHS[kind] || PATHS.sales;
+  const run = () => setReloadKey((n) => n + 1);
 
-  const run = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await axios.get(endpoint, { params: filterParams });
-      setData(res.data);
-    } catch {
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [endpoint, filterParams]);
-
-  useEffect(() => { run(); }, [run]);
+  // Wait out rapid filter changes, and drop the previous request so an old
+  // heavy report cannot finish after a newer one and overwrite it.
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const res = await axios.get(endpoint, { params: filterParams, signal: controller.signal });
+        if (!controller.signal.aborted) setData(res.data);
+      } catch (err) {
+        if (controller.signal.aborted || err?.code === 'ERR_CANCELED') return;
+        if (!controller.signal.aborted) setData(null);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, 300);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [endpoint, filterParams, reloadKey]);
 
   const displayData = useMemo(() => {
     if (!data) return data;

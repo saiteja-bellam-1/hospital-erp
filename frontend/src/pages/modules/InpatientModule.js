@@ -27,6 +27,7 @@ import AdmissionDetailHeader from './inpatient/AdmissionDetailHeader';
 import VisitDialog from './inpatient/VisitDialog';
 import DoctorRosterTab, { OnDutyNowPanel } from './inpatient/DoctorRosterTab';
 import MedicineLookupInput from '../../components/inpatient/MedicineLookupInput';
+import NurseAdministrationNote, { NurseAdministrationNoteField } from '../../components/inpatient/NurseAdministrationNote';
 import PrescriptionScheduleFields from '../../components/prescription/PrescriptionScheduleFields';
 import { BLANK_INPATIENT_RX_ITEM, MEDICINE_QTY_HINT, medicineQuantityOrCalculated, patchMedicineLine, serializeTakeHomeMed } from '../../utils/prescriptionSchedule';
 import DischargeCheckoutPage from './inpatient/DischargeCheckoutPage';
@@ -1480,6 +1481,7 @@ const InpatientModule = () => {
         frequency_schedule: it.frequency_schedule || '1-0-0',
         food_timing: it.food_timing || 'after_food',
         instructions: it.instructions?.trim() || null,
+        nurse_note: it.nurse_note?.trim() || null,
       }))
       .filter(it => (it.medicine_id || it.medicine_name) && it.dosage && it.duration);
     if (items.length === 0) {
@@ -4076,9 +4078,12 @@ const InpatientModule = () => {
                                 {rx.medicines && rx.medicines.length > 0 && (
                                   <div className="bg-gray-50 rounded p-2 space-y-1">
                                     {rx.medicines.map((med, idx) => (
-                                      <div key={idx} className="flex justify-between text-xs">
-                                        <span>{med.name} {med.dosage ? `- ${med.dosage}` : ''} {med.duration ? `(${med.duration})` : ''}</span>
-                                        {rx.type === 'pharmacy' && <span className="text-gray-600">₹{parseFloat(med.total_price || 0).toFixed(2)}</span>}
+                                      <div key={idx} className="text-xs">
+                                        <div className="flex justify-between">
+                                          <span>{med.name} {med.dosage ? `- ${med.dosage}` : ''} {med.duration ? `(${med.duration})` : ''}</span>
+                                          {rx.type === 'pharmacy' && <span className="text-gray-600">₹{parseFloat(med.total_price || 0).toFixed(2)}</span>}
+                                        </div>
+                                        <NurseAdministrationNote note={med.nurse_note} className="mt-1" />
                                       </div>
                                     ))}
                                   </div>
@@ -5241,6 +5246,7 @@ const InpatientModule = () => {
                                         {d.administered_at && <> · Given: {new Date(d.administered_at).toLocaleString()}</>}
                                         {d.administered_by_name && <> · By: {d.administered_by_name}</>}
                                       </div>
+                                      <NurseAdministrationNote note={d.nurse_note} className="mt-1.5" />
                                       {d.prn_indication && <div className="text-xs italic text-gray-600 mt-1">Indication: {d.prn_indication}</div>}
                                       {d.reason_if_not_given && <div className="text-xs italic text-orange-700 mt-1">Reason: {d.reason_if_not_given}</div>}
                                       {d.notes && <div className="text-xs text-gray-600 mt-1">Notes: {d.notes}</div>}
@@ -7212,6 +7218,7 @@ const InpatientModule = () => {
                 <div className="text-xs text-gray-600 mt-0.5">
                   {administeringDose.dosage} · Scheduled {administeringDose.scheduled_time && new Date(administeringDose.scheduled_time).toLocaleString()}
                 </div>
+                <NurseAdministrationNote note={administeringDose.nurse_note} className="mt-2" />
               </div>
               {admissionAllergies.filter(a => a.allergy_type === 'drug').some(a => administeringDose.medicine_name && (administeringDose.medicine_name.toLowerCase().includes(a.allergen.toLowerCase()) || a.allergen.toLowerCase().includes(administeringDose.medicine_name.toLowerCase()))) && (
                 <div className="border-l-4 border-red-600 bg-red-50 p-3 rounded text-sm flex items-start gap-2">
@@ -7283,6 +7290,10 @@ const InpatientModule = () => {
                 </SelectContent>
               </Select>
               <p className="text-xs text-gray-500 mt-1">PRN medication must be on the patient's prescription list.</p>
+              <NurseAdministrationNote
+                note={admissionMedications.flatMap(rx => rx.medicines || []).find(m => String(m.id) === String(prnForm.prescription_item_id))?.nurse_note}
+                className="mt-2"
+              />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -8918,6 +8929,12 @@ const InpatientModule = () => {
                       })}
                     />
                   </div>
+                  <NurseAdministrationNoteField
+                    value={it.nurse_note}
+                    onChange={(v) => setPrescriptionForm(p => {
+                      const next = [...p.items]; next[idx] = { ...next[idx], nurse_note: v }; return { ...p, items: next };
+                    })}
+                  />
                 </div>
               ))}
               <p className="text-[11px] text-gray-500">Catalog picks use pharmacy Rate-A for inpatient billing. Free-text entries appear under Pharmacy → Unmapped Medicines for pricing before dispense.</p>

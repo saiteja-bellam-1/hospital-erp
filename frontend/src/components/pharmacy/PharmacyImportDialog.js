@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import { Button } from '../ui/button';
@@ -56,6 +56,63 @@ export async function downloadPharmacyBlob(url, fallbackName, toast) {
   }
 }
 
+export function importPhaseText(data) {
+  if (!data) return '';
+  const done = data.processed || 0;
+  const total = data.total_rows || 0;
+  const counts = total > 0 ? `${done.toLocaleString()} of ${total.toLocaleString()}` : '';
+  if (data.job_status === 'failed') return data.message || 'Import failed';
+  if (data.job_status === 'queued' || data.phase === 'reading' || data.phase === 'queued') {
+    return 'Reading the file…';
+  }
+  if (data.phase === 'checking') return counts ? `Checking ${counts}` : 'Checking rows…';
+  if (data.phase === 'saving') return counts ? `Saving ${counts}` : 'Saving…';
+  if (data.job_status === 'running') return counts ? `Working ${counts}` : 'Import in progress…';
+  return '';
+}
+
+export function ImportJobProgress({ data }) {
+  if (!data?.background) return null;
+  if (data.job_status !== 'queued' && data.job_status !== 'running') return null;
+  const total = data.total_rows || 0;
+  const done = data.processed || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 8;
+  return (
+    <div className="rounded-lg border border-indigo-100 bg-indigo-50/60 px-3 py-2">
+      <div className="flex items-center gap-2 text-sm text-indigo-900">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        {importPhaseText(data)}
+      </div>
+      <div className="mt-2 h-1.5 rounded bg-indigo-100">
+        <div className="h-1.5 rounded bg-indigo-500 transition-all" style={{ width: `${pct}%` }} />
+      </div>
+      <p className="mt-1 text-[11px] text-indigo-700/80">
+        You can close this window. The import keeps running.
+      </p>
+    </div>
+  );
+}
+
+export async function followImportJob(initial, jobBase, onUpdate, isCancelled) {
+  let current = initial;
+  while (current?.background && (current.job_status === 'queued' || current.job_status === 'running')) {
+    if (isCancelled?.()) return current;
+    onUpdate?.(current);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (isCancelled?.()) return current;
+    const res = await axios.get(`${jobBase}/${current.job_id}`, { timeout: 30000 });
+    current = res.data;
+  }
+  if (isCancelled?.()) return current;
+  if (current?.job_status === 'failed') {
+    const err = new Error(current.message || 'Import failed');
+    err.importMessage = current.message || 'Import failed';
+    throw err;
+  }
+  onUpdate?.(current);
+  return current;
+}
+
 export default function PharmacyImportDialog({
   open,
   onOpenChange,
@@ -71,6 +128,7 @@ export default function PharmacyImportDialog({
   showAffectStock = false,
   defaultAffectStock = false,
   showFeedback,
+  jobStatusBase = '',
 }) {
   const { toast } = useToast();
   const fileInputRef = useRef(null);
@@ -82,6 +140,12 @@ export default function PharmacyImportDialog({
   const [exporting, setExporting] = useState(false);
   const [summary, setSummary] = useState(null);
   const [done, setDone] = useState(null);
+  const [jobProgress, setJobProgress] = useState(null);
+  const runIdRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => () => { runIdRef.current += 1; }, []);
 
   const feedback = (msg, type) => {
     if (showFeedback) {
@@ -94,22 +158,30 @@ export default function PharmacyImportDialog({
   };
 
   const reset = () => {
+    runIdRef.current += 1;
+    setAnalyzing(false);
+    setImporting(false);
     setFile(null);
     setSummary(null);
     setDone(null);
+    setJobProgress(null);
     setOnDuplicate('skip');
     setAffectStock(defaultAffectStock);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
+  const backgroundRunning = jobProgress?.background
+    && (jobProgress.job_status === 'queued' || jobProgress.job_status === 'running');
+
   const handleClose = (v) => {
-    if (importing || analyzing) return;
-    if (!v) reset();
+    if (!v && (importing || analyzing) && !backgroundRunning) return;
+    if (!v && !backgroundRunning) reset();
     onOpenChange(v);
   };
 
   const runImport = async (dryRun) => {
     if (!file) return;
+    const runId = ++runIdRef.current;
     const setBusy = dryRun ? setAnalyzing : setImporting;
     setBusy(true);
     try {
@@ -124,28 +196,49 @@ export default function PharmacyImportDialog({
         headers: { 'Content-Type': 'multipart/form-data' },
         timeout: 120000,
       });
-      if (dryRun) {
-        setSummary(res.data);
-      } else {
-        setDone(res.data);
-        onImported?.();
-        feedback(
-          `Imported: ${res.data.created} new, ${res.data.updated} updated, ${res.data.skipped} skipped`,
+      let data = res.data;
+      if (jobStatusBase && data?.background && (data.job_status === 'queued' || data.job_status === 'running')) {
+        setJobProgress(data);
+        data = await followImportJob(
+          data,
+          jobStatusBase,
+          (snap) => { if (runId === runIdRef.current) setJobProgress(snap); },
+          () => runId !== runIdRef.current,
         );
       }
+      if (runId !== runIdRef.current) return;
+      setJobProgress(null);
+      if (dryRun) {
+        setSummary(data);
+      } else {
+        setDone(data);
+        onImported?.();
+        if (openRef.current) {
+          feedback(
+            `Imported: ${data.created} new, ${data.updated} updated, ${data.skipped} skipped`,
+          );
+        }
+      }
     } catch (err) {
-      const detail = err.response?.data?.detail;
+      if (runId !== runIdRef.current) return;
+      setJobProgress(null);
+      if (!openRef.current) return;
+      const detail = err.importMessage || err.response?.data?.detail;
       feedback(typeof detail === 'string' ? detail : 'Import failed', 'error');
     } finally {
-      setBusy(false);
+      if (runId === runIdRef.current) setBusy(false);
     }
   };
 
   const onFileChange = (e) => {
+    runIdRef.current += 1;
+    setAnalyzing(false);
+    setImporting(false);
     const f = e.target.files?.[0] || null;
     setFile(f);
     setSummary(null);
     setDone(null);
+    setJobProgress(null);
   };
 
   const handleExport = async () => {
@@ -166,7 +259,7 @@ export default function PharmacyImportDialog({
   const previewRows = result?.preview || [];
   const showSheetCol = previewRows.some((r) => r.sheet);
   const visiblePreview = previewRows.slice(0, PREVIEW_LIMIT);
-  const hiddenCount = Math.max(0, previewRows.length - PREVIEW_LIMIT);
+  const hiddenCount = (result?.preview_omitted || 0) + Math.max(0, previewRows.length - PREVIEW_LIMIT);
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
@@ -254,7 +347,14 @@ export default function PharmacyImportDialog({
                     <span className="text-xs text-slate-600">{duplicateLabel}</span>
                     <Select
                       value={onDuplicate}
-                      onValueChange={(v) => { setOnDuplicate(v); setSummary(null); }}
+                      onValueChange={(v) => {
+                        runIdRef.current += 1;
+                        setAnalyzing(false);
+                        setImporting(false);
+                        setJobProgress(null);
+                        setOnDuplicate(v);
+                        setSummary(null);
+                      }}
                     >
                       <SelectTrigger className="h-8 w-36 text-xs">
                         <SelectValue />
@@ -293,6 +393,8 @@ export default function PharmacyImportDialog({
             </div>
           )}
 
+          <ImportJobProgress data={jobProgress} />
+
           {result && (
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
               <SummaryStat label="New" value={result.created} color="text-emerald-600" />
@@ -317,7 +419,8 @@ export default function PharmacyImportDialog({
             <div className="border border-red-100 rounded-lg overflow-hidden">
               <div className="flex items-center gap-2 px-3 py-2 bg-red-50 text-red-700 text-xs font-semibold">
                 <AlertTriangle className="h-3.5 w-3.5" />
-                {result.errors.length} row{result.errors.length !== 1 ? 's' : ''} need fixing
+                {result.error_count || result.errors.length} row{(result.error_count || result.errors.length) !== 1 ? 's' : ''} need fixing
+                {result.error_count > result.errors.length ? ` (showing ${result.errors.length})` : ''}
               </div>
               <div className="max-h-40 overflow-y-auto divide-y divide-red-50">
                 {result.errors.map((e, i) => (
@@ -390,13 +493,18 @@ export default function PharmacyImportDialog({
               </>
             ) : (
               <>
-                <Button variant="outline" size="sm" onClick={() => handleClose(false)} disabled={importing}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleClose(false)}
+                  disabled={(importing || analyzing) && !backgroundRunning}
+                >
                   Cancel
                 </Button>
                 <Button
                   size="sm"
                   onClick={() => runImport(false)}
-                  disabled={!summary || importing || (summary.created + summary.updated === 0)}
+                  disabled={!summary || importing || analyzing || (summary.created + summary.updated === 0)}
                 >
                   {importing && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
                   Confirm Import{summary ? ` (${summary.created + summary.updated})` : ''}

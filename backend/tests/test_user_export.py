@@ -1,10 +1,14 @@
 """Excel export of the user roster. Passwords must never appear in the file."""
+import csv
+import io
 from io import BytesIO
 
 import pytest
 from openpyxl import load_workbook
 
+from app.models.doctor_availability import DoctorAvailability
 from app.models.user import User, UserRole
+from app.services.user_csv_import import USER_ROUNDTRIP_HEADERS
 from app.utils.auth import create_access_token, get_password_hash
 
 
@@ -52,7 +56,7 @@ def _sheet(client, headers):
 
 def test_export_includes_roster_without_passwords(client, auth_headers):
     header, rows = _sheet(client, auth_headers)
-    assert header[:4] == ["username", "email", "first_name", "last_name"]
+    assert header == list(USER_ROUNDTRIP_HEADERS)
     # Importer-compatible: password column exists but is always blank.
     pw = header.index("password")
     assert all(not row[pw] for row in rows)
@@ -115,12 +119,58 @@ def test_exported_file_round_trips_into_import(client, auth_headers):
     for row in sheet.iter_rows(min_row=2):
         row[header.index("specialization")].value = row[header.index("specialization")].value or "General"
         row[header.index("license_number")].value = row[header.index("license_number")].value or "LIC-RT-1"
+        row[header.index("status")].value = "Inactive"
+        row[header.index("inpatient_fee_charge_mode")].value = "per_visit"
+        row[header.index("default_consultation_duration")].value = 20
     out = _upload(client, auth_headers, wb)
     assert out["ok"], out
     assert set(out["usernames"]) == set(keep)
     # Blank password => temp password generated for every row.
     assert set(out["generated_passwords"]) == set(keep)
     assert all(len(p) >= 8 for p in out["generated_passwords"].values())
+
+
+def test_export_header_matches_import_sample(client, auth_headers):
+    header, _rows = _sheet(client, auth_headers)
+    sample = client.get("/api/admin/users/bulk-import-sample/all", headers=auth_headers)
+    assert sample.status_code == 200
+    sample_header = next(csv.reader(io.StringIO(sample.text)))
+    assert sample_header == header == list(USER_ROUNDTRIP_HEADERS)
+
+
+def test_exported_file_keeps_status_charge_mode_and_duration(client, auth_headers, db_session):
+    """Values written into the export columns must survive a re-import."""
+    res = client.get("/api/admin/users/export/xlsx", headers=auth_headers)
+    wb = load_workbook(BytesIO(res.content))
+    sheet = wb.active
+    header = [c.value for c in sheet[1]]
+    u, e, r = header.index("username"), header.index("email"), header.index("role")
+    kept = None
+    data_rows = list(sheet.iter_rows(min_row=2))
+    for row in data_rows:
+        if row[r].value == "doctor" and kept is None:
+            row[u].value = "rtfee_" + row[u].value
+            row[e].value = "rtfee_" + row[e].value
+            row[header.index("specialization")].value = "Cardiology"
+            row[header.index("license_number")].value = "LIC-FEE-1"
+            row[header.index("status")].value = "Inactive"
+            row[header.index("inpatient_fee_charge_mode")].value = "per_visit"
+            row[header.index("default_consultation_duration")].value = 20
+            row[header.index("consultation_fee_inr")].value = "900"
+            kept = row[u].value
+    assert kept
+    for row in reversed(data_rows):
+        if row[u].value != kept:
+            sheet.delete_rows(row[0].row)
+    out = _upload(client, auth_headers, wb)
+    assert out["ok"], out
+    user = db_session.query(User).filter_by(username=kept).one()
+    assert user.is_active is False
+    assert user.inpatient_fee_charge_mode == "per_visit"
+    assert user.consultation_fee_inr == "900"
+    assert user.must_change_password is True
+    avail = db_session.query(DoctorAvailability).filter_by(doctor_id=user.id).one()
+    assert avail.default_consultation_duration == 20
 
 
 def test_import_rejects_super_admin_row(client, auth_headers):

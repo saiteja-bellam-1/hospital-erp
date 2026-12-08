@@ -24,6 +24,8 @@ export default function PharmacyMedicinePicker({
   navProps = {},
   /** Wider search dropdown (e.g. purchase line dialog) */
   wideMenu = false,
+  /** Render matches in the page flow so dialogs with overflow do not clip them. */
+  inlineMenu = false,
   /** Optional map of company_id → name for manufacturer display */
   companyById = null,
   /** Prefill and search this term when the picker opens empty */
@@ -119,9 +121,11 @@ export default function PharmacyMedicinePicker({
     </Button>
   ) : null;
 
-  const menuClass = wideMenu
-    ? 'absolute z-30 left-0 mt-1 min-w-[32rem] w-max max-w-[min(42rem,95vw)] border bg-white rounded shadow-lg max-h-64 overflow-y-auto'
-    : 'absolute z-30 left-0 right-0 mt-1 border bg-white rounded shadow-lg max-h-48 overflow-y-auto';
+  const menuClass = inlineMenu
+    ? 'mt-1 border bg-white rounded shadow-sm max-h-40 overflow-y-auto'
+    : wideMenu
+      ? 'absolute z-30 left-0 mt-1 min-w-[32rem] w-max max-w-[min(42rem,95vw)] border bg-white rounded shadow-lg max-h-64 overflow-y-auto'
+      : 'absolute z-30 left-0 right-0 mt-1 border bg-white rounded shadow-lg max-h-48 overflow-y-auto';
 
   if (value && medicine && !editing) {
     return (

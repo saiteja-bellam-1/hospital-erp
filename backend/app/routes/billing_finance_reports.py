@@ -4,6 +4,10 @@ Mounted under ``/api/hospital`` so paths are ``/api/hospital/billing/reports/<na
 Same access rule as the other billing reports (super_admin / hospital_admin /
 billing_admin). Each report has JSON plus ``.xlsx`` and ``.pdf`` exports; the
 Tally export downloads ``.xml``.
+
+Handlers are plain functions, not ``async def``. The queries are synchronous;
+an async route would run them on the server's only request thread and freeze
+every other page until the report finished.
 """
 from datetime import date
 from typing import Optional
@@ -138,7 +142,7 @@ def _claims_data(db, current_user, date_from, date_to, status, insurer):
 
 
 @router.get(f"{BASE}/insurance-claims")
-async def report_insurance_claims(
+def report_insurance_claims(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     status: Optional[str] = None, insurer: Optional[str] = None,
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -149,7 +153,7 @@ async def report_insurance_claims(
 
 
 @router.get(f"{BASE}/insurance-claims.xlsx")
-async def report_insurance_claims_xlsx(
+def report_insurance_claims_xlsx(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     status: Optional[str] = None, insurer: Optional[str] = None,
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -160,7 +164,7 @@ async def report_insurance_claims_xlsx(
 
 
 @router.get(f"{BASE}/insurance-claims.pdf")
-async def report_insurance_claims_pdf(
+def report_insurance_claims_pdf(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     status: Optional[str] = None, insurer: Optional[str] = None,
     include_header: Optional[bool] = Query(None),
@@ -200,7 +204,7 @@ def _deposit_sheets(data: dict) -> list:
 
 
 @router.get(f"{BASE}/deposit-register")
-async def report_deposit_register(
+def report_deposit_register(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
@@ -211,7 +215,7 @@ async def report_deposit_register(
 
 
 @router.get(f"{BASE}/deposit-register.xlsx")
-async def report_deposit_register_xlsx(
+def report_deposit_register_xlsx(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
@@ -222,7 +226,7 @@ async def report_deposit_register_xlsx(
 
 
 @router.get(f"{BASE}/deposit-register.pdf")
-async def report_deposit_register_pdf(
+def report_deposit_register_pdf(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     include_header: Optional[bool] = Query(None),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -265,7 +269,7 @@ def _payout_data(db, current_user, date_from, date_to, share_pct, consult_share_
 
 
 @router.get(f"{BASE}/doctor-payouts")
-async def report_doctor_payouts(
+def report_doctor_payouts(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     share_pct: Optional[float] = Query(100.0), consult_share_pct: Optional[float] = None,
     ip_visit_share_pct: Optional[float] = None, ot_share_pct: Optional[float] = None,
@@ -279,7 +283,7 @@ async def report_doctor_payouts(
 
 
 @router.get(f"{BASE}/doctor-payouts.xlsx")
-async def report_doctor_payouts_xlsx(
+def report_doctor_payouts_xlsx(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     share_pct: Optional[float] = Query(100.0), consult_share_pct: Optional[float] = None,
     ip_visit_share_pct: Optional[float] = None, ot_share_pct: Optional[float] = None,
@@ -294,7 +298,7 @@ async def report_doctor_payouts_xlsx(
 
 
 @router.get(f"{BASE}/doctor-payouts.pdf")
-async def report_doctor_payouts_pdf(
+def report_doctor_payouts_pdf(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     share_pct: Optional[float] = Query(100.0), consult_share_pct: Optional[float] = None,
     ip_visit_share_pct: Optional[float] = None, ot_share_pct: Optional[float] = None,
@@ -340,7 +344,7 @@ def _daybook_sheets(data: dict) -> list:
 
 
 @router.get(f"{BASE}/day-book")
-async def report_day_book(
+def report_day_book(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     opening_balance: float = Query(0.0),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -352,7 +356,7 @@ async def report_day_book(
 
 
 @router.get(f"{BASE}/day-book.xlsx")
-async def report_day_book_xlsx(
+def report_day_book_xlsx(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     opening_balance: float = Query(0.0),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -364,7 +368,7 @@ async def report_day_book_xlsx(
 
 
 @router.get(f"{BASE}/day-book.pdf")
-async def report_day_book_pdf(
+def report_day_book_pdf(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     opening_balance: float = Query(0.0), include_header: Optional[bool] = Query(None),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -409,7 +413,7 @@ def _pnl_sheets(data: dict) -> list:
 
 
 @router.get(f"{BASE}/profit-loss")
-async def report_profit_loss(
+def report_profit_loss(
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     compare: bool = Query(True),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -421,7 +425,7 @@ async def report_profit_loss(
 
 
 @router.get(f"{BASE}/profit-loss.xlsx")
-async def report_profit_loss_xlsx(
+def report_profit_loss_xlsx(
     date_from: Optional[str] = None, date_to: Optional[str] = None, compare: bool = Query(True),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
@@ -432,7 +436,7 @@ async def report_profit_loss_xlsx(
 
 
 @router.get(f"{BASE}/profit-loss.pdf")
-async def report_profit_loss_pdf(
+def report_profit_loss_pdf(
     date_from: Optional[str] = None, date_to: Optional[str] = None, compare: bool = Query(True),
     include_header: Optional[bool] = Query(None),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
@@ -481,7 +485,7 @@ def _tally(request: Request, db: Session, current_user: User):
 
 
 @router.get(f"{BASE}/tally-export")
-async def report_tally_export_summary(
+def report_tally_export_summary(
     request: Request,
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     include: str = Query("sales,receipts,purchases"),
@@ -507,7 +511,7 @@ async def report_tally_export_summary(
 
 
 @router.get(f"{BASE}/tally-export.xml")
-async def report_tally_export_xml(
+def report_tally_export_xml(
     request: Request,
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     include: str = Query("sales,receipts,purchases"),

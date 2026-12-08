@@ -26,10 +26,13 @@ const ROLE_META = {
     label: 'All users',
     icon: Users,
     description:
-      'Works with the file from "Export" on the Users page. Required: username, email, first_name, ' +
+      'Same columns as Export Excel on the Users page. Required: username, email, first_name, ' +
       'last_name, role. Optional: password (blank = a temporary password is generated and shown once), ' +
-      'phone, additional_roles (semicolon-separated). Doctor rows also need specialization and ' +
-      'license_number. super_admin rows are rejected; extra columns (status, created_at, ...) are ignored.',
+      'phone, additional_roles (semicolon-separated), status (Active or Inactive). Doctor rows also need ' +
+      'specialization and license_number, and can include fees, inpatient_fee_charge_mode (per_day or ' +
+      'per_visit), and default_consultation_duration. super_admin rows are rejected. ' +
+      'must_change_password and created_at are kept so the file matches the export; every imported user ' +
+      'still must change their password on first login.',
     endpoint: '/api/admin/users/bulk-import',
     sampleFile: 'users_sample.csv',
   },

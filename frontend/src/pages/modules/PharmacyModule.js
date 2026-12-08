@@ -23,6 +23,7 @@ import SaleReturnEntry from './pharmacy/SaleReturnEntry';
 import PurchaseReturnEntry from './pharmacy/PurchaseReturnEntry';
 import DashboardTabImpl from './pharmacy/tabs/DashboardTab';
 import MedicinesTabImpl from './pharmacy/tabs/MedicinesTab';
+import PackagesTabImpl from './pharmacy/tabs/PackagesTab';
 import InventoryTabImpl from './pharmacy/tabs/InventoryTab';
 import PurchasesTabImpl from './pharmacy/tabs/PurchasesTab';
 import SalesTabImpl from './pharmacy/tabs/SalesTab';
@@ -394,6 +395,7 @@ export const PHARMACY_PAGE_META = {
   'transfers': { title: 'Stock Transfers', blurb: 'Move stock from master to satellite pharmacies' },
   'inventory': { title: 'Stock', blurb: 'Live stock, batches, and stock ledger' },
   'medicines': { title: 'Medicines', blurb: 'Drug catalog — pricing, flags, and barcodes' },
+  'packages': { title: 'Packages', blurb: 'Bundle medicines and sell the kit from the sales counter' },
   'suppliers': { title: 'Suppliers', blurb: 'Vendor directory and GST details' },
   'masters/categories': { title: 'Categories', blurb: 'Medicine category master' },
   'masters/companies': { title: 'Companies', blurb: 'Manufacturer / marketing company master' },
@@ -510,6 +512,9 @@ const PharmacyModule = () => (
         } />
         <Route path="medicines" element={
           <PharmacyPermGate permission="manage_medicines"><MedicinesTabImpl /></PharmacyPermGate>
+        } />
+        <Route path="packages" element={
+          <PharmacyPermGate permission="manage_medicines"><PackagesTabImpl /></PharmacyPermGate>
         } />
         <Route path="suppliers" element={
           <PharmacyPermGate permission="manage_suppliers"><SuppliersTabImpl /></PharmacyPermGate>

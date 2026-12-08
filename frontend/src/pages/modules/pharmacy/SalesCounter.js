@@ -379,8 +379,16 @@ export default function SalesCounter() {
       } else {
         params.q = trimmed;
       }
-      const r = await axios.get('/api/pharmacy/medicines/lookup', { params });
-      setLookupResults(r.data || []);
+      const medReq = axios.get('/api/pharmacy/medicines/lookup', { params }).catch(() => ({ data: [] }));
+      const pkgReq = isLikelyFullBarcode(trimmed)
+        ? Promise.resolve({ data: [] })
+        : axios.get('/api/pharmacy/packages/lookup', {
+          params: { q: trimmed, store_id: counterStoreId, limit: 8 },
+        }).catch(() => ({ data: [] }));
+      const [medR, pkgR] = await Promise.all([medReq, pkgReq]);
+      const medicines = (medR.data || []).map((m) => ({ ...m, kind: 'medicine' }));
+      const packages = (pkgR.data || []).map((p) => ({ ...p, kind: 'package' }));
+      setLookupResults([...packages, ...medicines]);
     } catch { setLookupResults([]); }
     finally { setSearching(false); }
   }, [counterStoreId]);
@@ -740,6 +748,82 @@ export default function SalesCounter() {
       setBatchPick({ lineIndex, medicine: med, batches, loading: false, rateOnly: false });
     }
     setLookupQ(''); setLookupResults([]);
+  };
+
+  const addPackage = async (pkg) => {
+    const rawItems = Array.isArray(pkg?.items) ? pkg.items : [];
+    if (!rawItems.length) {
+      toast({ variant: 'destructive', title: 'This package has no medicines' });
+      return;
+    }
+    const tier = defaultTierFor(customer.payment_type);
+    const built = [];
+    const skipped = [];
+    for (const item of rawItems) {
+      const med = item.medicine;
+      const label = med?.name || 'Medicine';
+      if (!med?.id || med.is_active === false || med.is_hidden) {
+        skipped.push(label);
+        continue;
+      }
+      const qty = parseFloat(item.quantity);
+      if (!qty || qty <= 0) {
+        skipped.push(label);
+        continue;
+      }
+      const batches = await loadBatchesForMedicine(med.id);
+      const src = linePricingSource({ medicine: med, batch: null });
+      const normalized = normalizeTabQtyToStrips(qty, 0, src);
+      const need = combinedBaseQty(normalized.qty_tabs, normalized.qty_strips, src);
+      const nearest = batches[0] || null;
+      const pinned = nearest && (parseFloat(nearest.quantity_in_stock) || 0) + 1e-9 >= need
+        ? nearest
+        : null;
+      built.push({
+        medicine: med,
+        qty_tabs: normalized.qty_tabs,
+        qty_strips: normalized.qty_strips || '',
+        rate_tier: tier,
+        discount_pct: '',
+        batch_id: pinned?.id || null,
+        batch: pinned,
+        batches,
+        auto_batch: !pinned,
+        batch_number: pinned?.batch_number || nearest?.batch_number || null,
+        barcode_scanned: false,
+        package_id: pkg.id,
+        package_name: pkg.name,
+      });
+    }
+    if (!built.length) {
+      toast({
+        variant: 'destructive',
+        title: 'Could not add package',
+        description: skipped.length ? skipped.join(', ') : 'No sellable medicines',
+      });
+      return;
+    }
+    const priced = (ln) => lineGrossBeforeDiscount(ln.batch_id ? ln : { ...ln, batch: null });
+    const list = built.reduce((sum, ln) => sum + priced(ln), 0);
+    const target = roundMoney(parseFloat(pkg.package_price) || 0);
+    let description = `${built.length} medicine${built.length === 1 ? '' : 's'}`;
+    if (list > 0.009 && target + 0.009 < list) {
+      const pct = Math.min(100, roundMoney((1 - target / list) * 100));
+      built.forEach((ln) => { ln.discount_pct = pct; });
+      description = `${description} at package price ₹${target.toFixed(2)}`;
+    } else if (target > list + 0.009 && list > 0) {
+      description = `${description} at current rates. Package price ₹${target.toFixed(2)} is above the current total of ₹${roundMoney(list).toFixed(2)}.`;
+    }
+    if (skipped.length) description = `${description}. Skipped: ${skipped.join(', ')}`;
+    setItems((s) => [...s, ...built]);
+    setLookupQ('');
+    setLookupResults([]);
+    toast({ title: `${pkg.name} added`, description });
+  };
+
+  const pickLookupHit = (hit) => {
+    if (hit?.kind === 'package') addPackage(hit);
+    else addLine(hit);
   };
 
   const tryBarcodeScan = async (code) => {
@@ -1140,7 +1224,7 @@ export default function SalesCounter() {
             <div className="flex-1 relative">
               <Label className="text-xs">Search / Scan barcode</Label>
               <Search className="absolute left-2 top-8 h-4 w-4 text-gray-400" />
-              <Input className={`pl-8 ${compactInput}`} placeholder="Name, code, or barcode digits…"
+              <Input className={`pl-8 ${compactInput}`} placeholder="Medicine, package, code, or barcode…"
                 value={lookupQ}
                 disabled={!counterStoreId}
                 onChange={e => onLookupChange(e.target.value)}
@@ -1148,11 +1232,11 @@ export default function SalesCounter() {
                   if (e.key !== 'Enter') return;
                   e.preventDefault();
                   if (lookupResults.length === 1) {
-                    addLine(lookupResults[0]);
+                    pickLookupHit(lookupResults[0]);
                     return;
                   }
                   const scanned = await tryBarcodeScan(lookupQ);
-                  if (!scanned && lookupQ.trim().length >= 8) {
+                  if (!scanned && lookupResults.length === 0 && lookupQ.trim().length >= 8) {
                     openMedicineCreate();
                   }
                 }}
@@ -1161,7 +1245,22 @@ export default function SalesCounter() {
               {lookupResults.length > 0 && (
                 <div className="absolute z-10 left-0 right-0 mt-1 border bg-white rounded shadow-lg max-h-64 overflow-y-auto">
                   {lookupResults.map(m => (
-                    <div key={m.id} className="px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm" onClick={() => addLine(m)}>
+                    m.kind === 'package' ? (
+                      <div key={`pkg-${m.id}`} className="px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm" onClick={() => pickLookupHit(m)}>
+                        <div className="font-medium flex items-center justify-between gap-2">
+                          <span>{m.name}</span>
+                          <Badge className="text-[10px] shrink-0 bg-blue-100 text-blue-800">Package</Badge>
+                        </div>
+                        <div className="text-xs text-gray-500">
+                          {m.package_code} · {m.item_count} medicines · ₹{Number(m.package_price || 0).toFixed(2)}
+                        </div>
+                        <div className="text-[11px] text-gray-400 truncate">
+                          {(m.items || []).slice(0, 4).map((it) => `${it.medicine?.name || 'Item'} ×${it.quantity}`).join(', ')}
+                          {(m.items || []).length > 4 ? ` +${m.items.length - 4}` : ''}
+                        </div>
+                      </div>
+                    ) : (
+                    <div key={`med-${m.id}`} className="px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm" onClick={() => pickLookupHit(m)}>
                       <div className="font-medium flex items-center justify-between gap-2">
                         <span>{m.name}</span>
                         <Badge variant={m.store_stock_qty > 0 ? 'secondary' : 'destructive'} className="text-[10px] shrink-0">
@@ -1181,6 +1280,7 @@ export default function SalesCounter() {
                         )}
                       </div>
                     </div>
+                    )
                   ))}
                   <div className="px-3 py-2 border-t bg-gray-50">
                     <Button type="button" size="sm" variant="ghost" className="w-full text-blue-700" onClick={openMedicineCreate}>
@@ -1191,7 +1291,7 @@ export default function SalesCounter() {
               )}
               {lookupQ.length >= 2 && !searching && lookupResults.length === 0 && (
                 <div className="absolute z-10 left-0 right-0 mt-1 border bg-white rounded shadow-lg p-3 text-center space-y-2">
-                  <p className="text-sm text-gray-500">No medicines found for &ldquo;{lookupQ.trim()}&rdquo;</p>
+                  <p className="text-sm text-gray-500">No medicines or packages found for &ldquo;{lookupQ.trim()}&rdquo;</p>
                   <Button type="button" size="sm" variant="outline" onClick={openMedicineCreate}>
                     <Plus className="h-4 w-4 mr-1.5" /> Add new medicine
                   </Button>
@@ -1239,6 +1339,9 @@ export default function SalesCounter() {
                       <td className="py-2 pr-1 align-top">
                         <div className="font-medium leading-tight">{ln.medicine.name}</div>
                         <div className="text-xs text-gray-500 mt-0.5">{ln.medicine.medicine_code}</div>
+                        {ln.package_name && (
+                          <div className="text-[10px] text-blue-700 mt-0.5">Package: {ln.package_name}</div>
+                        )}
                         {!isEditing && (
                           <>
                             <div className="text-[10px] text-gray-500">{formatRatesHint(ln.medicine, ln.rate_tier, ln.batch)}</div>

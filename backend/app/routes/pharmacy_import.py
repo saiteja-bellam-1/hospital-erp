@@ -31,6 +31,15 @@ from app.services.pharmacy_import import (
     inspect_purchase_import,
     upsert_medicine_import_alias,
 )
+from app.services.pharmacy_import_jobs import (
+    _empty_job_view,
+    enqueue_medicine_import,
+    ensure_medicine_import_available,
+    get_medicine_import_job,
+    job_summary,
+    medicine_import_runs_in_background,
+    visible_medicine_import_job,
+)
 from app.services.pharmacy_sales_import import (
     build_sales_template,
     import_sales,
@@ -114,6 +123,13 @@ class PharmacyImportSummary(BaseModel):
     masters_created: List[str] = []
     errors: List[PharmacyImportRowError] = []
     preview: List[PharmacyImportPreviewRow] = []
+    preview_omitted: int = 0
+    background: bool = False
+    job_id: Optional[int] = None
+    job_status: Optional[str] = None
+    phase: Optional[str] = None
+    processed: int = 0
+    message: Optional[str] = None
     form: Optional[PurchaseImportForm] = None
     unmatched_medicines: List[UnmatchedPurchaseMedicine] = []
 
@@ -321,6 +337,13 @@ async def medicines_import(
     mapping = _parse_column_mapping(column_mapping)
     if row_start is not None and row_end is not None and int(row_start) > int(row_end):
         raise HTTPException(status_code=400, detail="row_start cannot be greater than row_end")
+    if medicine_import_runs_in_background(content, filename):
+        return enqueue_medicine_import(
+            db, current_user, content, filename,
+            dry_run=dry_run, on_duplicate=on_duplicate,
+            column_mapping=mapping, row_start=row_start, row_end=row_end,
+        )
+    ensure_medicine_import_available(db, current_user.hospital_id)
     summary = import_medicines(
         db, current_user, content, filename,
         dry_run=dry_run, on_duplicate=on_duplicate,
@@ -328,6 +351,27 @@ async def medicines_import(
     )
     summary["dry_run"] = dry_run
     return _finalize_import(db, current_user, summary, action="import_pharmacy_medicines", resource_type="medicine")
+
+
+@router.get("/medicines/import/jobs/active", response_model=PharmacyImportSummary)
+def medicines_import_job_active(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "manage_medicines")),
+):
+    job = visible_medicine_import_job(db, current_user.hospital_id)
+    if not job:
+        return _empty_job_view()
+    return job_summary(job)
+
+
+@router.get("/medicines/import/jobs/{job_id}", response_model=PharmacyImportSummary)
+def medicines_import_job_status(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "manage_medicines")),
+):
+    job = get_medicine_import_job(db, current_user.hospital_id, job_id)
+    return job_summary(job)
 
 
 @router.post("/medicines/import/inspect")

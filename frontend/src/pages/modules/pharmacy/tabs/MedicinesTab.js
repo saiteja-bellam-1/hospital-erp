@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import axios from 'axios';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../../components/ui/card';
 import { Button } from '../../../../components/ui/button';
@@ -9,7 +9,7 @@ import { useToast } from '../../../../hooks/use-toast';
 import { Plus, Pencil, Trash2, RefreshCw, Search, Upload, Download, Loader2, ChevronDown, FileSpreadsheet, List, BarChart3 } from 'lucide-react';
 import MedicineInsightsDialog from '../../../../components/pharmacy/MedicineInsightsDialog';
 import { usePharmacyPermissions } from '../../../../hooks/usePharmacyPermissions';
-import PharmacyImportDialog, { downloadPharmacyBlob } from '../../../../components/pharmacy/PharmacyImportDialog';
+import PharmacyImportDialog, { downloadPharmacyBlob, importPhaseText } from '../../../../components/pharmacy/PharmacyImportDialog';
 import MappedImportDialog, { MEDICINE_MAP_FIELDS } from '../../../../components/pharmacy/MappedImportDialog';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -30,7 +30,10 @@ import { costPcsFromMrp, formatMoney } from '../../../../utils/pharmacyUnits';
 export default function MedicinesTab() {
   const { toast } = useToast();
   const [rows, setRows] = useState([]);
+  const PAGE_SIZE = 500;
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
   const [scheduleFilter, setScheduleFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [loading, setLoading] = useState(false);
@@ -43,6 +46,13 @@ export default function MedicinesTab() {
   const [activeStep, setActiveStep] = useState(0);
   const [saving, setSaving] = useState(false);
   const [insightsFor, setInsightsFor] = useState(null);
+  const [activeJob, setActiveJob] = useState(null);
+  const [dismissedJobId, setDismissedJobId] = useState(null);
+  const templateOpenRef = useRef(false);
+  const mappedOpenRef = useRef(false);
+  const wasJobRunning = useRef(false);
+  templateOpenRef.current = templateImportOpen;
+  mappedOpenRef.current = mappedImportOpen;
   const { hasPerm } = usePharmacyPermissions();
   const canViewInsights = hasPerm('view_reports');
 
@@ -52,19 +62,73 @@ export default function MedicinesTab() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const params = { include_hidden: true, active_only: true };
+      const params = {
+        include_hidden: true,
+        active_only: true,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+      };
       if (search) params.search = search;
       if (scheduleFilter) params.schedule = scheduleFilter;
       if (categoryFilter) params.category_id = categoryFilter;
       const r = await axios.get('/api/pharmacy/medicines', { params });
-      setRows(r.data || []);
+      const list = r.data || [];
+      setRows(list);
+      const reported = Number(r.headers['x-total-count']);
+      setTotal(Number.isFinite(reported) ? reported : list.length);
     } catch (e) {
       toast({ variant: 'destructive', title: 'Failed to load medicines', description: errMsg(e) });
     } finally { setLoading(false); }
-  }, [search, scheduleFilter, categoryFilter, toast]);
+  }, [search, scheduleFilter, categoryFilter, page, toast]);
 
   useEffect(() => { loadMasters(); }, [loadMasters]);
   useEffect(() => { load(); }, [load]);
+
+  const loadRef = useRef(load);
+  const mastersRef = useRef(loadMasters);
+  loadRef.current = load;
+  mastersRef.current = loadMasters;
+
+  useEffect(() => {
+    let stop = false;
+    let timer;
+    const tick = async () => {
+      try {
+        const res = await axios.get('/api/pharmacy/medicines/import/jobs/active', { timeout: 30000 });
+        if (stop) return;
+        const job = res.data;
+        const running = !!(job?.background && (job.job_status === 'queued' || job.job_status === 'running'));
+        setActiveJob(job?.background && job.job_id ? job : null);
+        if (wasJobRunning.current && !running) {
+          if (job?.job_status === 'completed' && !job.dry_run) {
+            loadRef.current();
+            mastersRef.current();
+          }
+          const dialogOpen = templateOpenRef.current || mappedOpenRef.current;
+          if (!dialogOpen && job?.job_status === 'completed') {
+            toast({
+              title: job.dry_run ? 'Medicine file checked' : 'Medicine import finished',
+              description: `${job.created || 0} new, ${job.updated || 0} updated, ${job.skipped || 0} skipped`,
+            });
+          } else if (!dialogOpen && job?.job_status === 'failed') {
+            toast({
+              variant: 'destructive',
+              title: 'Medicine import failed',
+              description: typeof job.message === 'string' ? job.message : 'Import failed',
+            });
+          }
+        }
+        wasJobRunning.current = running;
+        if (running && !stop) timer = setTimeout(tick, 1500);
+      } catch (err) {
+        const status = err.response?.status;
+        if (stop || status === 401 || status === 403) return;
+        timer = setTimeout(tick, 4000);
+      }
+    };
+    tick();
+    return () => { stop = true; clearTimeout(timer); };
+  }, [toast]);
 
   const openCreate = () => {
     setEditing(null);
@@ -166,14 +230,14 @@ export default function MedicinesTab() {
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center justify-between flex-wrap gap-2">
-          <span>Medicines ({rows.length})</span>
+          <span>Medicines ({total.toLocaleString()})</span>
           <div className="flex flex-wrap gap-2 items-center">
             <div className="relative">
               <Search className="absolute left-2 top-2.5 h-4 w-4 text-gray-400" />
               <Input className="pl-8 h-8 w-56" placeholder="Search name / code / barcode…"
-                value={search} onChange={e => setSearch(e.target.value)} />
+                value={search} onChange={e => { setSearch(e.target.value); setPage(0); }} />
             </div>
-            <Select value={scheduleFilter || 'any'} onValueChange={v => setScheduleFilter(v === 'any' ? '' : v)}>
+            <Select value={scheduleFilter || 'any'} onValueChange={v => { setScheduleFilter(v === 'any' ? '' : v); setPage(0); }}>
               <SelectTrigger className="w-40 h-8"><SelectValue placeholder="Any schedule" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="any">Any schedule</SelectItem>
@@ -184,7 +248,7 @@ export default function MedicinesTab() {
                 <SelectItem value="controlled">Controlled</SelectItem>
               </SelectContent>
             </Select>
-            <Select value={categoryFilter ? String(categoryFilter) : 'any'} onValueChange={v => setCategoryFilter(v === 'any' ? '' : Number(v))}>
+            <Select value={categoryFilter ? String(categoryFilter) : 'any'} onValueChange={v => { setCategoryFilter(v === 'any' ? '' : Number(v)); setPage(0); }}>
               <SelectTrigger className="w-40 h-8"><SelectValue placeholder="Any category" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="any">Any category</SelectItem>
@@ -208,7 +272,7 @@ export default function MedicinesTab() {
                   <div>
                     <div className="font-medium">ERP template</div>
                     <div className="text-[11px] text-muted-foreground leading-snug">
-                      Previous flow — download our Excel, fill named columns, preview and import.
+                      Download our Excel, fill named columns, then preview and import. Large files keep running if you close the window.
                     </div>
                   </div>
                 </DropdownMenuItem>
@@ -220,7 +284,7 @@ export default function MedicinesTab() {
                   <div>
                     <div className="font-medium">Vendor file</div>
                     <div className="text-[11px] text-muted-foreground leading-snug">
-                      New flow — map Excel columns from a supplier catalog, then import.
+                      Map columns from a supplier catalog, then import. Large files keep running if you close the window.
                     </div>
                   </div>
                 </DropdownMenuItem>
@@ -236,6 +300,12 @@ export default function MedicinesTab() {
       </CardHeader>
 
       <CardContent>
+        {activeJob?.job_id && activeJob.job_id !== dismissedJobId && (
+          <MedicineImportBanner
+            job={activeJob}
+            onDismiss={() => setDismissedJobId(activeJob.job_id)}
+          />
+        )}
         {loading ? (
           <p className="text-center py-6 text-gray-500 text-sm">Loading…</p>
         ) : rows.length === 0 ? (
@@ -313,6 +383,21 @@ export default function MedicinesTab() {
             </table>
           </div>
         )}
+        {total > PAGE_SIZE && (
+          <div className="flex items-center justify-between gap-3 mt-3 text-sm text-gray-600">
+            <span>
+              Showing {(page * PAGE_SIZE + 1).toLocaleString()}–{Math.min(total, (page + 1) * PAGE_SIZE).toLocaleString()} of {total.toLocaleString()}
+            </span>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" disabled={page === 0 || loading} onClick={() => setPage((p) => p - 1)}>
+                Previous
+              </Button>
+              <Button size="sm" variant="outline" disabled={(page + 1) * PAGE_SIZE >= total || loading} onClick={() => setPage((p) => p + 1)}>
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
       </CardContent>
 
       <PharmacyImportDialog
@@ -324,8 +409,9 @@ export default function MedicinesTab() {
         importUrl="/api/pharmacy/medicines/import"
         templateUrl="/api/pharmacy/medicines/import/template"
         exportUrl="/api/pharmacy/medicines/export/xlsx"
+        jobStatusBase="/api/pharmacy/medicines/import/jobs"
         duplicateLabel="If a medicine code already exists:"
-        helpText="Fill the medicines sheet with medicine_code, name, category, and pricing fields. Related masters (category, company, salt, HSN, rack, UoM) are matched by code or name and created if missing."
+        helpText="Fill the medicines sheet with medicine_code, name, category, and pricing fields. Related masters (category, company, salt, HSN, rack, UoM) are matched by code or name and created if missing. A short file finishes in this window. A large catalog runs in the background — you can close this window and the list keeps the status."
       />
 
       <MappedImportDialog
@@ -339,9 +425,10 @@ export default function MedicinesTab() {
         templateUrl="/api/pharmacy/medicines/import/template"
         mappingsUrl="/api/pharmacy/medicines/import/mappings"
         mapFields={MEDICINE_MAP_FIELDS}
+        jobStatusBase="/api/pharmacy/medicines/import/jobs"
         showDuplicateSelect
         detailsHelp="Upload a vendor catalog. Map columns on the next steps. Category, company, salt, rack, UoM, and HSN are created automatically when the mapped values are new."
-        importHelp="Preview the catalog rows, then import. Existing medicine codes are skipped or updated based on your choice."
+        importHelp="Preview the catalog rows, then import. Existing medicine codes are skipped or updated based on your choice. A large file runs in the background and keeps going if you close this window."
       />
 
       <MedicineInsightsDialog
@@ -373,5 +460,50 @@ export default function MedicinesTab() {
         />
       </PharmacyFormDialog>
     </Card>
+  );
+}
+
+function MedicineImportBanner({ job, onDismiss }) {
+  const running = job.job_status === 'queued' || job.job_status === 'running';
+  const failed = job.job_status === 'failed';
+  const tone = failed
+    ? 'border-red-200 bg-red-50 text-red-800'
+    : running
+      ? 'border-indigo-200 bg-indigo-50 text-indigo-900'
+      : 'border-emerald-200 bg-emerald-50 text-emerald-800';
+  const total = job.total_rows || 0;
+  const done = job.processed || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (running ? 8 : 100);
+  const finished = job.dry_run
+    ? `File check finished: ${job.created || 0} new, ${job.updated || 0} to update, ${job.skipped || 0} skipped`
+    : `Import finished: ${job.created || 0} new, ${job.updated || 0} updated, ${job.skipped || 0} skipped`;
+  return (
+    <div className={`mb-3 rounded-lg border px-3 py-2 text-sm ${tone}`}>
+      <div className="flex items-start gap-2">
+        {running && <Loader2 className="h-4 w-4 mt-0.5 animate-spin shrink-0" />}
+        <div className="min-w-0 flex-1">
+          <div>
+            {running
+              ? (importPhaseText(job) || (job.dry_run ? 'Checking the medicine file' : 'Importing medicines'))
+              : failed
+                ? (job.message || 'Medicine import failed')
+                : finished}
+          </div>
+          {running && (
+            <div className="mt-2 h-1.5 rounded bg-white/70">
+              <div className="h-1.5 rounded bg-indigo-500 transition-all" style={{ width: `${pct}%` }} />
+            </div>
+          )}
+          {running && (
+            <p className="mt-1 text-[11px] opacity-80">You can leave this page. The import keeps running.</p>
+          )}
+        </div>
+        {!running && (
+          <button type="button" className="text-xs underline opacity-70" onClick={onDismiss}>
+            Dismiss
+          </button>
+        )}
+      </div>
+    </div>
   );
 }

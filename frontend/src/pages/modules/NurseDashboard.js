@@ -19,10 +19,12 @@ import {
   Bed,
   Plus,
   Eye,
+  Pill,
 } from 'lucide-react';
 import axios from 'axios';
 import { localDateString } from '../../utils/localDate';
 import VitalsForm from '../../components/vitals/VitalsForm';
+import NurseAdministrationNote from '../../components/inpatient/NurseAdministrationNote';
 
 const NurseDashboard = () => {
   const { toast } = useToast();
@@ -45,6 +47,9 @@ const NurseDashboard = () => {
   const [myPatientsOnly, setMyPatientsOnly] = useState(false);
   const [myPatients, setMyPatients] = useState([]);
   const [myPatientsShift, setMyPatientsShift] = useState('');
+  const [medsAdmission, setMedsAdmission] = useState(null);
+  const [admissionMeds, setAdmissionMeds] = useState([]);
+  const [medsLoading, setMedsLoading] = useState(false);
 
   // Load initial data
   useEffect(() => {
@@ -151,6 +156,28 @@ const NurseDashboard = () => {
     setSelectedPatient(patient);
     setVitalsAppointmentId(null);
     setShowVitalsDialog(true);
+  };
+
+  const openMedicines = async (admission) => {
+    const admissionId = admission.admission_id || admission.id;
+    setMedsAdmission({
+      id: admissionId,
+      patient_name: admission.patient_name,
+      admission_number: admission.admission_number,
+    });
+    setAdmissionMeds([]);
+    setMedsLoading(true);
+    try {
+      const res = await axios.get(`/api/inpatient/admissions/${admissionId}/prescriptions`);
+      const rows = Array.isArray(res.data) ? res.data : [];
+      setAdmissionMeds(rows.filter((rx) => rx.status !== 'cancelled'));
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      const msg = typeof detail === 'string' ? detail : 'Could not load medicines';
+      toast({ variant: 'destructive', title: 'Error', description: msg });
+    } finally {
+      setMedsLoading(false);
+    }
   };
 
   const getStatusBadge = (status) => {
@@ -472,9 +499,14 @@ const NurseDashboard = () => {
                               <td className="py-2 text-sm">{mp.is_primary ? <Badge className="text-xs bg-blue-100 text-blue-800">Primary</Badge> : '—'}</td>
                               <td className="py-2 text-sm text-gray-600">{mp.assignment_notes || '—'}</td>
                               <td className="py-2">
-                                <Button size="sm" variant="outline" onClick={() => { setNurseVisitAdmission({ id: mp.admission_id, patient_name: mp.patient_name, admission_number: mp.admission_number }); setNurseVisitNotes(''); setShowNurseVisitDialog(true); }}>
-                                  <Plus className="h-3 w-3 mr-1" /> Record Visit
-                                </Button>
+                                <div className="flex gap-1">
+                                  <Button size="sm" variant="outline" onClick={() => openMedicines(mp)}>
+                                    <Pill className="h-3 w-3 mr-1" /> Medicines
+                                  </Button>
+                                  <Button size="sm" variant="outline" onClick={() => { setNurseVisitAdmission({ id: mp.admission_id, patient_name: mp.patient_name, admission_number: mp.admission_number }); setNurseVisitNotes(''); setShowNurseVisitDialog(true); }}>
+                                    <Plus className="h-3 w-3 mr-1" /> Record Visit
+                                  </Button>
+                                </div>
                               </td>
                             </tr>
                           ))}
@@ -509,9 +541,14 @@ const NurseDashboard = () => {
                             <td className="py-2 text-sm">{adm.doctor_name || 'N/A'}</td>
                             <td className="py-2 text-sm">{adm.admission_date ? Math.max(1, Math.floor((Date.now() - new Date(adm.admission_date).getTime()) / 86400000)) : 0}</td>
                             <td className="py-2">
-                              <Button size="sm" variant="outline" onClick={() => { setNurseVisitAdmission(adm); setNurseVisitNotes(''); setShowNurseVisitDialog(true); }}>
-                                <Plus className="h-3 w-3 mr-1" /> Record Visit
-                              </Button>
+                              <div className="flex gap-1">
+                                <Button size="sm" variant="outline" onClick={() => openMedicines(adm)}>
+                                  <Pill className="h-3 w-3 mr-1" /> Medicines
+                                </Button>
+                                <Button size="sm" variant="outline" onClick={() => { setNurseVisitAdmission(adm); setNurseVisitNotes(''); setShowNurseVisitDialog(true); }}>
+                                  <Plus className="h-3 w-3 mr-1" /> Record Visit
+                                </Button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -525,6 +562,48 @@ const NurseDashboard = () => {
           </TabsContent>
         )}
       </Tabs>
+
+      <Dialog open={!!medsAdmission} onOpenChange={(open) => { if (!open) setMedsAdmission(null); }}>
+        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Medicines — {medsAdmission?.patient_name}</DialogTitle>
+          </DialogHeader>
+          {medsAdmission?.admission_number && (
+            <p className="text-xs text-gray-500">{medsAdmission.admission_number}</p>
+          )}
+          {medsLoading ? (
+            <p className="text-sm text-gray-500 py-4 text-center">Loading medicines…</p>
+          ) : admissionMeds.length === 0 ? (
+            <p className="text-sm text-gray-500 py-4 text-center">No active prescriptions for this patient.</p>
+          ) : (
+            <div className="space-y-3">
+              {admissionMeds.map((rx) => (
+                <div key={`${rx.type}-${rx.id}`} className="border rounded p-3 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{rx.prescription_number}</span>
+                    <Badge variant="outline" className="text-xs">{rx.status}</Badge>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {rx.doctor_name}{rx.date ? ` · ${new Date(rx.date).toLocaleString()}` : ''}
+                  </p>
+                  <div className="mt-2 space-y-2">
+                    {(rx.medicines || []).map((med, idx) => (
+                      <div key={med.id || idx} className="text-xs">
+                        <div className="font-medium text-gray-800">
+                          {med.name || med.medicine_name || 'Medicine'}
+                          {med.dosage ? ` · ${med.dosage}` : ''}
+                          {med.duration ? ` (${med.duration})` : ''}
+                        </div>
+                        <NurseAdministrationNote note={med.nurse_note} className="mt-1" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Nurse Visit Dialog */}
       <Dialog open={showNurseVisitDialog} onOpenChange={setShowNurseVisitDialog}>

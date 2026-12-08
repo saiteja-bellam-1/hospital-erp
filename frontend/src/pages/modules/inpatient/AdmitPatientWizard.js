@@ -14,15 +14,44 @@ import {
 import { useToast } from '../../../hooks/use-toast';
 import PatientSearchPicker from '../../../components/PatientSearchPicker';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
-import { printPdfFromUrl } from '../../../utils/printPdf';
+import {
+  resolveIncludeHeaderForReport,
+  usePdfPrintSettings,
+} from '../../../hooks/usePdfPrintSettings';
 import CaseSheetClinicalFields, { EMPTY_CASE_SHEET } from './CaseSheetClinicalFields';
 import {
   Search, ChevronLeft, ChevronRight, Loader2,
   Banknote, Shield, FileCheck2, Landmark,
-  CheckCircle2, AlertTriangle, FileText, X, Printer
+  CheckCircle2, AlertTriangle, FileText, X, Printer, Download
 } from 'lucide-react';
 
 const DRAFT_KEY = 'kt_admit_wizard_draft_v3';
+
+const localDateTimeValue = (d = new Date()) => {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const fromApiDateTime = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return localDateTimeValue(d);
+};
+
+const formatDraftWhen = (value) => {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toLocaleString();
+};
+
+const isFutureDateTime = (value) => {
+  if (!value) return false;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return false;
+  return d.getTime() > Date.now() + 5 * 60 * 1000;
+};
 
 const SCHEME_ICONS = {
   cash:              Banknote,
@@ -38,6 +67,7 @@ const EMPTY_DRAFT = {
   room_id: '',
   bed_id: '',
   admission_type: 'elective',
+  admission_date: '',
   triage_level: '',
   estimated_stay_days: '',
   admission_reason: '',
@@ -62,6 +92,7 @@ const EMPTY_DRAFT = {
   scheme_approval_amount: '',
   // Step 2 — deposit
   deposit_amount: '',
+  deposit_received_at: '',
   deposit_method: 'cash',
   deposit_reference: '',
   deposit_waived: false,
@@ -77,9 +108,12 @@ const EMPTY_DRAFT = {
   case_sheet_printed: false,
   face_sheet_doc_number: '',
   case_sheet_doc_number: '',
+  deposit_id: '',
+  face_consent_id: '',
+  case_consent_id: '',
 };
 
-const TOTAL_STEPS = 5;
+const TOTAL_STEPS = 6;
 
 const Stepper = ({ step }) => {
   const labels = [
@@ -88,9 +122,10 @@ const Stepper = ({ step }) => {
     'Admit & Deposit',
     'Case Sheet',
     'Declarations',
+    'Documents',
   ];
   return (
-    <div className="flex items-center gap-3 text-xs">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs">
       {labels.map((label, i) => {
         const active = i + 1 === step;
         const done = i + 1 < step;
@@ -144,12 +179,26 @@ const PayerCard = ({ scheme, selected, onSelect }) => {
 };
 
 
+const freshDraft = (extra = {}) => {
+  const now = localDateTimeValue();
+  const draft = {
+    ...EMPTY_DRAFT,
+    admission_date: now,
+    deposit_received_at: now,
+    ...extra,
+  };
+  if (!draft.admission_date) draft.admission_date = now;
+  if (!draft.deposit_received_at) draft.deposit_received_at = now;
+  return draft;
+};
+
 const admissionToDraft = (adm) => ({
   patient_id: String(adm.patient_id || ''),
   patient_label: adm.patient_name || '',
   room_id: adm.room_id ? String(adm.room_id) : '',
   bed_id: adm.bed_id ? String(adm.bed_id) : '',
   admission_type: adm.admission_type || 'elective',
+  admission_date: fromApiDateTime(adm.admission_date),
   triage_level: adm.triage_level ? String(adm.triage_level) : '',
   estimated_stay_days: adm.estimated_stay_days ? String(adm.estimated_stay_days) : '',
   admission_reason: adm.admission_reason || '',
@@ -193,7 +242,7 @@ const AdmitPatientWizard = ({
 }) => {
   const { toast } = useToast();
   const [step, setStep] = useState(1);
-  const [draft, setDraft] = useState(EMPTY_DRAFT);
+  const [draft, setDraft] = useState(() => freshDraft());
   const [saving, setSaving] = useState(false);
 
   // lookups
@@ -219,12 +268,11 @@ const AdmitPatientWizard = ({
   const applyInitialPatient = (p) => {
     if (!p?.id) return false;
     setSelectedPatient(p);
-    setDraft({
-      ...EMPTY_DRAFT,
+    setDraft(freshDraft({
       patient_id: String(p.id),
       patient_label: `${p.first_name || ''} ${p.last_name || ''}`.trim()
         + ` · ${p.gender || '—'} · MRN ${p.mrn || p.patient_id || ''}`,
-    });
+    }));
     setStep(1);
     return true;
   };
@@ -243,12 +291,15 @@ const AdmitPatientWizard = ({
             title: 'Not a draft',
             description: 'This admission is no longer in draft status.',
           });
-          setDraft(EMPTY_DRAFT);
+          setDraft(freshDraft());
           setSelectedPatient(null);
           setStep(1);
           return;
         }
-        const merged = { ...EMPTY_DRAFT, ...admissionToDraft(adm) };
+        const merged = freshDraft({
+          ...admissionToDraft(adm),
+          deposit_received_at: localDateTimeValue(),
+        });
         setDraft(merged);
         setSelectedPatient({
           id: adm.patient_id,
@@ -267,7 +318,7 @@ const AdmitPatientWizard = ({
           title: 'Could not load draft',
           description: 'The admission draft may have been cancelled or completed.',
         });
-        setDraft(EMPTY_DRAFT);
+        setDraft(freshDraft());
         setSelectedPatient(null);
         setStep(1);
       }
@@ -287,7 +338,7 @@ const AdmitPatientWizard = ({
       const raw = localStorage.getItem(DRAFT_KEY);
       if (raw) {
         const saved = JSON.parse(raw);
-        const merged = { ...EMPTY_DRAFT, ...saved };
+        const merged = freshDraft(saved);
         setDraft(merged);
         setSelectedPatient(patientFromDraftLabel(saved));
         if (merged.activated || merged.admission_id) {
@@ -296,12 +347,12 @@ const AdmitPatientWizard = ({
           setStep(1);
         }
       } else {
-        setDraft(EMPTY_DRAFT);
+        setDraft(freshDraft());
         setSelectedPatient(null);
         setStep(1);
       }
     } catch {
-      setDraft(EMPTY_DRAFT);
+      setDraft(freshDraft());
       setSelectedPatient(null);
       setStep(1);
     }
@@ -407,6 +458,8 @@ const AdmitPatientWizard = ({
   const validateStep1 = () => {
     if (!draft.patient_id) return 'Select a patient.';
     if (!draft.room_id) return 'Select a ward / room.';
+    if (!draft.admission_date) return 'Select the date of admission.';
+    if (isFutureDateTime(draft.admission_date)) return 'Date of admission cannot be in the future.';
     if (!draft.admission_type) return 'Choose admission type.';
     if (draft.admission_type === 'emergency' && !draft.triage_level) {
       return 'Triage level is required for emergency admissions.';
@@ -438,6 +491,12 @@ const AdmitPatientWizard = ({
     if (!draft.deposit_waived && (!draft.deposit_amount || parseFloat(draft.deposit_amount) <= 0)) {
       return 'Enter an advance deposit (or check Waive deposit).';
     }
+    if (!draft.deposit_waived && !draft.deposit_received_at) {
+      return 'Select the day the deposit was received.';
+    }
+    if (!draft.deposit_waived && isFutureDateTime(draft.deposit_received_at)) {
+      return 'Deposit date cannot be in the future.';
+    }
     return null;
   };
   const validateDeclarations = () => {
@@ -455,6 +514,7 @@ const AdmitPatientWizard = ({
     room_id: parseInt(draft.room_id, 10),
     bed_id: draft.bed_id ? parseInt(draft.bed_id, 10) : null,
     admission_type: draft.admission_type,
+    admission_date: draft.admission_date || null,
     admission_reason: draft.admission_reason || null,
     estimated_stay_days: draft.estimated_stay_days
       ? parseInt(draft.estimated_stay_days, 10) : null,
@@ -494,7 +554,7 @@ const AdmitPatientWizard = ({
       setStep(3);
       return;
     }
-    if (step === 3 && draft.admission_id) {
+    if (step === 3 && draft.admission_id && draft.activated) {
       toast({
         variant: 'destructive',
         title: 'Admission already created',
@@ -581,16 +641,21 @@ const AdmitPatientWizard = ({
     try {
       let admissionId = draft.admission_id ? parseInt(draft.admission_id, 10) : null;
       let admissionNumber = draft.admission_number;
+      const payload = buildAdmissionPayload();
 
       if (!admissionId) {
-        const payload = { ...buildAdmissionPayload(), save_as_draft: true };
-        const admRes = await axios.post('/api/inpatient/admissions', payload);
+        const admRes = await axios.post('/api/inpatient/admissions', {
+          ...payload,
+          save_as_draft: true,
+        });
         admissionId = admRes.data.id;
         admissionNumber = admRes.data.admission_number || '';
         update({
           admission_id: String(admissionId),
           admission_number: admissionNumber,
         });
+      } else {
+        await axios.put(`/api/inpatient/admissions/${admissionId}/draft`, payload);
       }
 
       await axios.post(`/api/inpatient/admissions/${admissionId}/activate`, {
@@ -598,32 +663,27 @@ const AdmitPatientWizard = ({
         deposit_method: draft.deposit_method,
         deposit_reference: draft.deposit_reference || null,
         deposit_waived: !!draft.deposit_waived,
+        deposit_received_at: draft.deposit_waived ? null : (draft.deposit_received_at || null),
       });
 
+      let depositId = '';
       if (!draft.deposit_waived && draft.deposit_amount && parseFloat(draft.deposit_amount) > 0) {
         try {
           const depsRes = await axios.get(`/api/inpatient/admissions/${admissionId}/deposits`);
           const deps = depsRes.data || [];
-          const latest = deps.length ? deps[deps.length - 1] : null;
-          if (latest?.id) {
-            const pdfRes = await axios.get(
-              `/api/inpatient/deposits/${latest.id}/receipt/pdf`,
-              { responseType: 'blob' },
-            );
-            const url = URL.createObjectURL(new Blob([pdfRes.data], { type: 'application/pdf' }));
-            printPdfFromUrl(url);
-            setTimeout(() => URL.revokeObjectURL(url), 60_000);
-          }
-        } catch (_) { /* receipt is best-effort */ }
+          const initial = deps.find((d) => d.deposit_type === 'initial') || deps[0];
+          if (initial?.id) depositId = String(initial.id);
+        } catch (_) { /* receipt is offered on the documents step when the id is known */ }
       }
 
       update({
         activated: true,
+        deposit_id: depositId,
         chief_complaint: draft.chief_complaint || draft.admission_reason || '',
       });
       toast({
         title: 'Bed assigned',
-        description: `${admissionNumber} — enter case sheet details on the next step (optional).`,
+        description: `${admissionNumber} — enter case sheet details on the next step (optional). Documents are available after the admission is complete.`,
       });
       setStep(4);
     } catch (err) {
@@ -732,25 +792,18 @@ const AdmitPatientWizard = ({
       await axios.post(`/api/inpatient/admissions/${admissionId}/complete-admission`);
 
       try { localStorage.removeItem(DRAFT_KEY); } catch {}
+      update({
+        face_consent_id: faceConsent?.id ? String(faceConsent.id) : '',
+        case_consent_id: caseConsent?.id ? String(caseConsent.id) : '',
+      });
       toast({
         title: 'Patient admitted',
         description: draft.require_acceptance
-          ? 'Awaiting IP doctor acceptance.'
-          : 'Admission complete.',
+          ? 'Awaiting IP doctor acceptance. Preview or download the documents on the next step.'
+          : 'Admission complete. Preview or download the documents on the next step.',
       });
       onCreated?.({ id: admissionId, admission_number: draft.admission_number });
-      onClose?.();
-
-      // Print after closing — don't block the wizard on the print iframe lifecycle.
-      const printConsentPdf = (consent) => {
-        if (!consent?.id) return;
-        printPdfFromUrl(`/api/inpatient/consents/${consent.id}/pdf`).catch(() => {});
-      };
-      printConsentPdf(faceConsent);
-      printConsentPdf(caseConsent);
-      printPdfFromUrl(
-        `/api/inpatient/admissions/${admissionId}/admission-case-sheet/pdf`,
-      ).catch(() => {});
+      setStep(6);
     } catch (err) {
       const msg = err.message
         || (typeof err.response?.data?.detail === 'string' ? err.response.data.detail : null)
@@ -830,6 +883,15 @@ const AdmitPatientWizard = ({
             </section>
 
             <section className="grid grid-cols-2 gap-3">
+              <div>
+                <Label>Date of admission *</Label>
+                <Input type="datetime-local"
+                       value={draft.admission_date}
+                       onChange={e => update({ admission_date: e.target.value })} />
+                <p className="text-[11px] text-gray-500 mt-1">
+                  Stay length and admission documents use this date.
+                </p>
+              </div>
               <div>
                 <Label>Admission type *</Label>
                 <Select value={draft.admission_type}
@@ -1122,6 +1184,16 @@ const AdmitPatientWizard = ({
                            onChange={e => update({ deposit_reference: e.target.value })}
                            placeholder="Optional" />
                   </div>
+                  <div className="col-span-3">
+                    <Label>Received on *</Label>
+                    <Input type="datetime-local"
+                           className="max-w-xs"
+                           value={draft.deposit_received_at}
+                           onChange={e => update({ deposit_received_at: e.target.value })} />
+                    <p className="text-[11px] text-gray-500 mt-1">
+                      The day this money was received. Later deposits use their own date.
+                    </p>
+                  </div>
                 </div>
               )}
               <label className="flex items-center gap-2 text-sm">
@@ -1153,7 +1225,7 @@ const AdmitPatientWizard = ({
               <>
                 <p className="text-sm text-gray-700">
                   Review the summary below, then create the admission and record the advance deposit.
-                  Face sheet and case sheet are printed on the next step once the admission number is assigned.
+                  Documents are collected at the end of the admission, after the case sheet and declarations.
                 </p>
                 <div className="rounded-lg border bg-gray-50 p-4 text-sm space-y-2">
                   <div><span className="text-gray-500">Patient:</span> {draft.patient_label || '—'}</div>
@@ -1166,6 +1238,10 @@ const AdmitPatientWizard = ({
                   </div>
                   <div><span className="text-gray-500">Type:</span> {draft.admission_type}</div>
                   <div>
+                    <span className="text-gray-500">Date of admission:</span>{' '}
+                    {formatDraftWhen(draft.admission_date)}
+                  </div>
+                  <div>
                     <span className="text-gray-500">Admitting person:</span>{' '}
                     {draft.admitting_person_name || '—'}
                     {draft.admitting_person_relationship
@@ -1176,7 +1252,7 @@ const AdmitPatientWizard = ({
                     <span className="text-gray-500">Deposit:</span>{' '}
                     {draft.deposit_waived
                       ? `Waived — ${draft.deposit_waiver_reason || 'no reason given'}`
-                      : `₹${draft.deposit_amount || '0'} (${draft.deposit_method})`}
+                      : `₹${draft.deposit_amount || '0'} (${draft.deposit_method}) on ${formatDraftWhen(draft.deposit_received_at)}`}
                   </div>
                 </div>
               </>
@@ -1214,8 +1290,8 @@ const AdmitPatientWizard = ({
               </div>
             )}
             <p className="text-sm text-gray-700">
-              Print the Admission Form, Consent Form, and Case Sheet. Mark each form after
-              printing / signing. Consent templates can be edited in Hospital Administration → Consent Templates.
+              Mark the Admission Form, Consent Form, and Case Sheet once they are signed.
+              Preview is available here. Downloads are collected together after the admission is complete.
             </p>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <DeclarationCard
@@ -1264,18 +1340,22 @@ const AdmitPatientWizard = ({
           </div>
         )}
 
+        {step === 6 && (
+          <AdmissionDocumentsStep draft={draft} />
+        )}
+
         {/* Footer actions */}
         <div className="flex items-center justify-between pt-4 mt-4 border-t">
           <div>
-            {step > 1 && (
+            {step > 1 && step < 6 && (
               <Button variant="outline" onClick={goBack}>
                 <ChevronLeft className="h-4 w-4 mr-1" /> Back
               </Button>
             )}
           </div>
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={handleSaveDraft}>Save draft</Button>
-            <Button variant="ghost" onClick={closeAndClear}>Cancel</Button>
+            {step < 6 && <Button variant="ghost" onClick={handleSaveDraft}>Save draft</Button>}
+            <Button variant="ghost" onClick={closeAndClear}>{step === 6 ? 'Done' : 'Cancel'}</Button>
             {step < 3 && (
               <Button onClick={goNext}>
                 Next <ChevronRight className="h-4 w-4 ml-1" />
@@ -1310,13 +1390,163 @@ const AdmitPatientWizard = ({
 };
 
 
+const admissionDocumentList = (draft) => {
+  const number = draft.admission_number || draft.admission_id || 'admission';
+  const docs = [];
+  if (draft.deposit_id) {
+    docs.push({
+      key: 'deposit',
+      title: 'Deposit receipt',
+      path: `/api/inpatient/deposits/${draft.deposit_id}/receipt/pdf`,
+      filename: `deposit-receipt-${number}.pdf`,
+      reportType: 'deposit_receipt',
+    });
+  }
+  if (draft.face_consent_id) {
+    docs.push({
+      key: 'admission-form',
+      title: 'Admission form',
+      path: `/api/inpatient/consents/${draft.face_consent_id}/pdf`,
+      filename: `admission-form-${number}.pdf`,
+      reportType: 'consent',
+    });
+  }
+  if (draft.case_consent_id) {
+    docs.push({
+      key: 'consent',
+      title: 'Consent form',
+      path: `/api/inpatient/consents/${draft.case_consent_id}/pdf`,
+      filename: `consent-form-${number}.pdf`,
+      reportType: 'consent',
+    });
+  }
+  if (draft.admission_id) {
+    docs.push({
+      key: 'case-sheet',
+      title: 'Case sheet',
+      path: `/api/inpatient/admissions/${draft.admission_id}/admission-case-sheet/pdf`,
+      filename: `case-sheet-${number}.pdf`,
+      reportType: 'consent',
+    });
+  }
+  return docs;
+};
+
+const AdmissionDocumentsStep = ({ draft }) => {
+  const { toast } = useToast();
+  const { settings, isLoading: settingsLoading } = usePdfPrintSettings();
+  const [includeHeader, setIncludeHeader] = useState(true);
+  const [headerReady, setHeaderReady] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const [downloading, setDownloading] = useState(false);
+  const docs = admissionDocumentList(draft);
+
+  useEffect(() => {
+    if (headerReady) return;
+    if (settings == null && settingsLoading) return;
+    setIncludeHeader(resolveIncludeHeaderForReport(settings, 'consent'));
+    setHeaderReady(true);
+  }, [settings, settingsLoading, headerReady]);
+
+  const downloadOne = async (doc) => {
+    const res = await axios.get(doc.path, {
+      responseType: 'blob',
+      timeout: 60000,
+      params: { include_header: includeHeader ? 'true' : 'false' },
+    });
+    const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = doc.filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+
+  const downloadAll = async () => {
+    if (!docs.length || downloading) return;
+    setDownloading(true);
+    try {
+      for (const doc of docs) {
+        await downloadOne(doc);
+      }
+      toast({
+        title: 'Downloads started',
+        description: `${docs.length} document${docs.length === 1 ? '' : 's'}.`,
+      });
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      toast({
+        variant: 'destructive',
+        title: 'Download failed',
+        description: typeof detail === 'string' ? detail : 'Could not download one of the documents.',
+      });
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-900">
+        Admission <span className="font-semibold">{draft.admission_number || 'created'}</span> is complete.
+        Preview each document, or download them together.
+      </div>
+      <label className="inline-flex items-center gap-2 text-sm cursor-pointer select-none">
+        <input
+          type="checkbox"
+          className="h-4 w-4 rounded border-gray-300"
+          checked={includeHeader}
+          onChange={(e) => setIncludeHeader(e.target.checked)}
+        />
+        Include letterhead on downloaded documents
+      </label>
+      <div className="space-y-2">
+        {docs.map((doc) => (
+          <div key={doc.key} className="flex items-center justify-between gap-3 border rounded-lg px-3 py-2">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <FileText className="h-4 w-4 text-gray-500" />
+              {doc.title}
+            </div>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" onClick={() => setPreview(doc)}>
+                <Printer className="h-4 w-4 mr-1" /> Preview
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => downloadOne(doc).catch(() => {
+                toast({ variant: 'destructive', title: 'Download failed', description: doc.title });
+              })}>
+                <Download className="h-4 w-4 mr-1" /> Download
+              </Button>
+            </div>
+          </div>
+        ))}
+        {docs.length === 0 && (
+          <p className="text-sm text-gray-500">No documents are available for this admission.</p>
+        )}
+      </div>
+      <Button onClick={downloadAll} disabled={!docs.length || downloading}>
+        {downloading && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+        <Download className="h-4 w-4 mr-1" /> Download all
+      </Button>
+      <PdfPreviewDialog
+        open={!!preview}
+        onClose={() => setPreview(null)}
+        title={preview?.title || 'Document'}
+        path={preview?.path || null}
+        filename={preview?.filename || 'document.pdf'}
+        letterheadReportType={preview?.reportType || 'consent'}
+      />
+    </div>
+  );
+};
+
+
 const DeclarationCard = ({
   title, subtitle, template, signed, onToggle, docNumber,
   patientId, admissionId, roomId, doctorId, referringDoctorId, admissionReason,
 }) => {
-  const { toast } = useToast();
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [printing, setPrinting] = useState(false);
 
   const canPrefill = Boolean(template && patientId && admissionId);
 
@@ -1338,31 +1568,6 @@ const DeclarationCard = ({
     roomId, doctorId, referringDoctorId, admissionReason, docNumber,
   ]);
 
-  const handlePrint = async () => {
-    if (!canPrefill || printing) return;
-    if (!template?.id) {
-      toast({ variant: 'destructive', title: 'Print failed', description: 'Consent template is not configured.' });
-      return;
-    }
-    setPrinting(true);
-    try {
-      let errMsg = null;
-      const ok = await printPdfFromUrl('/api/inpatient/consents/preview-pdf', {
-        params: previewParams,
-        onError: (msg) => { errMsg = msg; },
-      });
-      if (!ok) {
-        toast({
-          variant: 'destructive',
-          title: 'Print failed',
-          description: errMsg || 'Could not load or print the consent form.',
-        });
-      }
-    } finally {
-      setPrinting(false);
-    }
-  };
-
   return (
     <div className={
       'border-2 rounded-lg p-3 ' +
@@ -1378,15 +1583,8 @@ const DeclarationCard = ({
       <div className="mt-3 flex flex-wrap gap-2">
         <Button size="sm" variant="outline" onClick={() => setPreviewOpen(true)}
                 disabled={!canPrefill}
-                title={!admissionId ? 'Create the admission first' : 'Preview prefilled PDF'}>
-          Preview
-        </Button>
-        <Button size="sm" variant="outline" onClick={handlePrint}
-                disabled={!canPrefill || printing}
-                title={!admissionId ? 'Create the admission first' : 'Print prefilled form for patient signature'}>
-          {printing
-            ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Printing…</>
-            : <><Printer className="h-4 w-4 mr-1" /> Print</>}
+                title={!admissionId ? 'Create the admission first' : 'Preview and print with letterhead options'}>
+          <Printer className="h-4 w-4 mr-1" /> Preview
         </Button>
         <Button size="sm"
                 variant={signed ? 'outline' : 'default'}
@@ -1432,34 +1630,12 @@ const DeclarationCard = ({
 
 
 const CaseSheetPrintCard = ({ admissionId, printed, onToggle }) => {
-  const { toast } = useToast();
-  const [printing, setPrinting] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const canPrint = Boolean(admissionId);
   const pdfPath = canPrint
     ? `/api/inpatient/admissions/${admissionId}/admission-case-sheet/pdf`
     : null;
-
-  const handlePrint = async () => {
-    if (!canPrint || printing) return;
-    setPrinting(true);
-    try {
-      let errMsg = null;
-      const ok = await printPdfFromUrl(pdfPath, {
-        onError: (msg) => { errMsg = msg; },
-      });
-      if (!ok) {
-        toast({
-          variant: 'destructive',
-          title: 'Print failed',
-          description: errMsg || 'Could not load or print the case sheet.',
-        });
-      }
-    } finally {
-      setPrinting(false);
-    }
-  };
 
   return (
     <div className={
@@ -1476,15 +1652,8 @@ const CaseSheetPrintCard = ({ admissionId, printed, onToggle }) => {
       <div className="mt-3 flex flex-wrap gap-2">
         <Button size="sm" variant="outline" onClick={() => setPreviewOpen(true)}
                 disabled={!canPrint}
-                title={!admissionId ? 'Create the admission first' : 'Preview case sheet PDF'}>
-          Preview
-        </Button>
-        <Button size="sm" variant="outline" onClick={handlePrint}
-                disabled={!canPrint || printing}
-                title={!admissionId ? 'Create the admission first' : 'Print clinical case sheet'}>
-          {printing
-            ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Printing…</>
-            : <><Printer className="h-4 w-4 mr-1" /> Print</>}
+                title={!admissionId ? 'Create the admission first' : 'Preview and print with letterhead options'}>
+          <Printer className="h-4 w-4 mr-1" /> Preview
         </Button>
         <Button size="sm"
                 variant={printed ? 'outline' : 'default'}

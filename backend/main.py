@@ -33,6 +33,7 @@ from app.models.inpatient import (
     FluidBalance, CriticalLabAlert,
     AdmissionSchemeApproval,
 )
+from app.models.billing import InsuranceReceivable, InsuranceReceipt  # noqa: F401
 from app.models.patient import PatientAllergy
 from app.models.canteen import (  # noqa: F401
     CanteenCategory, CanteenItem, CanteenOrder, CanteenOrderItem,
@@ -72,7 +73,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-License-Status"],
+    expose_headers=["X-License-Status", "X-Total-Count"],
 )
 
 # Middleware. Order matters: MaintenanceMiddleware runs first so writes get
@@ -217,6 +218,13 @@ def _run_operational_startup():
         print("Inpatient daily-charges thread started — hourly check")
     except Exception as e:
         print(f"Daily-charges note: {e}")
+    try:
+        from app.services.pharmacy_import_jobs import fail_interrupted_medicine_imports
+        interrupted = fail_interrupted_medicine_imports()
+        if interrupted:
+            print(f"Marked {interrupted} interrupted medicine import(s) as failed")
+    except Exception as e:
+        print(f"Medicine import recovery note: {e}")
 
 
 @app.on_event("startup")
@@ -527,6 +535,8 @@ from app.routes import billing_audit_reports as _billing_audit_reports  # noqa: 
 app.include_router(_billing_audit_reports.router, prefix="/api/hospital", tags=["Billing audit reports"])
 from app.routes import billing_finance_reports as _billing_finance_reports  # noqa: E402
 app.include_router(_billing_finance_reports.router, prefix="/api/hospital", tags=["Billing finance reports"])
+from app.routes import insurance_receivables as _insurance_receivables  # noqa: E402
+app.include_router(_insurance_receivables.router, prefix="/api/hospital", tags=["Insurance receivables"])
 app.include_router(onboarding.router, prefix="/api/onboarding", tags=["Hospital Onboarding"])
 app.include_router(appointments.router, prefix="/api/appointments", tags=["Appointments"])
 app.include_router(consultations.router, prefix="/api/consultations", tags=["Consultations"])
@@ -536,6 +546,8 @@ app.include_router(medicines.router, prefix="/api/medicines", tags=["Medicines"]
 app.include_router(doctor_availability.router, prefix="/api/doctor-availability", tags=["Doctor Availability"])
 app.include_router(lab.router, prefix="/api/lab", tags=["Laboratory"])
 app.include_router(pharmacy.router, prefix="/api/pharmacy", tags=["Pharmacy"])
+from app.routes import pharmacy_packages as _pharmacy_packages  # noqa: E402
+app.include_router(_pharmacy_packages.router, prefix="/api/pharmacy", tags=["Pharmacy packages"])
 from app.routes import pharmacy_reports_ext as _pharmacy_reports_ext  # noqa: E402
 app.include_router(_pharmacy_reports_ext.router, prefix="/api/pharmacy", tags=["Pharmacy reports"])
 from app.routes import pharmacy_item_insights as _pharmacy_item_insights  # noqa: E402

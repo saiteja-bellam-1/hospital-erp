@@ -79,6 +79,8 @@ def db_session(TestSessionLocal):
 @pytest.fixture(scope="session")
 def app(db_engine, TestSessionLocal):
     """Return the FastAPI app with the DB dependency overridden."""
+    from app.services.pharmacy_import_jobs import set_session_factory
+    set_session_factory(TestSessionLocal)
     from main import app as _app
 
     def _override_get_db():

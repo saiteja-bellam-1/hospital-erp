@@ -136,6 +136,7 @@ export default function BillingDashboardPage() {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => navigate('/dashboard/billing')}>Bills</Button>
+          <Button size="sm" variant="outline" onClick={() => navigate('/dashboard/billing/insurance')}>Insurance</Button>
           <Button size="sm" variant="outline" onClick={() => openReport('sales')}>Reports</Button>
           <Button size="sm" variant="outline" onClick={load} disabled={loading} aria-label="Refresh">
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />

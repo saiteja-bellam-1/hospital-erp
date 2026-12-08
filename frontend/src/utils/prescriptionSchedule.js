@@ -68,6 +68,7 @@ export const BLANK_INPATIENT_RX_ITEM = {
   duration: '',
   quantity_prescribed: 1,
   instructions: '',
+  nurse_note: '',
 };
 
 /** Take-home meds on discharge — same schedule fields as consultation Rx. */

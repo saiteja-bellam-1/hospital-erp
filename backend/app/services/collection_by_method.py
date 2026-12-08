@@ -11,7 +11,7 @@ from typing import Optional
 from sqlalchemy import and_, func as sql_func, or_
 from sqlalchemy.orm import Session
 
-from app.models.billing import Bill, Payment, ServicePayment
+from app.models.billing import Bill, InsuranceReceivable, InsuranceReceipt, Payment, ServicePayment
 from app.models.canteen import CanteenSale
 from app.models.inpatient import Admission, AdmissionDeposit
 from app.models.lab import PatientLabOrder
@@ -310,6 +310,10 @@ def collection_by_method(
             db, hospital_id, d_from, d_to, by_day, methods_seen,
             patient_id=patient_id, patient_search=patient_search,
         )
+        _add_insurance_receipts(
+            db, hospital_id, d_from, d_to, by_day, methods_seen,
+            patient_id=patient_id, patient_search=patient_search,
+        )
 
     methods = _sort_methods(methods_seen)
     rows = []
@@ -530,6 +534,39 @@ def _add_canteen_sales(db, hospital_id, d_from, d_to, by_day, methods_seen, *, p
             by_day, methods_seen, sale.sale_date,
             normalize_method(sale.payment_type), sale.grand_total,
         )
+
+
+def _add_insurance_receipts(
+    db, hospital_id, d_from, d_to, by_day, methods_seen, *,
+    patient_id, patient_search,
+) -> None:
+    """Insurer money marked received on Billing → Insurance.
+
+    Always reported as Insurance, even when the transfer was NEFT or a
+    cheque, so it stays separate from patient bank receipts. Pending
+    approvals are not included.
+    """
+    q = (
+        db.query(InsuranceReceipt)
+        .join(InsuranceReceivable, InsuranceReceipt.receivable_id == InsuranceReceivable.id)
+        .join(Bill, InsuranceReceivable.bill_id == Bill.id)
+        .join(Patient, Bill.patient_id == Patient.id)
+        .filter(
+            InsuranceReceivable.hospital_id == hospital_id,
+            InsuranceReceivable.status != "cancelled",
+            InsuranceReceipt.voided_at.is_(None),
+            _in_range(InsuranceReceipt.payment_date, d_from, d_to),
+        )
+    )
+    if patient_id:
+        q = q.filter(Bill.patient_id == patient_id)
+    name_filter = _patient_name_filter(
+        Patient.first_name, Patient.last_name, Patient.primary_phone, patient_search,
+    )
+    if name_filter is not None:
+        q = q.filter(name_filter)
+    for receipt in q.all():
+        _add(by_day, methods_seen, receipt.payment_date, "insurance", receipt.amount)
 
 
 def _add_deposits(

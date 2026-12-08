@@ -4,14 +4,32 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func as sqlfunc, and_, cast, Date, update as sa_update
 from pydantic import BaseModel, Field
 from typing import List, Optional, Any
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
-from app.utils.time import format_bill_date, format_system_dt, system_now
+from app.utils.time import format_bill_date, format_system_dt, system_now, to_system_local
 
 
 def _now() -> datetime:
     """Naive system-local 'now'. Use for all inpatient business timestamps."""
     return system_now()
+
+
+def _coerce_past_or_now(value, field_label: str) -> datetime:
+    """Naive local timestamp for a business date the user chose.
+
+    A missing value means 'right now' (the moment the record is saved).
+    A future value is rejected. Callers that must stay independent — the
+    admission date versus the day a deposit was received — pass their own
+    field and must not copy one onto the other.
+    """
+    if value is None or value == "":
+        return _now()
+    dt = to_system_local(value)
+    if dt is None:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_label}")
+    if dt > _now() + timedelta(minutes=5):
+        raise HTTPException(status_code=400, detail=f"{field_label} cannot be in the future")
+    return dt
 
 
 def _scoped_admission_query(db: Session, user):
@@ -459,6 +477,9 @@ class AdmissionCreate(BaseModel):
     require_acceptance: Optional[bool] = False
     # Wizard: persist as draft (no bed claim) for resume later.
     save_as_draft: Optional[bool] = False
+    # Clinical admission date. Defaults to now when omitted. This is not the
+    # day the first deposit was received.
+    admission_date: Optional[datetime] = None
 
 class AdmissionDraftUpdate(BaseModel):
     """Partial update for in-progress admission drafts."""
@@ -489,6 +510,7 @@ class AdmissionDraftUpdate(BaseModel):
     referring_doctor_id: Optional[int] = None
     referring_external_name: Optional[str] = Field(default=None, max_length=200)
     require_acceptance: Optional[bool] = None
+    admission_date: Optional[datetime] = None
 
 
 class AdmissionActivateRequest(BaseModel):
@@ -497,6 +519,9 @@ class AdmissionActivateRequest(BaseModel):
     deposit_method: Optional[str] = Field(default="cash", max_length=30)
     deposit_reference: Optional[str] = None
     deposit_waived: Optional[bool] = False
+    # Day the money was received. Independent of the admission date and of
+    # when the admission row was typed in. Omitted means now.
+    deposit_received_at: Optional[datetime] = None
 
 
 class AdmissionCancelRequest(BaseModel):
@@ -1942,8 +1967,7 @@ def _build_admission_from_payload(db: Session, payload: dict, require_acceptance
             raise HTTPException(status_code=400, detail="Unknown payer_scheme_id")
         clean["payer_type"] = scheme.scheme_type
     acceptance_status = "pending" if require_acceptance else "accepted"
-    if not clean.get("admission_date"):
-        clean["admission_date"] = _now()
+    clean["admission_date"] = _coerce_past_or_now(clean.get("admission_date"), "Date of admission")
     admission = Admission(**clean, acceptance_status=acceptance_status)
     if acceptance_status == "accepted":
         admission.accepted_by_doctor_id = (
@@ -2142,6 +2166,7 @@ async def create_admission(
     if payload.get("is_mlc") and not payload.get("mlc_informed_at"):
         payload["mlc_informed_at"] = datetime.now()
     require_acceptance = payload.pop("require_acceptance", False)
+    chosen_admission_date = _coerce_past_or_now(payload.pop("admission_date", None), "Date of admission")
     scheme_id = payload.get("payer_scheme_id")
     if scheme_id:
         scheme = db.query(PayerScheme).filter(PayerScheme.id == scheme_id).first()
@@ -2152,7 +2177,7 @@ async def create_admission(
     admission = Admission(
         **_strip_admission_api_fields(payload),
         admission_number=admission_number,
-        admission_date=_now(),
+        admission_date=chosen_admission_date,
         is_readmission=is_readmission,
         previous_admission_id=previous_admission_id,
         days_since_last_discharge=days_since,
@@ -2255,6 +2280,11 @@ def update_admission_draft(
             raise HTTPException(status_code=400, detail="Unknown payer_scheme_id")
         admission.payer_type = scheme.scheme_type
 
+    if "admission_date" in update_data:
+        update_data["admission_date"] = _coerce_past_or_now(
+            update_data.get("admission_date"), "Date of admission",
+        )
+
     for k, v in update_data.items():
         setattr(admission, k, v)
 
@@ -2308,6 +2338,9 @@ def activate_admission_draft(
             hospital = _get_hospital(db, current_user)
             admission_id = admission.id
             received_by_id = current_user.id
+            # The cash date is when the deposit was taken. It is not the
+            # admission date and not the moment the admission row was created.
+            deposit_when = _coerce_past_or_now(data.deposit_received_at, "Deposit date")
 
             def _dep_kwargs():
                 return dict(
@@ -2318,6 +2351,7 @@ def activate_admission_draft(
                     payment_method=data.deposit_method or "cash",
                     reference_number=data.deposit_reference or _generate_txn_id(db),
                     received_by_id=received_by_id,
+                    received_at=deposit_when,
                     hospital_id=hospital.id,
                 )
 
@@ -4966,6 +5000,8 @@ def get_admission_prescriptions(
                 "duration_days": item.duration_days,
                 "route": item.route,
                 "is_prn": item.is_prn,
+                "instructions": item.instructions,
+                "nurse_note": item.nurse_note,
             })
         results.append({
             "id": rx.id,
@@ -6153,6 +6189,16 @@ def cancel_admission_bill(
             },
         )
 
+    from app.services.insurance_receivables import active_receipt_total
+    if active_receipt_total(db, bill.id) > 0.01:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cannot cancel this bill — insurance payments have already been recorded. "
+                "Void them on Billing → Insurance first."
+            ),
+        )
+
     # Cash splits only mirror the deposit. A TPA/insurance split with no
     # remaining linked payment did not bring in separate money.
     blocking_splits = []
@@ -6251,6 +6297,9 @@ def cancel_admission_bill(
         canteen_q = db.query(CanteenOrder).filter(CanteenOrder.bill_id == bill.id)
         canteen_released = canteen_q.count()
         canteen_q.update({CanteenOrder.billed: False, CanteenOrder.bill_id: None}, synchronize_session=False)
+
+        from app.services.insurance_receivables import cancel_for_bill
+        cancel_for_bill(db, bill.id)
 
         bill.status = "cancelled"
         cancel_note = f"[CANCELLED by user {current_user.id} on {datetime.now().isoformat()}]: {data.reason}"
@@ -6714,6 +6763,10 @@ def _create_admission_bill_record_inner(
             ))
         co.billed = True
         co.bill_id = bill.id
+
+    if bill_subtype == "final" and payer_share > 0.01:
+        from app.services.insurance_receivables import open_for_final_bill
+        open_for_final_bill(db, bill, admission)
 
     db.commit()
     db.refresh(bill)
@@ -8422,6 +8475,7 @@ class MARResponse(BaseModel):
     medicine_id: Optional[int]
     medicine_name: Optional[str] = None
     dosage: Optional[str] = None
+    nurse_note: Optional[str] = None
     scheduled_time: Optional[datetime]
     administered_at: Optional[datetime]
     administered_by_id: Optional[int]
@@ -8445,9 +8499,11 @@ def _mar_to_response(m: MedicationAdministration, db: Session) -> dict:
     pi = m.prescription_item
     medicine = None
     dosage = None
+    nurse_note = None
     if pi:
         medicine = db.query(Medicine).filter(Medicine.id == pi.medicine_id).first()
         dosage = pi.dosage
+        nurse_note = pi.nurse_note
     elif m.medicine_id:
         medicine = db.query(Medicine).filter(Medicine.id == m.medicine_id).first()
     administrator = None
@@ -8457,6 +8513,7 @@ def _mar_to_response(m: MedicationAdministration, db: Session) -> dict:
         **{c.name: getattr(m, c.name) for c in m.__table__.columns},
         "medicine_name": medicine.name if medicine else None,
         "dosage": dosage,
+        "nurse_note": nurse_note,
         "administered_by_name": (
             f"{administrator.first_name} {administrator.last_name}" if administrator else None
         ),
@@ -8498,11 +8555,13 @@ def generate_mar(
             if not times:
                 continue
 
-            # Stop at the end of the ordered course (start of order + duration_days)
+            # Stop at the end of the ordered course (start of order + duration_days).
+            # Prescriptions are stamped with prescription_date, not created_at.
             course_end = None
-            if item.duration_days and pres.created_at:
+            order_start = getattr(pres, "created_at", None) or pres.prescription_date
+            if item.duration_days and order_start:
                 course_end = datetime.combine(
-                    pres.created_at.date() + timedelta(days=int(item.duration_days)),
+                    order_start.date() + timedelta(days=int(item.duration_days)),
                     datetime.min.time(),
                 )
 
@@ -11522,6 +11581,7 @@ def delete_ancillary_charge(
 @router.get("/deposits/{deposit_id}/receipt/pdf")
 def get_deposit_receipt_pdf(
     deposit_id: int,
+    include_header: Optional[bool] = Query(None),
     current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "view_bill")),
     db: Session = Depends(get_db),
 ):
@@ -11567,9 +11627,15 @@ def get_deposit_receipt_pdf(
         # deposit_number/received_at/notes. generate_refund_receipt_pdf is for
         # reversed bill payments and expects refund_number/bill_number/etc.
         deposit_data["deposit_type"] = "refund"
-        pdf_buffer = pdf_service.generate_deposit_receipt_pdf(deposit_data, hospital_info, **pdf_gen_kwargs(db, current_user.hospital_id, 'refund_receipt'))
+        pdf_buffer = pdf_service.generate_deposit_receipt_pdf(
+            deposit_data, hospital_info,
+            **pdf_gen_kwargs(db, current_user.hospital_id, 'refund_receipt', query_include_header=include_header),
+        )
     else:
-        pdf_buffer = pdf_service.generate_deposit_receipt_pdf(deposit_data, hospital_info, **pdf_gen_kwargs(db, current_user.hospital_id, 'deposit_receipt'))
+        pdf_buffer = pdf_service.generate_deposit_receipt_pdf(
+            deposit_data, hospital_info,
+            **pdf_gen_kwargs(db, current_user.hospital_id, 'deposit_receipt', query_include_header=include_header),
+        )
     return StreamingResponse(
         pdf_buffer,
         media_type="application/pdf",

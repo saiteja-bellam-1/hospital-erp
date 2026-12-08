@@ -292,7 +292,8 @@ def _with_total(sheet):
 
 
 def _make_json(spec: _Spec):
-    async def endpoint(
+    # Sync on purpose: the report queries block. async def would freeze other pages.
+    def endpoint(
         params: ReportParams = Depends(),
         current_user: User = Depends(get_current_user),
         db: Session = Depends(get_db),
@@ -304,7 +305,7 @@ def _make_json(spec: _Spec):
 
 
 def _make_xlsx(name: str, spec: _Spec):
-    async def endpoint(
+    def endpoint(
         params: ReportParams = Depends(),
         current_user: User = Depends(get_current_user),
         db: Session = Depends(get_db),
@@ -331,7 +332,7 @@ def _make_xlsx(name: str, spec: _Spec):
 
 
 def _make_pdf(name: str, spec: _Spec):
-    async def endpoint(
+    def endpoint(
         params: ReportParams = Depends(),
         current_user: User = Depends(get_current_user),
         db: Session = Depends(get_db),

@@ -10,6 +10,7 @@ from app.models.user import User, UserRole, UserPermission
 from app.models.system import SystemModule, SystemSettings
 from app.utils.dependencies import get_current_user
 from app.utils.auth import get_password_hash
+from app.services.user_csv_import import USER_ROUNDTRIP_HEADERS as _USER_EXPORT_HEADERS
 
 router = APIRouter()
 
@@ -432,27 +433,28 @@ async def get_all_users(
     ]
 
 
-_USER_EXPORT_HEADERS = [
-    "username",
-    "email",
-    "first_name",
-    "last_name",
-    "phone",
-    "role",
-    "additional_roles",
-    "password",
-    "status",
-    "license_number",
-    "specialization",
-    "qualification",
-    "experience_years",
-    "consultation_fee_inr",
-    "inpatient_fee_inr",
-    "inpatient_fee_charge_mode",
-    "emergency_fee_inr",
-    "must_change_password",
-    "created_at",
-]
+_USER_EXPORT_WIDTHS = {
+    "username": 18,
+    "email": 28,
+    "first_name": 16,
+    "last_name": 16,
+    "phone": 16,
+    "role": 20,
+    "additional_roles": 28,
+    "password": 14,
+    "status": 12,
+    "license_number": 20,
+    "specialization": 22,
+    "qualification": 24,
+    "experience_years": 18,
+    "consultation_fee_inr": 22,
+    "inpatient_fee_inr": 20,
+    "inpatient_fee_charge_mode": 26,
+    "emergency_fee_inr": 20,
+    "default_consultation_duration": 28,
+    "must_change_password": 22,
+    "created_at": 20,
+}
 
 
 def _visible_users(db: Session, current_user: User):
@@ -471,6 +473,44 @@ def _user_export_roles(user: User):
     return primary, "; ".join(additional)
 
 
+def _user_export_row(user: User) -> list:
+    """One data row in ``_USER_EXPORT_HEADERS`` order. Password is always blank."""
+    primary, additional = _user_export_roles(user)
+    role_names = {primary} | {part.strip() for part in additional.split(";") if part.strip()}
+    is_doctor = "doctor" in role_names
+    avail = user.availability_settings if is_doctor else None
+    duration = ""
+    if is_doctor and avail is not None and avail.default_consultation_duration is not None:
+        duration = avail.default_consultation_duration
+    created = user.created_at.strftime("%Y-%m-%d %H:%M") if user.created_at else ""
+    values = {
+        "username": user.username,
+        "email": user.email,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "phone": user.phone or "",
+        "role": primary,
+        "additional_roles": additional,
+        "password": "",
+        "status": "Active" if user.is_active else "Inactive",
+        "license_number": user.license_number or "",
+        "specialization": user.specialization or "",
+        "qualification": user.qualification or "",
+        "experience_years": user.experience_years if user.experience_years is not None else "",
+        "consultation_fee_inr": user.consultation_fee_inr or "",
+        "inpatient_fee_inr": user.inpatient_fee_inr or "",
+        "inpatient_fee_charge_mode": (
+            _normalize_fee_charge_mode(getattr(user, "inpatient_fee_charge_mode", None))
+            if is_doctor else ""
+        ),
+        "emergency_fee_inr": user.emergency_fee_inr or "",
+        "default_consultation_duration": duration,
+        "must_change_password": "Yes" if user.must_change_password else "No",
+        "created_at": created,
+    }
+    return [values[name] for name in _USER_EXPORT_HEADERS]
+
+
 def _build_users_workbook(users):
     import io
     from openpyxl import Workbook
@@ -480,7 +520,7 @@ def _build_users_workbook(users):
     wb = Workbook()
     sheet = wb.active
     sheet.title = "Users"
-    sheet.append(_USER_EXPORT_HEADERS)
+    sheet.append(list(_USER_EXPORT_HEADERS))
 
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill("solid", fgColor="1F4E79")
@@ -498,37 +538,12 @@ def _build_users_workbook(users):
         ),
     )
     for user in ordered:
-        primary, additional = _user_export_roles(user)
-        created = user.created_at.strftime("%Y-%m-%d %H:%M") if user.created_at else ""
-        sheet.append([
-            user.username,
-            user.email,
-            user.first_name,
-            user.last_name,
-            user.phone or "",
-            primary,
-            additional,
-            "",  # password: blank on export; fill in to set one on import
-            "Active" if user.is_active else "Inactive",
-            user.license_number or "",
-            user.specialization or "",
-            user.qualification or "",
-            user.experience_years if user.experience_years is not None else "",
-            user.consultation_fee_inr or "",
-            user.inpatient_fee_inr or "",
-            _normalize_fee_charge_mode(getattr(user, "inpatient_fee_charge_mode", None))
-            if (primary == "doctor" or "doctor" in additional)
-            else "",
-            user.emergency_fee_inr or "",
-            "Yes" if user.must_change_password else "No",
-            created,
-        ])
+        sheet.append(_user_export_row(user))
 
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = f"A1:{get_column_letter(len(_USER_EXPORT_HEADERS))}{max(sheet.max_row, 1)}"
-    widths = [18, 28, 16, 16, 16, 20, 28, 14, 12, 20, 22, 24, 18, 22, 20, 20, 20, 22, 20]
-    for idx, width in enumerate(widths, start=1):
-        sheet.column_dimensions[get_column_letter(idx)].width = width
+    for idx, name in enumerate(_USER_EXPORT_HEADERS, start=1):
+        sheet.column_dimensions[get_column_letter(idx)].width = _USER_EXPORT_WIDTHS[name]
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -999,14 +1014,28 @@ async def _read_csv_upload(file: UploadFile) -> str:
         import openpyxl
 
         try:
+            from app.services.user_csv_import import _norm_header
+
             workbook = openpyxl.load_workbook(
                 io.BytesIO(raw), read_only=True, data_only=True
             )
             worksheet = workbook["Data"] if "Data" in workbook.sheetnames else workbook.active
+            rows = [
+                ["" if value is None else value for value in row]
+                for row in worksheet.iter_rows(values_only=True)
+            ]
+            # Export workbooks may put a title block above the header. The header
+            # is the first row that carries the shared identity columns.
+            header_at = 0
+            for i, row in enumerate(rows):
+                norm = [_norm_header(str(cell)) for cell in row]
+                if "username" in norm and "email" in norm and "role" in norm:
+                    header_at = i
+                    break
             text = io.StringIO()
             writer = csv.writer(text)
-            for row in worksheet.iter_rows(values_only=True):
-                writer.writerow(["" if value is None else value for value in row])
+            for row in rows[header_at:]:
+                writer.writerow(row)
             return text.getvalue()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not read Excel file: {exc}")
@@ -1185,11 +1214,16 @@ async def bulk_import_users_mixed(
 ):
     """Bulk-create users of any non-super_admin role from one sheet.
 
-    Accepts the file produced by ``GET /users/export/xlsx``. Required columns:
-    username, email, first_name, last_name, role. ``password`` is optional —
-    blank rows get a generated temporary password (returned once in
-    ``generated_passwords``). Doctor rows also need specialization and
-    license_number. All-or-nothing: any row error blocks the whole batch.
+    Accepts the file produced by ``GET /users/export/xlsx`` (same headers).
+    Required columns: username, email, first_name, last_name, role.
+    ``password`` is optional — blank rows get a generated temporary password
+    (returned once in ``generated_passwords``). ``status`` is Active or
+    Inactive (blank means Active). Doctor rows also need specialization and
+    license_number, and may set fees, inpatient_fee_charge_mode
+    (per_day or per_visit), and default_consultation_duration.
+    ``must_change_password`` and ``created_at`` are ignored: every import
+    forces a password change, and created_at is set by the database.
+    All-or-nothing: any row error blocks the whole batch.
     """
     from app.services.user_csv_import import apply_mixed, parse_and_validate_mixed
 
@@ -1225,15 +1259,36 @@ async def bulk_import_sample(
     importer UI to give operators a known-good template they can edit."""
     from fastapi import Response
     if role == "all":
-        body = (
-            "username,email,first_name,last_name,role,password,phone,additional_roles,"
-            "specialization,license_number,qualification,consultation_fee_inr,"
-            "inpatient_fee_inr,emergency_fee_inr,experience_years\n"
-            "drravi,drravi@hospital.in,Ravi,Kumar,doctor,,9876543210,,"
-            "Cardiology,MCI-12345,MBBS MD,800,2000,1500,12\n"
-            "asha,asha.n@hospital.in,Asha,Menon,nurse,,9876543220,,,,,,,,\n"
-            "neha,neha@hospital.in,Neha,Iyer,receptionist,Welcome@123,9876543212,frontdesk,,,,,,,\n"
-        )
+        import csv
+        import io
+        from app.services.user_csv_import import USER_ROUNDTRIP_HEADERS
+
+        def _sample_row(**fields) -> list:
+            row = {name: "" for name in USER_ROUNDTRIP_HEADERS}
+            row.update(fields)
+            return [row[name] for name in USER_ROUNDTRIP_HEADERS]
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(USER_ROUNDTRIP_HEADERS)
+        writer.writerow(_sample_row(
+            username="drravi", email="drravi@hospital.in", first_name="Ravi", last_name="Kumar",
+            phone="9876543210", role="doctor", status="Active", license_number="MCI-12345",
+            specialization="Cardiology", qualification="MBBS MD", experience_years="12",
+            consultation_fee_inr="800", inpatient_fee_inr="2000",
+            inpatient_fee_charge_mode="per_day", emergency_fee_inr="1500",
+            default_consultation_duration="15",
+        ))
+        writer.writerow(_sample_row(
+            username="asha", email="asha.n@hospital.in", first_name="Asha", last_name="Menon",
+            phone="9876543220", role="nurse", status="Active",
+        ))
+        writer.writerow(_sample_row(
+            username="neha", email="neha@hospital.in", first_name="Neha", last_name="Iyer",
+            phone="9876543212", role="receptionist", additional_roles="frontdesk",
+            password="Welcome@123", status="Active",
+        ))
+        body = buf.getvalue()
         filename = "users_sample.csv"
     elif role == "doctor":
         body = (

@@ -83,6 +83,39 @@ DOCTOR_EXTRA_OPTIONAL = (
 NURSE_EXTRA_REQUIRED: tuple = ()
 NURSE_EXTRA_OPTIONAL: tuple = ()
 
+# File produced by GET /api/admin/users/export/xlsx and accepted by
+# POST /api/admin/users/bulk-import. Export, the "all users" sample, and the
+# mixed importer share this header, in this order. ``password`` is blank on
+# export. ``must_change_password`` and ``created_at`` travel with the file so
+# the columns match; import always forces a password change and ignores
+# ``created_at`` (new rows are stamped by the database).
+USER_ROUNDTRIP_HEADERS = (
+    "username",
+    "email",
+    "first_name",
+    "last_name",
+    "phone",
+    "role",
+    "additional_roles",
+    "password",
+    "status",
+    "license_number",
+    "specialization",
+    "qualification",
+    "experience_years",
+    "consultation_fee_inr",
+    "inpatient_fee_inr",
+    "inpatient_fee_charge_mode",
+    "emergency_fee_inr",
+    "default_consultation_duration",
+    "must_change_password",
+    "created_at",
+)
+
+_STATUS_ACTIVE = frozenset({"active", "yes", "true", "y", "1"})
+_STATUS_INACTIVE = frozenset({"inactive", "no", "false", "n", "0"})
+_FEE_CHARGE_MODES = frozenset({"per_day", "per_visit"})
+
 
 @dataclass
 class ParsedRow:
@@ -130,6 +163,7 @@ def parse_and_validate(
     fixed_role: Optional[str] = None,
     allow_additional_roles: bool = True,
     password_optional: bool = False,
+    documented_header: Optional[Iterable[str]] = None,
 ) -> tuple[list, list]:
     """Parse CSV text and validate every row.
 
@@ -177,10 +211,11 @@ def parse_and_validate(
 
     missing = [c for c in required_here if c not in header_norm]
     if missing:
+        shown = list(documented_header) if documented_header is not None else list(expected_columns)
         errors.append(ImportError(
             1, None,
             f"Missing required column(s): {', '.join(missing)}. "
-            f"Expected header: {','.join(expected_columns)}"
+            f"Expected header: {','.join(shown)}"
         ))
         return rows, errors
 
@@ -431,9 +466,14 @@ def parse_and_validate_staff(
 # Mixed-role in-app importer. Accepts the file produced by the user export
 # (any role, doctors included) as well as hand-written sheets. Blank/missing
 # password => a temporary one is generated and returned to the caller.
+# Header order is USER_ROUNDTRIP_HEADERS; older sheets are still accepted
+# because columns are matched by name.
 # ---------------------------------------------------------------------------
 MIXED_ALLOWED_ROLES = INSTALLER_ALLOWED_ROLES | {"doctor", "nurse"}
-MIXED_EXTRA_OPTIONAL = ("specialization", "license_number") + DOCTOR_EXTRA_OPTIONAL
+_MIXED_BASE_COLUMNS = REQUIRED_COLUMNS + OPTIONAL_COLUMNS
+MIXED_EXTRA_OPTIONAL = tuple(
+    h for h in USER_ROUNDTRIP_HEADERS if h not in _MIXED_BASE_COLUMNS
+)
 
 
 def parse_and_validate_mixed(
@@ -449,7 +489,21 @@ def parse_and_validate_mixed(
         existing_emails=existing_emails,
         extra_optional=MIXED_EXTRA_OPTIONAL,
         password_optional=True,
+        documented_header=USER_ROUNDTRIP_HEADERS,
     )
+    for row in rows:
+        status = (row.extras.get("status") or "").strip().lower()
+        if status and status not in _STATUS_ACTIVE and status not in _STATUS_INACTIVE:
+            errors.append(ImportError(
+                row.line_no, "status",
+                "status must be Active or Inactive",
+            ))
+        mode = (row.extras.get("inpatient_fee_charge_mode") or "").strip().lower()
+        if mode and mode not in _FEE_CHARGE_MODES:
+            errors.append(ImportError(
+                row.line_no, "inpatient_fee_charge_mode",
+                "inpatient_fee_charge_mode must be per_day or per_visit",
+            ))
     doctor_rows = [r for r in rows if r.role == "doctor"]
     for row in doctor_rows:
         for col in DOCTOR_EXTRA_REQUIRED:
@@ -457,6 +511,14 @@ def parse_and_validate_mixed(
                 errors.append(ImportError(row.line_no, col, f"{col} is required for doctors"))
     _validate_doctor_extras(doctor_rows, errors)
     return rows, errors
+
+
+def _is_active_from_status(raw: str) -> bool:
+    """Blank and Active mean the imported user can log in."""
+    status = (raw or "").strip().lower()
+    if not status or status in _STATUS_ACTIVE:
+        return True
+    return False
 
 
 def apply_mixed(db, rows: list, hospital_id: int) -> dict:
@@ -499,6 +561,7 @@ def apply_mixed(db, rows: list, hospital_id: int) -> dict:
                 exp = int(ex.get("experience_years") or 0) or None
             except ValueError:
                 exp = None
+            charge_mode = (ex.get("inpatient_fee_charge_mode") or "").strip().lower()
             user = User(
                 user_id=str(_uuid.uuid4()),
                 username=row.username,
@@ -509,7 +572,7 @@ def apply_mixed(db, rows: list, hospital_id: int) -> dict:
                 phone=row.phone or None,
                 role_id=role_objs[row.role].id,
                 hospital_id=hospital_id,
-                is_active=True,
+                is_active=_is_active_from_status(ex.get("status")),
                 must_change_password=True,
             )
             if is_doctor:
@@ -520,6 +583,8 @@ def apply_mixed(db, rows: list, hospital_id: int) -> dict:
                 user.inpatient_fee_inr = ex.get("inpatient_fee_inr") or None
                 user.emergency_fee_inr = ex.get("emergency_fee_inr") or None
                 user.experience_years = exp
+                if charge_mode in _FEE_CHARGE_MODES:
+                    user.inpatient_fee_charge_mode = charge_mode
             extra_roles = [role_objs[r.lower()] for r in row.additional_roles]
             if extra_roles:
                 user.roles = extra_roles
