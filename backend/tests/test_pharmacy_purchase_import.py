@@ -43,8 +43,9 @@ def test_parse_ddmmyyyy_vendor_formats():
     assert _parse_ddmmyyyy("2082026") == date(2026, 8, 2)
     assert _parse_ddmmyyyy("1112028") == date(2028, 11, 1)
     assert _parse_ddmmyyyy("2028-03-01") == date(2028, 3, 1)
-    assert _parse_ddmmyyyy("03/2028") == date(2028, 3, 1)
-    assert _parse_ddmmyyyy("03/28") == date(2028, 3, 1)
+    # month-only expiry = end of that month (same as the Purchase entry screen)
+    assert _parse_ddmmyyyy("03/2028") == date(2028, 3, 31)
+    assert _parse_ddmmyyyy("03/28") == date(2028, 3, 31)
 
 
 @pytest.mark.skipif(not SAMPLE_VENDOR.exists(), reason="sample 1808.csv not present")

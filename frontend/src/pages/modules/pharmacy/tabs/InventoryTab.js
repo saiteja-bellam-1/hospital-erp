@@ -10,10 +10,14 @@ import { Badge } from '../../../../components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../../../../components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../../components/ui/select';
 import { useToast } from '../../../../hooks/use-toast';
-import { Search, RefreshCw, Sliders, ScrollText, Upload, Download, Loader2, X, Trash2, Printer, AlertTriangle, CalendarX2, Plus } from 'lucide-react';
+import { Search, RefreshCw, Sliders, ScrollText, Upload, Download, Loader2, X, Trash2, Printer, AlertTriangle, CalendarX2, Plus, ChevronDown, FileSpreadsheet, List } from 'lucide-react';
 import LabelPreviewDialog from '../../../../components/LabelPreviewDialog';
 import PharmacyImportDialog, { downloadPharmacyBlob } from '../../../../components/pharmacy/PharmacyImportDialog';
 import OpeningStockDialog from '../../../../components/pharmacy/OpeningStockDialog';
+import MappedImportDialog, { OPENING_STOCK_MAP_FIELDS } from '../../../../components/pharmacy/MappedImportDialog';
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+} from '../../../../components/ui/dropdown-menu';
 import PharmacyMedicinePicker from '../../../../components/pharmacy/PharmacyMedicinePicker';
 import { errMsg } from '../../PharmacyModule';
 import { usePharmacyStore } from '../../../../contexts/PharmacyStoreContext';
@@ -91,6 +95,7 @@ export default function InventoryTab() {
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [openingOpen, setOpeningOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [mappedImportOpen, setMappedImportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [adjustTarget, setAdjustTarget] = useState(null);
   const [adjustQty, setAdjustQty] = useState('');
@@ -340,9 +345,34 @@ export default function InventoryTab() {
                       <Button size="sm" variant="outline" onClick={() => setOpeningOpen(true)}>
                         <Plus className="h-3 w-3 mr-1" /> Enter opening stock
                       </Button>
-                      <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
-                        <Upload className="h-3 w-3 mr-1" /> Import opening stock
-                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button size="sm" variant="outline">
+                            <Upload className="h-3 w-3 mr-1" /> Import opening stock
+                            <ChevronDown className="h-3 w-3 ml-1" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-72">
+                          <DropdownMenuItem className="items-start gap-2 py-2" onSelect={() => setImportOpen(true)}>
+                            <FileSpreadsheet className="h-4 w-4 mt-0.5 text-indigo-500 shrink-0" />
+                            <div>
+                              <div className="font-medium">ERP template</div>
+                              <div className="text-[11px] text-muted-foreground leading-snug">
+                                Download our Excel, fill named columns, preview and import.
+                              </div>
+                            </div>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem className="items-start gap-2 py-2" onSelect={() => setMappedImportOpen(true)}>
+                            <List className="h-4 w-4 mt-0.5 text-indigo-500 shrink-0" />
+                            <div>
+                              <div className="font-medium">Vendor / old software file</div>
+                              <div className="text-[11px] text-muted-foreground leading-snug">
+                                Map columns from any stock file, review code &amp; name matches, then import.
+                              </div>
+                            </div>
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </>
                   )}
                   <Button size="sm" variant="outline" onClick={handleExport} disabled={exporting}>
@@ -492,7 +522,28 @@ export default function InventoryTab() {
         templateUrl="/api/pharmacy/opening-stock/import/template"
         exportUrl="/api/pharmacy/opening-stock/export/xlsx"
         duplicateLabel="If a batch already exists:"
-        helpText="Each row sets opening stock for a medicine batch. The medicine must already exist in the catalog. Quantity is treated as absolute when updating an existing batch. store_code is optional and defaults to the master store."
+        helpText="Each row sets opening stock for a medicine batch. Fill medicine_code and medicine_name — both are cross-checked against the catalog. manufacturer and strip_conversion_factor are compared too. qty_unit can be tablet (default) or strip. Quantity is absolute when updating an existing batch. store_code defaults to the master store."
+      />
+
+      <MappedImportDialog
+        open={mappedImportOpen}
+        onOpenChange={setMappedImportOpen}
+        onImported={load}
+        title="Import Opening Stock — vendor file"
+        entityLabel="opening stock"
+        inspectUrl="/api/pharmacy/opening-stock/import/inspect"
+        importUrl="/api/pharmacy/opening-stock/import"
+        templateUrl="/api/pharmacy/opening-stock/import/template"
+        mappingsUrl="/api/pharmacy/opening-stock/import/mappings"
+        mapFields={OPENING_STOCK_MAP_FIELDS}
+        requireAny={[['medicine_code', 'medicine_name']]}
+        showDuplicateSelect
+        showUnmatchedMedicines
+        showNameMismatchSelect
+        allowPartialImport
+        showCreateMissingToggle
+        detailsHelp="Upload a closing-stock file from your old software or supplier. Map columns on the next steps — map BOTH medicine code and name so every row can be cross-verified against the catalog."
+        importHelp="Review the catalog match for every row (code + name, manufacturer, strip conversion), add any missing medicines, then import."
       />
 
       <Dialog open={adjustOpen} onOpenChange={setAdjustOpen}>

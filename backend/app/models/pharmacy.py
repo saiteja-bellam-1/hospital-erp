@@ -1013,6 +1013,7 @@ class PharmacyImportJob(Base):
     column_mapping = Column(JSON, nullable=True)
     row_start = Column(Integer, nullable=True)
     row_end = Column(Integer, nullable=True)
+    header_row = Column(Integer, nullable=True)  # 0 = file has no heading line
     total_rows = Column(Integer, nullable=False, default=0)
     processed = Column(Integer, nullable=False, default=0)
     created_count = Column(Integer, nullable=False, default=0)

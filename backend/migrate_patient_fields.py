@@ -343,6 +343,8 @@ NEW_COLUMNS = [
     ("whatsapp_message_log", "sent_via", "VARCHAR(20)"),
     # Optional prescriber directions for the nurse giving an inpatient dose.
     ("prescription_items", "nurse_note", "TEXT"),
+    # Heading row chosen for a background medicine import (column names line).
+    ("pharmacy_import_jobs", "header_row", "INTEGER"),
 ]
 
 # B6 — body release table is created via create_all on startup; no column adds.

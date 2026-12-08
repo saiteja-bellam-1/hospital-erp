@@ -65,10 +65,11 @@ def inspect_sales_import(
     content: bytes, filename: str, *,
     row_start: Optional[int] = None,
     row_end: Optional[int] = None,
+    header_row: Optional[int] = None,
 ) -> dict:
     return inspect_letter_import(
         content, filename,
-        row_start=row_start, row_end=row_end,
+        row_start=row_start, row_end=row_end, header_row=header_row,
         required_fields=REQUIRED_SALE_LETTER_FIELDS,
         aliases=SALE_IMPORT_ALIASES,
     )
@@ -243,6 +244,7 @@ def import_sales(
     column_mapping: Optional[dict] = None,
     row_start: Optional[int] = None,
     row_end: Optional[int] = None,
+    header_row: Optional[int] = None,
 ) -> dict:
     """Import historical pharmacy sales into Sales History.
 
@@ -262,6 +264,7 @@ def import_sales(
             named_sheet_names=["Sales", "Sheet1"],
             row_start=row_start,
             row_end=row_end,
+            header_row=header_row,
             require_any=SALE_REQUIRE_ANY if column_mapping else None,
         )
     except HTTPException as exc:

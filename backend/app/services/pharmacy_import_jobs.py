@@ -185,6 +185,7 @@ def enqueue_medicine_import(
     column_mapping: Optional[dict],
     row_start: Optional[int],
     row_end: Optional[int],
+    header_row: Optional[int] = None,
 ) -> dict:
     with _start_lock:
         if _running_job(db, user.hospital_id):
@@ -206,6 +207,7 @@ def enqueue_medicine_import(
             column_mapping=column_mapping,
             row_start=row_start,
             row_end=row_end,
+            header_row=header_row,
             message="This file is large, so the import runs in the background. You can leave this screen.",
         )
         db.add(job)
@@ -253,6 +255,7 @@ def _run_medicine_import_job(job_id: int) -> None:
         column_mapping = job.column_mapping
         row_start = job.row_start
         row_end = job.row_end
+        header_row = job.header_row
         filename = job.filename or "medicines.csv"
         user_id = job.user_id
 
@@ -283,6 +286,7 @@ def _run_medicine_import_job(job_id: int) -> None:
             column_mapping=column_mapping,
             row_start=row_start,
             row_end=row_end,
+            header_row=header_row,
             batch_commit=not dry_run,
             on_progress=on_progress,
         )

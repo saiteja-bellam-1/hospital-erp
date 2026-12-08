@@ -1,6 +1,6 @@
 """Pharmacy bulk import/export routes (included under /api/pharmacy)."""
 from datetime import date
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -25,6 +25,7 @@ from app.services.pharmacy_import import (
     import_masters,
     import_medicines,
     import_opening_stock,
+    inspect_opening_stock_import,
     import_purchases,
     import_suppliers,
     inspect_medicines_import,
@@ -65,6 +66,16 @@ class PharmacyImportPreviewRow(BaseModel):
     status: str
     message: str = ""
     sheet: str = ""
+    # Opening-stock imports: how the file's medicine code/name lined up with the
+    # catalog (matched / name_differs / code_only / name_only / not_found …).
+    match_status: Optional[str] = None
+    file_code: Optional[str] = None
+    file_name: Optional[str] = None
+    matched_code: Optional[str] = None
+    matched_name: Optional[str] = None
+    batch_number: Optional[str] = None
+    quantity: Optional[float] = None
+    warnings: List[str] = []
 
 
 class PurchaseImportFormItem(BaseModel):
@@ -132,6 +143,8 @@ class PharmacyImportSummary(BaseModel):
     message: Optional[str] = None
     form: Optional[PurchaseImportForm] = None
     unmatched_medicines: List[UnmatchedPurchaseMedicine] = []
+    match_counts: Dict[str, int] = {}
+    merged: int = 0
 
 
 class PurchaseImportMappingIn(BaseModel):
@@ -230,7 +243,7 @@ def _parse_name_aliases(raw: str) -> Optional[dict]:
         raise HTTPException(status_code=400, detail=f"Invalid name_aliases: {exc}") from exc
 
 
-_VALID_IMPORT_KINDS = ("purchases", "medicines", "sales")
+_VALID_IMPORT_KINDS = ("purchases", "medicines", "sales", "opening_stock")
 
 
 def _mapping_kind_clause(kind: str):
@@ -329,6 +342,7 @@ async def medicines_import(
     column_mapping: str = Form(""),
     row_start: Optional[int] = Form(None),
     row_end: Optional[int] = Form(None),
+    header_row: Optional[int] = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "manage_medicines")),
 ):
@@ -342,12 +356,13 @@ async def medicines_import(
             db, current_user, content, filename,
             dry_run=dry_run, on_duplicate=on_duplicate,
             column_mapping=mapping, row_start=row_start, row_end=row_end,
+            header_row=header_row,
         )
     ensure_medicine_import_available(db, current_user.hospital_id)
     summary = import_medicines(
         db, current_user, content, filename,
         dry_run=dry_run, on_duplicate=on_duplicate,
-        column_mapping=mapping, row_start=row_start, row_end=row_end,
+        column_mapping=mapping, row_start=row_start, row_end=row_end, header_row=header_row,
     )
     summary["dry_run"] = dry_run
     return _finalize_import(db, current_user, summary, action="import_pharmacy_medicines", resource_type="medicine")
@@ -379,13 +394,14 @@ async def medicines_import_inspect(
     file: UploadFile = File(...),
     row_start: Optional[int] = Form(None),
     row_end: Optional[int] = Form(None),
+    header_row: Optional[int] = Form(None),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "manage_medicines")),
 ):
     content, filename = await _read_upload(file)
     if row_start is not None and row_end is not None and int(row_start) > int(row_end):
         raise HTTPException(status_code=400, detail="row_start cannot be greater than row_end")
     return inspect_medicines_import(
-        content, filename, row_start=row_start, row_end=row_end,
+        content, filename, row_start=row_start, row_end=row_end, header_row=header_row,
     )
 
 
@@ -604,16 +620,74 @@ async def opening_stock_import(
     file: UploadFile = File(...),
     dry_run: bool = Form(False),
     on_duplicate: str = Form("skip"),
+    on_name_mismatch: str = Form("skip"),
+    create_missing_medicines: bool = Form(False),
+    column_mapping: str = Form(""),
+    row_start: Optional[int] = Form(None),
+    row_end: Optional[int] = Form(None),
+    header_row: Optional[int] = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "adjust_stock")),
 ):
     content, filename = await _read_upload(file)
     on_duplicate = _normalize_on_duplicate(on_duplicate)
+    on_name_mismatch = (on_name_mismatch or "skip").strip().lower()
+    if on_name_mismatch not in ("skip", "use_code"):
+        raise HTTPException(status_code=400, detail="on_name_mismatch must be 'skip' or 'use_code'")
+    mapping = _parse_column_mapping(column_mapping)
+    if row_start is not None and row_end is not None and int(row_start) > int(row_end):
+        raise HTTPException(status_code=400, detail="row_start cannot be greater than row_end")
     summary = import_opening_stock(
         db, current_user, content, filename, dry_run=dry_run, on_duplicate=on_duplicate,
+        on_name_mismatch=on_name_mismatch, column_mapping=mapping,
+        create_missing_medicines=create_missing_medicines,
+        row_start=row_start, row_end=row_end, header_row=header_row,
     )
     summary["dry_run"] = dry_run
     return _finalize_import(db, current_user, summary, action="import_pharmacy_opening_stock", resource_type="pharmacy_inventory")
+
+
+@router.post("/opening-stock/import/inspect")
+async def opening_stock_import_inspect(
+    file: UploadFile = File(...),
+    row_start: Optional[int] = Form(None),
+    row_end: Optional[int] = Form(None),
+    header_row: Optional[int] = Form(None),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "adjust_stock")),
+):
+    content, filename = await _read_upload(file)
+    if row_start is not None and row_end is not None and int(row_start) > int(row_end):
+        raise HTTPException(status_code=400, detail="row_start cannot be greater than row_end")
+    return inspect_opening_stock_import(content, filename, row_start=row_start, row_end=row_end, header_row=header_row)
+
+
+@router.get("/opening-stock/import/mappings", response_model=List[PurchaseImportMappingOut])
+def list_opening_stock_import_mappings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission_any(
+        Modules.PHARMACY, "view_inventory", "adjust_stock",
+    )),
+):
+    return _list_import_mappings(db, current_user.hospital_id, "opening_stock")
+
+
+@router.post("/opening-stock/import/mappings", response_model=PurchaseImportMappingOut, status_code=201)
+def save_opening_stock_import_mapping(
+    data: PurchaseImportMappingIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "adjust_stock")),
+):
+    return _save_import_mapping(db, current_user, data, "opening_stock")
+
+
+@router.delete("/opening-stock/import/mappings/{mapping_id}", status_code=204)
+def delete_opening_stock_import_mapping(
+    mapping_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "adjust_stock")),
+):
+    _delete_import_mapping(db, current_user.hospital_id, mapping_id, "opening_stock")
+    return None
 
 
 @router.get("/opening-stock/export/xlsx")
@@ -799,6 +873,7 @@ async def sales_import(
     column_mapping: str = Form(""),
     row_start: Optional[int] = Form(None),
     row_end: Optional[int] = Form(None),
+    header_row: Optional[int] = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "create_sale")),
 ):
@@ -810,7 +885,7 @@ async def sales_import(
     summary = import_sales(
         db, current_user, content, filename,
         dry_run=dry_run, on_duplicate=on_duplicate, affect_stock=affect_stock,
-        column_mapping=mapping, row_start=row_start, row_end=row_end,
+        column_mapping=mapping, row_start=row_start, row_end=row_end, header_row=header_row,
     )
     summary["dry_run"] = dry_run
     return _finalize_import(
@@ -824,13 +899,14 @@ async def sales_import_inspect(
     file: UploadFile = File(...),
     row_start: Optional[int] = Form(None),
     row_end: Optional[int] = Form(None),
+    header_row: Optional[int] = Form(None),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "create_sale")),
 ):
     content, filename = await _read_upload(file)
     if row_start is not None and row_end is not None and int(row_start) > int(row_end):
         raise HTTPException(status_code=400, detail="row_start cannot be greater than row_end")
     return inspect_sales_import(
-        content, filename, row_start=row_start, row_end=row_end,
+        content, filename, row_start=row_start, row_end=row_end, header_row=header_row,
     )
 
 
