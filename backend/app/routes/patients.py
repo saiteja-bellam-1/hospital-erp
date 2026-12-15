@@ -27,6 +27,7 @@ class PatientCreate(BaseModel):
     date_of_birth: Optional[date] = None
     age: Optional[int] = Field(None, ge=0, le=150)
     age_months: Optional[int] = Field(None, ge=0, le=11)
+    age_days: Optional[int] = Field(None, ge=0, le=30)
     gender: Optional[str] = Field(None, max_length=10)
     blood_group: Optional[str] = Field(None, max_length=5)
     marital_status: Optional[str] = Field(None, max_length=20)
@@ -60,6 +61,7 @@ class PatientResponse(BaseModel):
     date_of_birth: Optional[date]
     age: Optional[int] = None
     age_months: Optional[int] = None
+    age_days: Optional[int] = None
     gender: Optional[str]
     blood_group: Optional[str]
     marital_status: Optional[str] = None
@@ -92,6 +94,7 @@ class PatientSearchResponse(BaseModel):
     date_of_birth: Optional[date]
     age: Optional[int]
     age_months: Optional[int] = None
+    age_days: Optional[int] = None
     gender: Optional[str]
     blood_group: Optional[str]
     marital_status: Optional[str] = None
@@ -149,6 +152,7 @@ class PatientUpdate(BaseModel):
     date_of_birth: Optional[date] = None
     age: Optional[int] = Field(None, ge=0, le=150)
     age_months: Optional[int] = Field(None, ge=0, le=11)
+    age_days: Optional[int] = Field(None, ge=0, le=30)
     gender: Optional[str] = Field(None, max_length=10)
     blood_group: Optional[str] = Field(None, max_length=5)
     marital_status: Optional[str] = Field(None, max_length=20)
@@ -192,10 +196,11 @@ async def create_patient(
         date_of_birth=patient_dict.get("date_of_birth"),
         age=patient_dict.get("age"),
         age_months=patient_dict.get("age_months"),
+        age_days=patient_dict.get("age_days"),
     ):
         raise HTTPException(
             status_code=400,
-            detail="Age is required. Provide age (years and/or months) or a date of birth.",
+            detail="Age is required. Provide age (years, months and/or days) or a date of birth.",
         )
 
     patient_dict.update(
@@ -203,6 +208,7 @@ async def create_patient(
             date_of_birth=patient_dict.get("date_of_birth"),
             age=patient_dict.get("age"),
             age_months=patient_dict.get("age_months"),
+            age_days=patient_dict.get("age_days"),
         )
     )
 
@@ -327,12 +333,13 @@ async def update_patient(
         update_data.update(
             normalize_stored_age(date_of_birth=update_data["date_of_birth"])
         )
-    elif ("age" in update_data or "age_months" in update_data) and patient.date_of_birth:
+    elif any(k in update_data for k in ("age", "age_months", "age_days")) and patient.date_of_birth:
         update_data["date_of_birth"] = None
         update_data.update(
             normalize_stored_age(
                 age=update_data.get("age", patient.age),
                 age_months=update_data.get("age_months", getattr(patient, "age_months", None)),
+                age_days=update_data.get("age_days", getattr(patient, "age_days", None)),
             )
         )
 

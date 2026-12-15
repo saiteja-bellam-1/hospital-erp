@@ -29,6 +29,7 @@ NEW_COLUMNS = [
     ("consultations", "appointment_id", "INTEGER REFERENCES appointments(id)"),
     ("patients", "age", "INTEGER"),
     ("patients", "age_months", "INTEGER"),
+    ("patients", "age_days", "INTEGER"),
     ("lab_test_parameters", "method", "VARCHAR(200)"),
     ("lab_test_parameters", "section", "VARCHAR(200)"),
     ("patient_lab_orders", "package_id", "INTEGER REFERENCES lab_test_packages(id)"),

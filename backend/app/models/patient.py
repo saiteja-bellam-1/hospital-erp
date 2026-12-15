@@ -19,6 +19,7 @@ class Patient(Base):
     date_of_birth = Column(Date)
     age = Column(Integer)
     age_months = Column(Integer)
+    age_days = Column(Integer)
     gender = Column(String(10))
     blood_group = Column(String(5))
     marital_status = Column(String(20))

@@ -16,15 +16,15 @@ from app.models.pharmacy import PharmacySale
 from app.models.physiotherapy import PhysioAppointment
 from app.models.user import User
 from app.utils.dependencies import get_current_user
-from app.utils.patient_age import resolve_age_parts
+from app.utils.patient_age import resolve_age_days, resolve_age_parts
 
 router = APIRouter()
 
 
 def _patient_age_fields(patient: Patient) -> dict:
-    """Age from DOB when present, otherwise the stored age/age_months fields."""
+    """Age from DOB when present, otherwise the stored age/age_months/age_days fields."""
     years, months, _ = resolve_age_parts(patient)
-    return {"age": years, "age_months": months}
+    return {"age": years, "age_months": months, "age_days": resolve_age_days(patient)}
 
 
 def _require_ehr_access(current_user: User):

@@ -23,6 +23,7 @@ export const EMPTY_PATIENT_FORM = {
   date_of_birth: '',
   age: '',
   age_months: '',
+  age_days: '',
   gender: '',
   blood_group: '',
   marital_status: '',
@@ -90,6 +91,17 @@ export default function PatientRegisterFormFields({ form, onChange, activeStep =
               placeholder="Months (for infants)"
               value={form.age_months}
               onChange={(e) => clearDobOnManualAge({ age_months: e.target.value })}
+            />
+          </div>
+          <div>
+            <Label>Age (days)</Label>
+            <Input
+              type="number"
+              min="0"
+              max="30"
+              placeholder="Days (for newborns)"
+              value={form.age_days ?? ''}
+              onChange={(e) => clearDobOnManualAge({ age_days: e.target.value })}
             />
           </div>
           <div>
@@ -217,12 +229,13 @@ export default function PatientRegisterFormFields({ form, onChange, activeStep =
 }
 
 export function buildPatientPayload(form) {
-  const { age, age_months: ageMonths } = parseAgeFields(form);
+  const { age, age_months: ageMonths, age_days: ageDays } = parseAgeFields(form);
   return Object.fromEntries(
     Object.entries({
       ...form,
       age,
       age_months: ageMonths,
+      age_days: ageDays,
       date_of_birth: form.date_of_birth || null,
     }).map(([k, v]) => [k, v === '' ? null : v])
   );

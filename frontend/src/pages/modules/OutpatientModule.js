@@ -209,11 +209,7 @@ const OutpatientModule = () => {
     setShowSearchResults(false);
   };
 
-  const getAgeDisplay = (dateOfBirth, age, ageMonths) => formatPatientAge({
-    date_of_birth: dateOfBirth,
-    age,
-    age_months: ageMonths,
-  }) || 'N/A';
+  const getAgeDisplay = (patient) => formatPatientAge(patient) || 'N/A';
 
   const getVisitStatusBadge = (status) => {
     const statusColors = {
@@ -651,7 +647,7 @@ const OutpatientModule = () => {
                                 <p>📱 {patient.primary_phone}</p>
                                 <p>🆔 {patient.mrn || patient.patient_id}</p>
                                 <div className="flex items-center gap-4">
-                                  <span>👤 {getAgeDisplay(patient.date_of_birth, patient.age, patient.age_months)}</span>
+                                  <span>👤 {getAgeDisplay(patient)}</span>
                                   <span>📅 {patient.total_appointments} visits</span>
                                   {patient.last_appointment_date && (
                                     <span>

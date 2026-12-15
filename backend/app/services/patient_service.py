@@ -150,7 +150,7 @@ class PatientService:
 
     def create_patient(self, patient_data: Dict[str, Any]) -> Patient:
         allowed = {
-            "first_name", "last_name", "date_of_birth", "age", "age_months", "gender",
+            "first_name", "last_name", "date_of_birth", "age", "age_months", "age_days", "gender",
             "blood_group", "marital_status", "abha_id", "aadhaar_number", "email",
             "primary_phone", "emergency_contact_phone", "emergency_contact_name",
             "emergency_contact_relation", "address_line1", "address_line2",

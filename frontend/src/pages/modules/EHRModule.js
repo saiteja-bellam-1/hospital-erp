@@ -213,6 +213,7 @@ const EHRPage = () => {
         date_of_birth: data.date_of_birth || '',
         age: data.age != null ? String(data.age) : '',
         age_months: data.age_months != null ? String(data.age_months) : '',
+        age_days: data.age_days != null ? String(data.age_days) : '',
         gender: data.gender || '',
         blood_group: data.blood_group || '',
         marital_status: data.marital_status || '',
@@ -251,9 +252,15 @@ const EHRPage = () => {
       const updateData = {};
       Object.entries(editPatientForm).forEach(([key, value]) => {
         if (value !== '' && value !== null && value !== undefined) {
-          updateData[key] = ['age', 'age_months'].includes(key) ? parseInt(value, 10) : value;
+          updateData[key] = ['age', 'age_months', 'age_days'].includes(key) ? parseInt(value, 10) : value;
         }
       });
+      // Manual age entry: send all three parts so a cleared field resets to 0.
+      if (!editPatientForm.date_of_birth && ['age', 'age_months', 'age_days'].some((k) => k in updateData)) {
+        ['age', 'age_months', 'age_days'].forEach((k) => {
+          if (!(k in updateData) || Number.isNaN(updateData[k])) updateData[k] = 0;
+        });
+      }
       const res = await fetch(`/api/patients/${selectedPatient.patient_id}`, {
         method: 'PUT',
         headers,
@@ -852,7 +859,7 @@ const EHRPage = () => {
                               </td>
                               <td className="py-3 px-3 text-gray-700 whitespace-nowrap">{p.mrn || '—'}</td>
                               <td className="py-3 px-3 text-gray-600 whitespace-nowrap">
-                                {p.date_of_birth || p.age != null || p.age_months != null
+                                {p.date_of_birth || p.age != null || p.age_months != null || p.age_days != null
                                   ? formatPatientAge(p)
                                   : '—'}
                               </td>
@@ -1606,6 +1613,17 @@ const EHRPage = () => {
                   placeholder="Months (for infants)"
                   value={editPatientForm.age_months}
                   onChange={(e) => setEditPatientForm({ ...editPatientForm, age_months: e.target.value, date_of_birth: '' })}
+                />
+              </div>
+              <div>
+                <Label>Age (days)</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  max="30"
+                  placeholder="Days (for newborns)"
+                  value={editPatientForm.age_days ?? ''}
+                  onChange={(e) => setEditPatientForm({ ...editPatientForm, age_days: e.target.value, date_of_birth: '' })}
                 />
               </div>
               <div>
