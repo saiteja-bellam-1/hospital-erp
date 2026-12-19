@@ -93,6 +93,11 @@ export function groupSaleItemsForCart(apiItems) {
       original_batch_id: batchId,
       original_batch_qty,
       barcode_scanned: !!head.barcode_scanned,
+      // Keep a per-sale rate override when the sale is reopened for edit.
+      override_strip_rate: head.rate_overridden ? (head.override_strip_rate ?? null) : null,
+      original_strip_rate: head.rate_overridden ? (head.original_strip_rate ?? null) : null,
+      rate_override_reason: head.rate_overridden ? (head.rate_override_reason || '') : '',
+      rate_overridden_by_name: head.rate_overridden ? (head.rate_overridden_by_name || null) : null,
     });
     idx = end;
   }

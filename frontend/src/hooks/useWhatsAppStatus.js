@@ -9,7 +9,10 @@ export default function useWhatsAppStatus() {
   const { data } = useQuery({
     queryKey: ['whatsapp-status'],
     queryFn: async () => (await axios.get('/api/whatsapp/status')).data,
-    staleTime: 30_000,
+    // Served from the backend's status cache; no need to refetch on every
+    // tab focus across all the pages that show WhatsApp buttons.
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   return { enabled: !!data?.enabled, connected: !!data?.connected, available: !!(data?.enabled && data?.connected) };

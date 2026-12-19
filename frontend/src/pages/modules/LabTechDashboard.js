@@ -21,6 +21,8 @@ import PdfPreviewDialog from '../../components/PdfPreviewDialog';
 import LabelPreviewDialog from '../../components/LabelPreviewDialog';
 import ActionKpiCard from '../../components/dashboard/ActionKpiCard';
 import { matchesLabOrderSearch } from '../../utils/barcodeSearch';
+import { AdminRowActions } from '../../components/admin/AdminOverride';
+import { useLabAdminOverride, LabOrderAdminActions } from './lab/LabAdminOverrides';
 
 const LabTechDashboard = () => {
   const { user } = useAuth();
@@ -657,6 +659,12 @@ const LabTechDashboard = () => {
 
   // ============ Render ============
 
+  const labAdmin = useLabAdminOverride(() => {
+    fetchOrders(searchQuery);
+    fetchCompletedOrders(completedSearchQuery);
+    fetchStats();
+  });
+
   const renderFeedback = () => {
     if (!feedback.message) return null;
     return (
@@ -830,6 +838,7 @@ const LabTechDashboard = () => {
               </Button>
             )}
             {renderPartnerButtons(order)}
+            <LabOrderAdminActions order={order} open={labAdmin.open} />
             {order.status === 'completed' && order.has_report && (
               <>
                 <Button size="sm" variant="outline" onClick={() => openReport(order.report_id)}>
@@ -881,8 +890,14 @@ const LabTechDashboard = () => {
                 <Badge variant={getPriorityColor(group.priority)}>{group.priority.toUpperCase()}</Badge>
               )}
             </div>
-            <div className="text-xs text-gray-500">
+            <div className="text-xs text-gray-500 flex items-center gap-1">
               <User className="inline h-3 w-3 mr-1" />{group.doctor_name || 'N/A'}
+              <AdminRowActions
+                editLabel="Edit package booking"
+                deleteLabel="Delete package booking"
+                onEdit={() => labAdmin.open('package', 'edit', group)}
+                onDelete={() => labAdmin.open('package', 'delete', group)}
+              />
             </div>
           </div>
           {/* Individual tests within package */}
@@ -928,6 +943,7 @@ const LabTechDashboard = () => {
                     </Button>
                   )}
                   {renderPartnerButtons(order, true)}
+                  <LabOrderAdminActions order={order} open={labAdmin.open} />
                   {order.status === 'completed' && order.has_report && (
                     <>
                       <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => openReport(order.report_id)}>
@@ -1030,6 +1046,7 @@ const LabTechDashboard = () => {
                   </Button>
                 )}
                 {renderPartnerButtons(order, true)}
+                  <LabOrderAdminActions order={order} open={labAdmin.open} />
                 {order.status === 'completed' && order.has_report && (
                   <>
                     <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => openReport(order.report_id)}>
@@ -1569,6 +1586,7 @@ const LabTechDashboard = () => {
   return (
     <div className="space-y-6">
       {renderFeedback()}
+      {labAdmin.dialog}
 
       <div className="flex items-center justify-between flex-wrap gap-3">
         <h1

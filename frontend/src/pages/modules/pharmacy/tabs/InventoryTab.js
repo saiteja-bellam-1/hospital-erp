@@ -24,6 +24,10 @@ import { usePharmacyStore } from '../../../../contexts/PharmacyStoreContext';
 import { displayPharmacyNumericInput, formatMoney, pharmacyNoSpinInputClass } from '../../../../utils/pharmacyUnits';
 import { usePharmacyPermissions } from '../../../../hooks/usePharmacyPermissions';
 import MedicineInsightsDialog from '../../../../components/pharmacy/MedicineInsightsDialog';
+import BatchRateEditDialog from '../../../../components/pharmacy/BatchRateEditDialog';
+import { RATE_ADJUST_ROLES } from '../../../../components/pharmacy/SaleRateOverrideDialog';
+import { userRoleList } from '../../../../components/admin/AdminOverride';
+import { useAuth } from '../../../../contexts/AuthContext';
 
 const SEARCH_PLACEHOLDERS = {
   stock: 'Code, name, manufacturer, rack, supplier',
@@ -58,6 +62,10 @@ export default function InventoryTab() {
   const canAdjustStock = hasPerm('adjust_stock');
   const canViewInsights = hasPerm('view_reports');
   const [insightsFor, setInsightsFor] = useState(null);
+  const { user } = useAuth();
+  // Batch MRP / Rate A / Rate B edit: pharmacy_admin / hospital_admin / super_admin.
+  const canEditRates = userRoleList(user).some((r) => RATE_ADJUST_ROLES.includes(r));
+  const [rateEditBatch, setRateEditBatch] = useState(null);
   const initialView = (() => {
     if (searchParams.get('low') === '1') return 'low';
     if (searchParams.get('expiring') != null) return 'expiring';
@@ -495,10 +503,18 @@ export default function InventoryTab() {
                 onToggleBatch={view === 'batches' ? toggleBatchSelect : null}
                 onPrintLabel={view === 'batches' ? printBatchLabel : null}
                 onInsights={canViewInsights ? setInsightsFor : null}
+                onEditRates={canEditRates && view === 'batches' ? setRateEditBatch : null}
               />
             )}
         </CardContent>
       </Card>
+
+      <BatchRateEditDialog
+        batch={rateEditBatch}
+        open={!!rateEditBatch}
+        onOpenChange={(v) => { if (!v) setRateEditBatch(null); }}
+        onSaved={load}
+      />
 
       <MedicineInsightsDialog
         open={!!insightsFor}
@@ -682,7 +698,7 @@ export default function InventoryTab() {
 
 function TableForView({
   view, data, onAdjust, onCorrect, canAdjust, onDeleteLedger,
-  selectedBatchIds = [], onToggleBatch, onPrintLabel, onInsights,
+  selectedBatchIds = [], onToggleBatch, onPrintLabel, onInsights, onEditRates,
 }) {
   const medName = (id, name) => (onInsights ? (
     <button
@@ -791,8 +807,9 @@ function TableForView({
           <th className="py-2 pr-4">Tabs/Strip</th>
           <th className="py-2 pr-4">MRP</th><th className="py-2 pr-4">P-Rate</th>
           <th className="py-2 pr-4">Rate A</th>
+          <th className="py-2 pr-4">Rate B</th>
           <th className="py-2 pr-4">Supplier</th>
-          {canAdjust || onPrintLabel ? <th className="py-2 text-right">Actions</th> : null}
+          {canAdjust || onPrintLabel || onEditRates ? <th className="py-2 text-right">Actions</th> : null}
         </tr></thead>
         <tbody>
           {data.map(b => {
@@ -823,9 +840,13 @@ function TableForView({
                 <td className="py-2 pr-4">₹{formatMoney(b.mrp)}</td>
                 <td className="py-2 pr-4">₹{formatMoney(b.purchase_rate)}</td>
                 <td className="py-2 pr-4">₹{formatMoney(b.rate_a)}</td>
+                <td className="py-2 pr-4">{Number(b.rate_b) > 0 ? `₹${formatMoney(b.rate_b)}` : '—'}</td>
                 <td className="py-2 pr-4 text-xs">{b.supplier_name || '—'}</td>
-                {(canAdjust || onPrintLabel) ? (
+                {(canAdjust || onPrintLabel || onEditRates) ? (
                   <td className="py-2 text-right whitespace-nowrap space-x-1">
+                    {onEditRates ? (
+                      <Button size="sm" variant="outline" onClick={() => onEditRates(b)}>Edit rates</Button>
+                    ) : null}
                     {onPrintLabel ? (
                       <Button size="sm" variant="ghost" onClick={() => onPrintLabel(b.id)}>
                         <Printer className="h-3 w-3 mr-1" /> Label

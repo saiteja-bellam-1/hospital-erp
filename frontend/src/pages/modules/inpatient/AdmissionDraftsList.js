@@ -11,7 +11,13 @@ import {
 import { useToast } from '../../../hooks/use-toast';
 import { FileEdit, Loader2, PlayCircle, XCircle } from 'lucide-react';
 
-const AdmissionDraftsList = ({ onResume, onChanged }) => {
+/**
+ * Draft admissions. A draft whose bed is already held has finished the
+ * reception steps and is waiting for the clinical case sheet + declarations —
+ * doctors / nurses (canFillCaseSheet) can resume those; only admit_patients
+ * users can resume earlier drafts or cancel.
+ */
+const AdmissionDraftsList = ({ onResume, onChanged, canAdmit = true, canFillCaseSheet = true }) => {
   const { toast } = useToast();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -87,6 +93,7 @@ const AdmissionDraftsList = ({ onResume, onChanged }) => {
       <div className="space-y-2">
         {rows.map(adm => {
           const bedHeld = !!(adm.bed_id || adm.bed_number || adm.bed_label);
+          const canResume = bedHeld ? canFillCaseSheet : canAdmit;
           return (
             <Card key={adm.id} className="border-slate-300">
               <CardContent className="py-3">
@@ -98,6 +105,11 @@ const AdmissionDraftsList = ({ onResume, onChanged }) => {
                       <Badge className="bg-slate-100 text-slate-800 text-xs">Draft</Badge>
                       {bedHeld && (
                         <Badge className="bg-blue-100 text-blue-800 text-xs">Bed held</Badge>
+                      )}
+                      {bedHeld && (
+                        <Badge className="bg-amber-100 text-amber-800 text-xs">
+                          Awaiting case sheet
+                        </Badge>
                       )}
                       {adm.admission_type === 'emergency' && (
                         <Badge className="bg-red-100 text-red-800 text-xs">
@@ -127,21 +139,26 @@ const AdmissionDraftsList = ({ onResume, onChanged }) => {
                     )}
                   </div>
                   <div className="flex flex-col gap-1 shrink-0">
-                    <Button
-                      size="sm"
-                      className="bg-blue-600 hover:bg-blue-700"
-                      onClick={() => onResume?.(adm)}
-                    >
-                      <PlayCircle className="h-4 w-4 mr-1" /> Resume
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="text-red-600 hover:text-red-700"
-                      onClick={() => setCancelTarget(adm)}
-                    >
-                      <XCircle className="h-4 w-4 mr-1" /> Cancel
-                    </Button>
+                    {canResume && (
+                      <Button
+                        size="sm"
+                        className="bg-blue-600 hover:bg-blue-700"
+                        onClick={() => onResume?.(adm)}
+                      >
+                        <PlayCircle className="h-4 w-4 mr-1" />
+                        {bedHeld ? 'Fill case sheet' : 'Resume'}
+                      </Button>
+                    )}
+                    {canAdmit && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="text-red-600 hover:text-red-700"
+                        onClick={() => setCancelTarget(adm)}
+                      >
+                        <XCircle className="h-4 w-4 mr-1" /> Cancel
+                      </Button>
+                    )}
                   </div>
                 </div>
               </CardContent>

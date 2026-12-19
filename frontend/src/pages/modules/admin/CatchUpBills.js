@@ -17,11 +17,23 @@ import { defaultRateCardId, testPrice } from '../../../utils/labPricing';
 import PatientSearchPicker from '../../../components/PatientSearchPicker';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
 import { Textarea } from '../../../components/ui/textarea';
+import { AdminReasonDialog, AdminRowActions, adminOverrideDelete } from '../../../components/admin/AdminOverride';
+import { AdminBillEditDialog } from '../../../components/billing/AdminBillingOverrides';
 import {
   CalendarClock, FileText, Loader2, Plus, RefreshCw, Search, Trash2,
 } from 'lucide-react';
 
 const todayStr = () => new Date().toISOString().slice(0, 10);
+
+/** Bill id recorded on a catch-up audit row (details is stored as JSON text). */
+const historyBillId = (h) => {
+  let d = h?.details;
+  if (typeof d === 'string') {
+    try { d = JSON.parse(d); } catch { d = null; }
+  }
+  const id = d?.bill_id;
+  return id ? Number(id) : null;
+};
 
 const emptyDates = () => ({
   service_date: todayStr(),
@@ -112,6 +124,10 @@ const CatchUpBills = () => {
   const [dates, setDates] = useState(emptyDates());
   const [saving, setSaving] = useState(false);
   const [history, setHistory] = useState([]);
+  // Super Admin / Hospital Admin override on a recorded catch-up bill
+  const [adminEditBillId, setAdminEditBillId] = useState(null);
+  const [adminDeleteBillId, setAdminDeleteBillId] = useState(null);
+  const [deletedBillIds, setDeletedBillIds] = useState([]);
   const [doctors, setDoctors] = useState([]);
   const [nurses, setNurses] = useState([]);
   const [labTests, setLabTests] = useState([]);
@@ -1316,7 +1332,17 @@ const CatchUpBills = () => {
             <div className="space-y-2 text-sm">
               {history.map((h) => (
                 <div key={h.id} className="border-b pb-2">
-                  <div className="font-medium">{h.description || h.action}</div>
+                  <div className="font-medium flex items-center justify-between gap-2">
+                    <span>{h.description || h.action}</span>
+                    {historyBillId(h) && !deletedBillIds.includes(historyBillId(h)) && (
+                      <AdminRowActions
+                        editLabel="Edit bill"
+                        deleteLabel="Delete bill"
+                        onEdit={() => setAdminEditBillId(historyBillId(h))}
+                        onDelete={() => setAdminDeleteBillId(historyBillId(h))}
+                      />
+                    )}
+                  </div>
                   <div className="text-xs text-muted-foreground">
                     {h.timestamp} — {h.user_name}
                   </div>
@@ -1644,6 +1670,25 @@ const CatchUpBills = () => {
         onClose={() => setPdfPreview(null)}
         title={pdfPreview?.title || 'Bill Preview'}
         path={pdfPreview?.path || null}
+      />
+
+      <AdminBillEditDialog
+        billId={adminEditBillId}
+        onClose={() => setAdminEditBillId(null)}
+        onDone={loadMeta}
+      />
+      <AdminReasonDialog
+        open={!!adminDeleteBillId}
+        mode="delete"
+        title="Delete catch-up bill"
+        description="Permanently deletes the bill with its items and payments. The consultation / lab / canteen rows it created are purged from collections, a pharmacy sale is voided with stock restored. Day-wise collections are recalculated."
+        onCancel={() => setAdminDeleteBillId(null)}
+        onConfirm={async (reason) => {
+          await adminOverrideDelete(`/api/admin-override/billing/bills/${adminDeleteBillId}`, reason);
+          setDeletedBillIds((ids) => [...ids, adminDeleteBillId]);
+          toast({ title: 'Catch-up bill deleted' });
+          setAdminDeleteBillId(null);
+        }}
       />
     </div>
   );

@@ -80,7 +80,26 @@ class TestAdmissionDraftWorkflow:
         room = next(x for x in rooms if x["id"] == _draft["room_id"])
         assert room["available_beds"] == _draft["beds_before"] - 1
 
+    def test_complete_requires_case_sheet(self, client, auth_headers):
+        r = client.post(
+            f"{API}/admissions/{_draft['admission_id']}/complete-admission",
+            headers=auth_headers,
+        )
+        assert r.status_code == 400, r.text
+        assert "Past History" in r.json()["detail"]
+
     def test_complete_promotes_to_admitted(self, client, auth_headers):
+        cs = client.put(
+            f"{API}/admissions/{_draft['admission_id']}/admission-case-sheet",
+            json={
+                "chief_complaint": "Fever",
+                "present_medical_history": "3 days",
+                "past_history": "Nil significant",
+                "provisional_diagnosis": "Viral fever",
+            },
+            headers=auth_headers,
+        )
+        assert cs.status_code == 200, cs.text
         r = client.post(
             f"{API}/admissions/{_draft['admission_id']}/complete-admission",
             headers=auth_headers,

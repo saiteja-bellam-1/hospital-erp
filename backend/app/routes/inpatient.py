@@ -2380,6 +2380,28 @@ _CASE_SHEET_FIELDS = (
     "findings_at_admission",
 )
 
+# Case-sheet fields that must be filled before a wizard draft can be completed.
+_CASE_SHEET_REQUIRED_FIELDS = (
+    ("chief_complaint", "Chief Complaints"),
+    ("present_medical_history", "History of Present Illness"),
+    ("past_history", "Past History / Previous Illness"),
+    ("provisional_diagnosis", "Provisional Diagnosis"),
+)
+
+# Reception (admit_patients) can start the case sheet; doctors / nurses can fill it
+# in and finish the admission after reception hands the draft off.
+_CASE_SHEET_EDIT_PERMISSIONS = (
+    "admit_patients", "write_discharge_summary", "manage_nursing_notes",
+)
+
+
+def _missing_case_sheet_fields(summary: Optional[AdmissionDischargeSummary]) -> list:
+    """Labels of required case-sheet fields that are blank."""
+    return [
+        label for key, label in _CASE_SHEET_REQUIRED_FIELDS
+        if not (getattr(summary, key, None) or "").strip()
+    ]
+
 
 def _case_sheet_response(
     admission: Admission,
@@ -2409,7 +2431,9 @@ def _case_sheet_response(
 @router.get("/admissions/{admission_id}/admission-case-sheet", response_model=AdmissionCaseSheetResponse)
 def get_admission_case_sheet(
     admission_id: int,
-    current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "admit_patients")),
+    current_user: User = Depends(require_feature_permission_any(
+        Modules.INPATIENT, *_CASE_SHEET_EDIT_PERMISSIONS,
+    )),
     db: Session = Depends(get_db),
 ):
     """Return clinical case-sheet fields for the admit wizard (or empty defaults)."""
@@ -2426,13 +2450,16 @@ def get_admission_case_sheet(
 def upsert_admission_case_sheet(
     admission_id: int,
     data: AdmissionCaseSheetUpsert,
-    current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "admit_patients")),
+    current_user: User = Depends(require_feature_permission_any(
+        Modules.INPATIENT, *_CASE_SHEET_EDIT_PERMISSIONS,
+    )),
     db: Session = Depends(get_db),
 ):
     """Save Complaints & History at admit time onto AdmissionDischargeSummary.
 
     Allowed while admission is still draft (post-activate) or already admitted.
-    Uses admit_patients so reception staff can fill the case sheet.
+    Reception (admit_patients) can fill it in the wizard; doctors and nurses
+    can fill it after reception hands off the draft.
     """
     admission = _scoped_admission_query(db, current_user).filter(Admission.id == admission_id).first()
     if not admission:
@@ -2587,15 +2614,30 @@ def get_admission_case_sheet_pdf(
 @router.post("/admissions/{admission_id}/complete-admission", response_model=AdmissionResponse)
 def complete_admission_draft(
     admission_id: int,
-    current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "admit_patients")),
+    current_user: User = Depends(require_feature_permission_any(
+        Modules.INPATIENT, *_CASE_SHEET_EDIT_PERMISSIONS,
+    )),
     db: Session = Depends(get_db),
 ):
-    """Wizard final step — after admission/consent forms signed, promote draft to admitted."""
+    """Wizard final step — after admission/consent forms signed, promote draft to admitted.
+
+    Requires the case sheet's clinical fields (see _CASE_SHEET_REQUIRED_FIELDS).
+    """
     admission = _scoped_admission_query(db, current_user).filter(Admission.id == admission_id).first()
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
     if admission.status != "draft":
         raise HTTPException(status_code=400, detail="Only draft admissions can be completed")
+
+    summary = db.query(AdmissionDischargeSummary).filter(
+        AdmissionDischargeSummary.admission_id == admission_id,
+    ).first()
+    missing = _missing_case_sheet_fields(summary)
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail="Case sheet incomplete — a doctor or nurse must fill: " + ", ".join(missing),
+        )
 
     admission.status = "admitted"
     db.commit()
@@ -3520,9 +3562,10 @@ def list_code_blue(
     """Recent code-blue / RRT events. Default window: last 30 days."""
     from datetime import timedelta as _td
     cutoff = _now() - _td(days=days)
-    rows = db.query(CodeBlueEvent).filter(
-        CodeBlueEvent.event_datetime >= cutoff
-    ).order_by(CodeBlueEvent.event_datetime.desc()).all()
+    q = db.query(CodeBlueEvent).filter(CodeBlueEvent.event_datetime >= cutoff)
+    if getattr(current_user, "hospital_id", None) is not None:
+        q = q.filter(CodeBlueEvent.hospital_id == current_user.hospital_id)
+    rows = q.order_by(CodeBlueEvent.event_datetime.desc()).all()
     return [_code_blue_to_response(r, db) for r in rows]
 
 
@@ -3536,7 +3579,10 @@ def code_blue_monthly_stats(
     and outcome, mean response time. Window: last `days` days."""
     from datetime import timedelta as _td
     cutoff = _now() - _td(days=days)
-    rows = db.query(CodeBlueEvent).filter(CodeBlueEvent.event_datetime >= cutoff).all()
+    q = db.query(CodeBlueEvent).filter(CodeBlueEvent.event_datetime >= cutoff)
+    if getattr(current_user, "hospital_id", None) is not None:
+        q = q.filter(CodeBlueEvent.hospital_id == current_user.hospital_id)
+    rows = q.all()
     by_type = {}
     by_outcome = {}
     response_times = []
@@ -5426,19 +5472,27 @@ def _unbilled_room_segments(segments, billed_amount):
     return out
 
 
-def _compute_admission_charges(db: Session, admission: Admission, unbilled_only: bool = False, apply_package: bool = True) -> dict:
+def _compute_admission_charges(
+    db: Session, admission: Admission, unbilled_only: bool = False, apply_package: bool = True,
+    end_at: Optional[datetime] = None,
+) -> dict:
     """Compute the full breakdown of charges for an admission.
 
     When `unbilled_only=True`, returns only items not yet attached to a bill —
     used for interim billing and the `unbilled_only=true` preview. Room charge
     accounts for what was already billed on previous bills (so interim bills
     don't double-bill the room).
+
+    `end_at` caps the stay end (room days) — used when an admin correction
+    re-prices the room lines of an interim bill issued at that moment.
     """
     room = db.query(RoomManagement).filter(RoomManagement.id == admission.room_id).first()
     admit_dt = _as_naive(admission.admission_date)
     end_date = _now()
     if admission.status == "discharged" and admission.discharge:
         end_date = _as_naive(admission.discharge.discharge_date) or end_date
+    if end_at is not None:
+        end_date = min(end_date, _as_naive(end_at))
     stay_days = max((end_date - admit_dt).days, 1) if admit_dt else 1
     # `room_charge_per_day` is reported as the *current* room rate for display.
     # The actual bill total is computed by summing rate-snapshotted segments.
@@ -5477,6 +5531,8 @@ def _compute_admission_charges(db: Session, admission: Admission, unbilled_only:
             from datetime import timedelta as _td
             cur = loa.start_datetime.date() + _td(days=1)
             while cur < loa_end.date():
+                if end_at is not None and cur >= end_date.date():
+                    break
                 loa_days_skipped += 1
                 day_dt = datetime.combine(cur, datetime.min.time(), tzinfo=loa.start_datetime.tzinfo)
                 fallback = (admission.initial_room_charge_per_day
@@ -6343,141 +6399,111 @@ def cancel_admission_bill(
     }
 
 
-def _create_admission_bill_record(
-    db: Session, admission: Admission, hospital, current_user: User,
-    breakdown: dict, discount_value: float, discount_type: str, tax_percentage: float,
-    bill_subtype: str,
-    items_override: Optional[List[BillItemOverride]] = None,
-) -> Bill:
-    """Transactional wrapper around _create_admission_bill_record_inner that
-    rolls back on any failure so partial Bill+BillItems writes never leak.
-
-    Also retries on ``IntegrityError`` so concurrent finalize calls that race on
-    the ``BILL-ADM-{date}-{seq}`` MAX(seq)+1 read don't 500 — the loser simply
-    re-reads and increments."""
-    from sqlalchemy.exc import IntegrityError
-    last_exc = None
-    for _attempt in range(5):
-        try:
-            return _create_admission_bill_record_inner(
-                db, admission, hospital, current_user, breakdown,
-                discount_value, discount_type, tax_percentage, bill_subtype,
-                items_override=items_override,
-            )
-        except IntegrityError as e:
-            db.rollback()
-            last_exc = e
-            continue
-        except Exception:
-            db.rollback()
-            raise
-    # Exhausted retries — re-raise the last collision
-    if last_exc is not None:
-        raise last_exc
+# source_ref_type values stamped on admission-bill lines (with source_ref_id)
+# so admin overrides find the exact line for a source record. Pharmacy and
+# canteen lines keep their per-item pointers (prescription_item /
+# pharmacy_sale_item / canteen_order_item).
+BILL_SRC_ROOM = "room"              # source_ref_id = admission id
+BILL_SRC_VISIT = "visit"            # PatientVisit.id
+BILL_SRC_OT = "ot"                  # OTSchedule.id
+BILL_SRC_ANCILLARY = "ancillary"    # AdmissionAncillaryCharge.id
+BILL_SRC_LAB_ORDER = "lab_order"    # PatientLabOrder.id
+BILL_SRC_FOOD_ORDER = "food_order"  # FoodOrder.id
+BILL_SRC_PACKAGE = "package"        # AdmissionPackage.id
+BILL_SRC_PRESCRIPTION = "prescription"      # Prescription.id (reviewed-lines path)
+BILL_SRC_PHARMACY_SALE = "pharmacy_sale"    # PharmacySale.id (reviewed-lines path)
+BILL_SRC_CANTEEN_ORDER = "canteen_order"    # CanteenOrder.id (reviewed-lines path)
 
 
-def _create_admission_bill_record_inner(
-    db: Session, admission: Admission, hospital, current_user: User,
-    breakdown: dict, discount_value: float, discount_type: str, tax_percentage: float,
-    bill_subtype: str,
-    items_override: Optional[List[BillItemOverride]] = None,
-) -> Bill:
-    """Persist a Bill + BillItems and tag source records with bill_id.
-    `breakdown` is the dict returned by _compute_admission_charges(... unbilled_only=True).
-    When `items_override` is provided, the bill lines come from there (operator
-    has reviewed/edited them). Source records still get their bill_id stamped
-    from `breakdown` so they're not re-billed on a subsequent interim/final."""
-    if items_override is not None:
-        subtotal = round(sum(float(i.total_price or 0) for i in items_override), 2)
-    else:
-        subtotal = breakdown["subtotal"]
-    discount_amount = 0.0
-    if discount_value and discount_value > 0:
-        if discount_type == "percentage":
-            # Clamp percentage to [0, 100] so we never go below zero.
-            pct = min(max(float(discount_value), 0.0), 100.0)
-            discount_amount = round(subtotal * pct / 100, 2)
-        else:
-            discount_amount = min(discount_value, subtotal)
-    # Never let discount exceed subtotal (guards against operator-supplied
-    # percentage > 100 or flat > subtotal slipping through).
-    discount_amount = min(max(discount_amount, 0.0), subtotal)
-    after_discount = max(subtotal - discount_amount, 0.0)
-    tax_amount = 0.0
-    if tax_percentage and tax_percentage > 0:
-        tax_pct = min(max(float(tax_percentage), 0.0), 100.0)
-        tax_amount = round(after_discount * tax_pct / 100, 2)
-    grand_total = round(after_discount + tax_amount, 2)
-    if bill_subtype == "final":
-        payer_share, payer_status, payer_ref = _qualified_payer_share(admission, grand_total)
-    else:
-        payer_share, payer_status, payer_ref = 0.0, None, None
+def _room_bill_line_specs(breakdown: dict) -> list:
+    """Room-charge bill lines for a breakdown from _compute_admission_charges.
 
-    today = datetime.now().strftime("%Y%m%d")
-    prefix = f"BILL-ADM-{today}-"
-    last = db.query(Bill).filter(Bill.bill_number.like(f"{prefix}%")).order_by(Bill.id.desc()).first()
-    seq = (int(last.bill_number.split("-")[-1]) + 1) if last else 1
-    bill_number = f"{prefix}{seq:04d}"
-
-    bill = Bill(
-        bill_number=bill_number,
-        patient_id=admission.patient_id,
-        bill_type="admission",
-        bill_subtype=bill_subtype,
-        reference_id=admission.id,
-        subtotal=subtotal,
-        tax_amount=tax_amount,
-        discount_amount=discount_amount,
-        total_amount=grand_total,
-        status="pending",
-        created_by_id=current_user.id,
-        hospital_id=hospital.id,
-        payer_share_amount=payer_share if bill_subtype == "final" else None,
-        payer_approval_status=payer_status if bill_subtype == "final" else None,
-        payer_approval_ref=payer_ref if bill_subtype == "final" else None,
+    Package admissions get the package's per-segment upgrade / excess lines;
+    otherwise one line per not-yet-billed stay segment. Returns dicts with
+    item_name / quantity / unit_price / total_price. Shared by the bill writer
+    and the admin room re-pricing so both produce identical lines."""
+    out = []
+    pkg = breakdown.get("_package")
+    included = set(pkg["included_services"]) if pkg else set()
+    room = breakdown.get("_room")
+    # Prefer package room_lines (upgrade + excess). Also treat positive
+    # included_stay_days as room coverage even when "room" wasn't ticked.
+    pkg_room_lines = (pkg or {}).get("room_lines") or []
+    room_in_pkg = bool(pkg) and (
+        _PKG_CAT_ROOM in included
+        or int((pkg or {}).get("included_stay_days") or 0) > 0
+        or bool(pkg_room_lines)
     )
-    db.add(bill)
-    db.flush()
-
-    # Override path: persist exactly what the operator submitted, then stamp
-    # all source records from the breakdown so they don't reappear on a future
-    # bill. Even items the operator removed/zeroed are stamped — the bill is
-    # the operator's final say on what's billable for this admission slice.
-    if items_override is not None:
-        for it in items_override:
-            db.add(BillItem(
-                bill_id=bill.id,
-                item_type=it.item_type,
-                item_name=it.item_name,
-                quantity=float(it.quantity or 1),
-                unit_price=float(it.unit_price or 0),
-                total_price=float(it.total_price or 0),
+    if room_in_pkg:
+        # Package covers room — emit per-segment upgrade/excess lines only.
+        for line in pkg_room_lines:
+            if (line.get("total") or 0) <= 0:
+                continue
+            out.append(dict(
+                item_name=line["label"],
+                quantity=int(line.get("days") or 1),
+                unit_price=float(line.get("rate") or 0),
+                total_price=float(line.get("total") or 0),
             ))
-        for v in breakdown["_visits"]:
-            v.billed = True
-            v.bill_id = bill.id
-        for ot in breakdown["_ot"]:
-            ot.billed = True
-            ot.bill_id = bill.id
-        for c in breakdown["_ancillary"]:
-            c.billed = True
-            c.bill_id = bill.id
-        for rx in breakdown["_pharmacy_rxs"]:
-            rx.inpatient_bill_id = bill.id
-        for sale in breakdown.get("_pharmacy_pos_sales", []):
-            sale.inpatient_bill_id = bill.id
-        for lo in breakdown["_lab_orders"]:
-            lo.inpatient_bill_id = bill.id
-        for f in breakdown.get("_food_orders", []):
-            f.billed = True
-            f.bill_id = bill.id
-        for co in breakdown.get("_canteen_orders", []):
-            co.billed = True
-            co.bill_id = bill.id
-        db.commit()
-        db.refresh(bill)
-        return bill
+    elif breakdown["room_total"] > 0 and room:
+        room_info = breakdown.get("room") or {}
+        segments = _unbilled_room_segments(
+            room_info.get("rate_segments") or [],
+            room_info.get("billed_so_far") or 0,
+        )
+        if segments:
+            for seg in segments:
+                days = seg.get("days") or 0
+                day_label = int(days) if float(days).is_integer() else days
+                out.append(dict(
+                    item_name=f"Room {seg.get('room_number') or room.room_number} ({seg.get('room_type') or room.room_type}) - {day_label} days",
+                    quantity=float(days) if days else 1,
+                    unit_price=float(seg.get("rate") or 0),
+                    total_price=float(seg.get("total") or 0),
+                ))
+        else:
+            days_in_this_bill = round(breakdown["room_total"] / breakdown["_room_charge_per_day"], 2) if breakdown["_room_charge_per_day"] else 0
+            out.append(dict(
+                item_name=f"Room {room.room_number} ({room.room_type}) - {days_in_this_bill} days",
+                quantity=int(days_in_this_bill) if float(days_in_this_bill).is_integer() else 1,
+                unit_price=breakdown["_room_charge_per_day"],
+                total_price=breakdown["room_total"],
+            ))
+    return out
 
+
+_OVERRIDE_SOURCE_MAP = {
+    "visit": BILL_SRC_VISIT,
+    "ot": BILL_SRC_OT,
+    "ancillary": BILL_SRC_ANCILLARY,
+    "lab_order": BILL_SRC_LAB_ORDER,
+    "food": BILL_SRC_FOOD_ORDER,
+    "pharmacy_rx": BILL_SRC_PRESCRIPTION,
+    "pharmacy_pos": BILL_SRC_PHARMACY_SALE,
+    "canteen": BILL_SRC_CANTEEN_ORDER,
+}
+
+
+def _override_line_source(admission: Admission, breakdown: dict, it) -> tuple:
+    """(source_ref_type, source_ref_id) for an operator-reviewed bill line."""
+    src = getattr(it, "source", None)
+    if src == "room":
+        return BILL_SRC_ROOM, admission.id
+    if src == "package":
+        pkg = breakdown.get("_package") or {}
+        return BILL_SRC_PACKAGE, pkg.get("_assignment_id")
+    mapped = _OVERRIDE_SOURCE_MAP.get(src or "")
+    if mapped and getattr(it, "source_id", None):
+        return mapped, int(it.source_id)
+    return None, None
+
+
+def _emit_breakdown_bill_lines(
+    db: Session, bill: Bill, admission: Admission, breakdown: dict, include_room: bool = True,
+) -> None:
+    """Write BillItems for a breakdown (package fee, room, visits, OT,
+    ancillary, pharmacy, lab, food, canteen) and stamp each source record with
+    the bill. Every line carries source_ref_type / source_ref_id. Does not commit."""
     pkg = breakdown.get("_package")
     included = set(pkg["included_services"]) if pkg else set()
     # Resolve package coverage boundary (admission_date + included_stay_days)
@@ -6502,57 +6528,18 @@ def _create_admission_bill_record_inner(
             quantity=1,
             unit_price=float(pkg["agreed_price"]),
             total_price=float(pkg["agreed_price"]),
+            source_ref_type=BILL_SRC_PACKAGE,
+            source_ref_id=pkg.get("_assignment_id"),
         ))
 
-    room = breakdown["_room"]
-    # Prefer package room_lines (upgrade + excess). Also treat positive
-    # included_stay_days as room coverage even when "room" wasn't ticked.
-    pkg_room_lines = (pkg or {}).get("room_lines") or []
-    room_in_pkg = bool(pkg) and (
-        _PKG_CAT_ROOM in included
-        or int((pkg or {}).get("included_stay_days") or 0) > 0
-        or bool(pkg_room_lines)
-    )
-    if room_in_pkg:
-        # Package covers room — emit per-segment upgrade/excess lines only.
-        for line in pkg_room_lines:
-            if (line.get("total") or 0) <= 0:
-                continue
+    if include_room:
+        for spec in _room_bill_line_specs(breakdown):
             db.add(BillItem(
                 bill_id=bill.id,
                 item_type="room_charge",
-                item_name=line["label"],
-                quantity=int(line.get("days") or 1),
-                unit_price=float(line.get("rate") or 0),
-                total_price=float(line.get("total") or 0),
-            ))
-    elif breakdown["room_total"] > 0 and room:
-        room_info = breakdown.get("room") or {}
-        segments = _unbilled_room_segments(
-            room_info.get("rate_segments") or [],
-            room_info.get("billed_so_far") or 0,
-        )
-        if segments:
-            for seg in segments:
-                days = seg.get("days") or 0
-                day_label = int(days) if float(days).is_integer() else days
-                db.add(BillItem(
-                    bill_id=bill.id,
-                    item_type="room_charge",
-                    item_name=f"Room {seg.get('room_number') or room.room_number} ({seg.get('room_type') or room.room_type}) - {day_label} days",
-                    quantity=float(days) if days else 1,
-                    unit_price=float(seg.get("rate") or 0),
-                    total_price=float(seg.get("total") or 0),
-                ))
-        else:
-            days_in_this_bill = round(breakdown["room_total"] / breakdown["_room_charge_per_day"], 2) if breakdown["_room_charge_per_day"] else 0
-            db.add(BillItem(
-                bill_id=bill.id,
-                item_type="room_charge",
-                item_name=f"Room {room.room_number} ({room.room_type}) - {days_in_this_bill} days",
-                quantity=int(days_in_this_bill) if float(days_in_this_bill).is_integer() else 1,
-                unit_price=breakdown["_room_charge_per_day"],
-                total_price=breakdown["room_total"],
+                source_ref_type=BILL_SRC_ROOM,
+                source_ref_id=admission.id,
+                **spec,
             ))
 
     for v in breakdown["_visits"]:
@@ -6575,6 +6562,8 @@ def _create_admission_bill_record_inner(
                     quantity=1,
                     unit_price=billable_amt,
                     total_price=billable_amt,
+                    source_ref_type=BILL_SRC_VISIT,
+                    source_ref_id=v.id,
                 ))
         v.billed = True
         v.bill_id = bill.id
@@ -6595,6 +6584,8 @@ def _create_admission_bill_record_inner(
                 quantity=1,
                 unit_price=ot.total_charges,
                 total_price=ot.total_charges,
+                source_ref_type=BILL_SRC_OT,
+                source_ref_id=ot.id,
             ))
         ot.billed = True
         ot.bill_id = bill.id
@@ -6615,6 +6606,8 @@ def _create_admission_bill_record_inner(
                 quantity=float(c.quantity or 1),
                 unit_price=float(c.unit_price or 0),
                 total_price=float(c.total_amount or 0),
+                source_ref_type=BILL_SRC_ANCILLARY,
+                source_ref_id=c.id,
             ))
         c.billed = True
         c.bill_id = bill.id
@@ -6723,6 +6716,8 @@ def _create_admission_bill_record_inner(
                 quantity=1,
                 unit_price=float(lo.amount or 0),
                 total_price=float(lo.amount or 0),
+                source_ref_type=BILL_SRC_LAB_ORDER,
+                source_ref_id=lo.id,
             ))
         lo.inpatient_bill_id = bill.id
 
@@ -6734,6 +6729,8 @@ def _create_admission_bill_record_inner(
             quantity=1,
             unit_price=float(f.price or 0),
             total_price=float(f.price or 0),
+            source_ref_type=BILL_SRC_FOOD_ORDER,
+            source_ref_id=f.id,
         ))
         f.billed = True
         f.bill_id = bill.id
@@ -6763,6 +6760,147 @@ def _create_admission_bill_record_inner(
             ))
         co.billed = True
         co.bill_id = bill.id
+
+
+def _create_admission_bill_record(
+    db: Session, admission: Admission, hospital, current_user: User,
+    breakdown: dict, discount_value: float, discount_type: str, tax_percentage: float,
+    bill_subtype: str,
+    items_override: Optional[List[BillItemOverride]] = None,
+) -> Bill:
+    """Transactional wrapper around _create_admission_bill_record_inner that
+    rolls back on any failure so partial Bill+BillItems writes never leak.
+
+    Also retries on ``IntegrityError`` so concurrent finalize calls that race on
+    the ``BILL-ADM-{date}-{seq}`` MAX(seq)+1 read don't 500 — the loser simply
+    re-reads and increments."""
+    from sqlalchemy.exc import IntegrityError
+    last_exc = None
+    for _attempt in range(5):
+        try:
+            return _create_admission_bill_record_inner(
+                db, admission, hospital, current_user, breakdown,
+                discount_value, discount_type, tax_percentage, bill_subtype,
+                items_override=items_override,
+            )
+        except IntegrityError as e:
+            db.rollback()
+            last_exc = e
+            continue
+        except Exception:
+            db.rollback()
+            raise
+    # Exhausted retries — re-raise the last collision
+    if last_exc is not None:
+        raise last_exc
+
+
+def _create_admission_bill_record_inner(
+    db: Session, admission: Admission, hospital, current_user: User,
+    breakdown: dict, discount_value: float, discount_type: str, tax_percentage: float,
+    bill_subtype: str,
+    items_override: Optional[List[BillItemOverride]] = None,
+) -> Bill:
+    """Persist a Bill + BillItems and tag source records with bill_id.
+    `breakdown` is the dict returned by _compute_admission_charges(... unbilled_only=True).
+    When `items_override` is provided, the bill lines come from there (operator
+    has reviewed/edited them). Source records still get their bill_id stamped
+    from `breakdown` so they're not re-billed on a subsequent interim/final."""
+    if items_override is not None:
+        subtotal = round(sum(float(i.total_price or 0) for i in items_override), 2)
+    else:
+        subtotal = breakdown["subtotal"]
+    discount_amount = 0.0
+    if discount_value and discount_value > 0:
+        if discount_type == "percentage":
+            # Clamp percentage to [0, 100] so we never go below zero.
+            pct = min(max(float(discount_value), 0.0), 100.0)
+            discount_amount = round(subtotal * pct / 100, 2)
+        else:
+            discount_amount = min(discount_value, subtotal)
+    # Never let discount exceed subtotal (guards against operator-supplied
+    # percentage > 100 or flat > subtotal slipping through).
+    discount_amount = min(max(discount_amount, 0.0), subtotal)
+    after_discount = max(subtotal - discount_amount, 0.0)
+    tax_amount = 0.0
+    if tax_percentage and tax_percentage > 0:
+        tax_pct = min(max(float(tax_percentage), 0.0), 100.0)
+        tax_amount = round(after_discount * tax_pct / 100, 2)
+    grand_total = round(after_discount + tax_amount, 2)
+    if bill_subtype == "final":
+        payer_share, payer_status, payer_ref = _qualified_payer_share(admission, grand_total)
+    else:
+        payer_share, payer_status, payer_ref = 0.0, None, None
+
+    today = datetime.now().strftime("%Y%m%d")
+    prefix = f"BILL-ADM-{today}-"
+    last = db.query(Bill).filter(Bill.bill_number.like(f"{prefix}%")).order_by(Bill.id.desc()).first()
+    seq = (int(last.bill_number.split("-")[-1]) + 1) if last else 1
+    bill_number = f"{prefix}{seq:04d}"
+
+    bill = Bill(
+        bill_number=bill_number,
+        patient_id=admission.patient_id,
+        bill_type="admission",
+        bill_subtype=bill_subtype,
+        reference_id=admission.id,
+        subtotal=subtotal,
+        tax_amount=tax_amount,
+        discount_amount=discount_amount,
+        total_amount=grand_total,
+        status="pending",
+        created_by_id=current_user.id,
+        hospital_id=hospital.id,
+        payer_share_amount=payer_share if bill_subtype == "final" else None,
+        payer_approval_status=payer_status if bill_subtype == "final" else None,
+        payer_approval_ref=payer_ref if bill_subtype == "final" else None,
+    )
+    db.add(bill)
+    db.flush()
+
+    # Override path: persist exactly what the operator submitted, then stamp
+    # all source records from the breakdown so they don't reappear on a future
+    # bill. Even items the operator removed/zeroed are stamped — the bill is
+    # the operator's final say on what's billable for this admission slice.
+    if items_override is not None:
+        for it in items_override:
+            src_type, src_id = _override_line_source(admission, breakdown, it)
+            db.add(BillItem(
+                bill_id=bill.id,
+                item_type=it.item_type,
+                item_name=it.item_name,
+                quantity=float(it.quantity or 1),
+                unit_price=float(it.unit_price or 0),
+                total_price=float(it.total_price or 0),
+                source_ref_type=src_type,
+                source_ref_id=src_id,
+            ))
+        for v in breakdown["_visits"]:
+            v.billed = True
+            v.bill_id = bill.id
+        for ot in breakdown["_ot"]:
+            ot.billed = True
+            ot.bill_id = bill.id
+        for c in breakdown["_ancillary"]:
+            c.billed = True
+            c.bill_id = bill.id
+        for rx in breakdown["_pharmacy_rxs"]:
+            rx.inpatient_bill_id = bill.id
+        for sale in breakdown.get("_pharmacy_pos_sales", []):
+            sale.inpatient_bill_id = bill.id
+        for lo in breakdown["_lab_orders"]:
+            lo.inpatient_bill_id = bill.id
+        for f in breakdown.get("_food_orders", []):
+            f.billed = True
+            f.bill_id = bill.id
+        for co in breakdown.get("_canteen_orders", []):
+            co.billed = True
+            co.bill_id = bill.id
+        db.commit()
+        db.refresh(bill)
+        return bill
+
+    _emit_breakdown_bill_lines(db, bill, admission, breakdown)
 
     if bill_subtype == "final" and payer_share > 0.01:
         from app.services.insurance_receivables import open_for_final_bill
@@ -15028,21 +15166,25 @@ def _body_release_to_response(rec: BodyReleaseRecord) -> dict:
     return {c.name: getattr(rec, c.name) for c in rec.__table__.columns}
 
 
+def _default_body_release(admission: Admission) -> BodyReleaseRecord:
+    """Unsaved record pre-filled from the admission / death discharge."""
+    if not admission.discharge or admission.discharge.discharge_type != "death":
+        raise HTTPException(status_code=400, detail="Not a mortality discharge — body release does not apply")
+    # MLC ⇒ NOC required and PM typically required.
+    return BodyReleaseRecord(
+        admission_id=admission.id,
+        discharge_id=admission.discharge.id,
+        body_in_mortuary_at=admission.discharge.discharge_date or datetime.now(),
+        post_mortem_required=bool(admission.is_mlc),
+        police_noc_required=bool(admission.is_mlc),
+    )
+
+
 def _get_or_create_body_release(db: Session, admission: Admission) -> BodyReleaseRecord:
     rec = db.query(BodyReleaseRecord).filter(BodyReleaseRecord.admission_id == admission.id).first()
     if rec:
         return rec
-    if not admission.discharge or admission.discharge.discharge_type != "death":
-        raise HTTPException(status_code=400, detail="Not a mortality discharge — body release does not apply")
-    # Pre-fill defaults from admission/discharge: MLC ⇒ NOC required and PM typically required.
-    pm_required = bool(admission.is_mlc)
-    rec = BodyReleaseRecord(
-        admission_id=admission.id,
-        discharge_id=admission.discharge.id,
-        body_in_mortuary_at=admission.discharge.discharge_date or datetime.now(),
-        post_mortem_required=pm_required,
-        police_noc_required=bool(admission.is_mlc),
-    )
+    rec = _default_body_release(admission)
     db.add(rec)
     db.flush()
     return rec
@@ -15054,14 +15196,15 @@ def get_body_release(
     current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "view_mortality")),
     db: Session = Depends(get_db),
 ):
-    admission = db.query(Admission).options(joinedload(Admission.discharge)).filter(
-        Admission.id == admission_id
-    ).first()
+    admission = _scoped_admission_query(db, current_user).options(
+        joinedload(Admission.discharge)
+    ).filter(Admission.id == admission_id).first()
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
-    rec = _get_or_create_body_release(db, admission)
-    db.commit()
-    return _body_release_to_response(rec)
+    # Reading must not write: return the saved record, or unsaved defaults
+    # (id = null) until someone records body-release details via PUT.
+    rec = db.query(BodyReleaseRecord).filter(BodyReleaseRecord.admission_id == admission.id).first()
+    return _body_release_to_response(rec or _default_body_release(admission))
 
 
 @router.put("/admissions/{admission_id}/body-release")
@@ -15071,7 +15214,7 @@ def update_body_release(
     current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "record_mortality")),
     db: Session = Depends(get_db),
 ):
-    admission = db.query(Admission).options(joinedload(Admission.discharge)).filter(
+    admission = _scoped_admission_query(db, current_user).options(joinedload(Admission.discharge)).filter(
         Admission.id == admission_id
     ).first()
     if not admission:
@@ -15104,7 +15247,7 @@ def release_body(
     current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "record_mortality")),
     db: Session = Depends(get_db),
 ):
-    admission = db.query(Admission).options(joinedload(Admission.discharge)).filter(
+    admission = _scoped_admission_query(db, current_user).options(joinedload(Admission.discharge)).filter(
         Admission.id == admission_id
     ).first()
     if not admission:
@@ -15163,14 +15306,14 @@ def get_body_release_pdf(
     current_user: User = Depends(require_feature_permission(Modules.INPATIENT, "view_mortality")),
     db: Session = Depends(get_db),
 ):
-    admission = db.query(Admission).options(joinedload(Admission.discharge)).filter(
+    admission = _scoped_admission_query(db, current_user).options(joinedload(Admission.discharge)).filter(
         Admission.id == admission_id
     ).first()
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
     rec = db.query(BodyReleaseRecord).filter(BodyReleaseRecord.admission_id == admission_id).first()
     if not rec:
-        raise HTTPException(status_code=404, detail="No body release record")
+        rec = _default_body_release(admission)  # print the pre-filled defaults, unsaved
     patient = db.query(Patient).filter(Patient.id == admission.patient_id).first()
     doctor = db.query(User).filter(User.id == admission.admitting_doctor_id).first()
     hospital = _get_hospital(db, current_user)

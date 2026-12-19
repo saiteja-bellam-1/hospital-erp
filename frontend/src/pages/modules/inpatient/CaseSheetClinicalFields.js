@@ -38,9 +38,25 @@ const DEFAULT_LABELS = {
   findings_at_admission: 'Key Findings at Admission',
 };
 
-const Section = ({ title, children }) => (
+/** Fields that must be filled before an admission can be completed (admit wizard). */
+export const CASE_SHEET_REQUIRED_KEYS = [
+  'chief_complaint',
+  'present_medical_history',
+  'past_history',
+  'provisional_diagnosis',
+];
+
+/** Labels of required fields that are blank in `values`. */
+export const missingCaseSheetFields = (values = {}) => CASE_SHEET_REQUIRED_KEYS
+  .filter((key) => !(values[key] || '').trim())
+  .map((key) => DEFAULT_LABELS[key]);
+
+const Section = ({ title, required = false, children }) => (
   <div className="space-y-2">
-    <h4 className="text-sm font-semibold text-gray-800 border-b pb-1">{title}</h4>
+    <h4 className="text-sm font-semibold text-gray-800 border-b pb-1">
+      {title}
+      {required && <span className="text-red-600 ml-0.5">*</span>}
+    </h4>
     {children}
   </div>
 );
@@ -64,15 +80,18 @@ const CaseSheetClinicalFields = ({
   physicalExamPlaceholder = 'Systemic examination notes',
   /** Rendered after provisional diagnosis (e.g. primary diagnosis in discharge editor). */
   afterProvisional = null,
+  /** Mark CASE_SHEET_REQUIRED_KEYS with a red asterisk. */
+  markRequired = false,
 }) => {
   const isVisible = (key) => (visible ? !!visible[key] : true);
+  const isRequired = (key) => markRequired && CASE_SHEET_REQUIRED_KEYS.includes(key);
   const label = (key) => labels[key] || DEFAULT_LABELS[key] || key;
   const setField = (key, value) => onChange?.({ [key]: value });
 
   return (
     <div className="space-y-4">
       {isVisible('chief_complaint') && (
-        <Section title={label('chief_complaint')}>
+        <Section title={label('chief_complaint')} required={isRequired('chief_complaint')}>
           <Textarea
             rows={2}
             disabled={disabled}
@@ -84,7 +103,7 @@ const CaseSheetClinicalFields = ({
       )}
 
       {isVisible('present_medical_history') && (
-        <Section title={label('present_medical_history')}>
+        <Section title={label('present_medical_history')} required={isRequired('present_medical_history')}>
           <Textarea
             rows={2}
             disabled={disabled}
@@ -102,7 +121,7 @@ const CaseSheetClinicalFields = ({
       ) : null}
 
       {isVisible('provisional_diagnosis') && (
-        <Section title={label('provisional_diagnosis')}>
+        <Section title={label('provisional_diagnosis')} required={isRequired('provisional_diagnosis')}>
           <Textarea
             rows={2}
             disabled={disabled}
@@ -115,7 +134,7 @@ const CaseSheetClinicalFields = ({
       {afterProvisional}
 
       {isVisible('past_history') && (
-        <Section title={label('past_history')}>
+        <Section title={label('past_history')} required={isRequired('past_history')}>
           <Textarea
             rows={2}
             disabled={disabled}

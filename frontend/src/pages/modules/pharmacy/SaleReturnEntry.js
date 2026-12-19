@@ -23,7 +23,7 @@ import {
   formatRatesHint,
   lineGrossBeforeDiscount,
   linePricingSource,
-  normalizeTabQtyToStrips,
+  tabEntryToStrips,
   pharmacyNoSpinInputClass,
   pricingSource,
   roundMoney,
@@ -219,7 +219,7 @@ export default function SaleReturnEntry() {
     const parsed = raw === '' ? 0 : parseFloat(raw);
     const tabs = Number.isNaN(parsed) ? 0 : parsed;
     const src = linePricingSource(ln);
-    updateLine(i, normalizeTabQtyToStrips(tabs, ln.qty_strips, src));
+    updateLine(i, tabEntryToStrips(tabs, ln.qty_strips, src));
   };
 
   const openBatchPick = async (i) => {

@@ -10,6 +10,7 @@ import { Loader2 } from 'lucide-react';
 import DischargePrintBar from './DischargePrintBar';
 import DischargeSummaryEditor from '../DischargeSummaryEditor';
 import { printPdfFromUrl } from '../../../../utils/printPdf';
+import AdmissionRecordsPanel from '../../../../components/inpatient/AdmissionRecordsPanel';
 
 const summaryIsReady = (status) => status === 'ready' || status === 'locked';
 
@@ -130,11 +131,12 @@ const DischargedAdmissionDetailDialog = ({
               </div>
 
               <Tabs defaultValue="overview" className="flex-1 min-h-0 flex flex-col">
-                <TabsList className="grid w-full grid-cols-4">
+                <TabsList className="grid w-full grid-cols-5">
                   <TabsTrigger value="overview">Overview</TabsTrigger>
                   <TabsTrigger value="summary">Summary</TabsTrigger>
                   <TabsTrigger value="visits">Visits ({visits.length})</TabsTrigger>
                   <TabsTrigger value="vitals">Vitals ({vitals.length})</TabsTrigger>
+                  <TabsTrigger value="records">Records</TabsTrigger>
                 </TabsList>
 
                 <TabsContent value="overview" className="mt-3 space-y-3 overflow-y-auto max-h-[50vh] text-sm">
@@ -214,6 +216,10 @@ const DischargedAdmissionDetailDialog = ({
                       </tbody>
                     </table>
                   )}
+                </TabsContent>
+
+                <TabsContent value="records" className="mt-3 overflow-y-auto max-h-[50vh]">
+                  <AdmissionRecordsPanel admission={admission} />
                 </TabsContent>
               </Tabs>
             </div>

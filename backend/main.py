@@ -259,14 +259,15 @@ async def startup_event():
     except Exception as e:
         print(f"Website note: {e}")
 
-    # WhatsApp sidecar: resume the linked session if the admin enabled it.
+    # WhatsApp: fail sends a previous run left queued, then (if enabled) start
+    # the status poller thread, which launches the sidecar in the background.
+    # No sidecar I/O here so startup never waits on node.
     try:
         from config.database import SessionLocal
         from app.services import whatsapp_service
         _db = SessionLocal()
         try:
-            if whatsapp_service.is_enabled(_db):
-                whatsapp_service.ensure_sidecar_running()
+            whatsapp_service.on_startup(_db)
         finally:
             _db.close()
     except Exception as e:
@@ -277,7 +278,7 @@ async def startup_event():
 async def _stop_whatsapp_sidecar():
     try:
         from app.services import whatsapp_service
-        whatsapp_service.stop_sidecar()
+        whatsapp_service.on_shutdown()
     except Exception:
         pass
 
@@ -569,6 +570,14 @@ app.include_router(whatsapp.router, prefix="/api/whatsapp", tags=["WhatsApp"])
 app.include_router(art.router, prefix="/api/art", tags=["Fertility ART"])
 app.include_router(catch_up.router, prefix="/api/admin/catch-up", tags=["Catch-up Bills"])
 app.include_router(outpatient_procedures.router, prefix="/api/outpatient", tags=["Outpatient Procedures"])
+from app.routes import admin_override_inpatient as _ao_inpatient  # noqa: E402
+from app.routes import admin_override_lab as _ao_lab  # noqa: E402
+from app.routes import admin_override_billing as _ao_billing  # noqa: E402
+app.include_router(_ao_inpatient.router, prefix="/api/admin-override/inpatient", tags=["Admin overrides"])
+from app.routes import admin_override_inpatient_finance as _ao_inpatient_fin  # noqa: E402
+app.include_router(_ao_inpatient_fin.router, prefix="/api/admin-override/inpatient", tags=["Admin overrides"])
+app.include_router(_ao_lab.router, prefix="/api/admin-override/lab", tags=["Admin overrides"])
+app.include_router(_ao_billing.router, prefix="/api/admin-override/billing", tags=["Admin overrides"])
 
 # Serve uploaded files
 _uploads_dir = get_uploads_dir()

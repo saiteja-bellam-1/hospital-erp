@@ -25,6 +25,7 @@ import useDischargeCheckout from './discharge/useDischargeCheckout';
 import ReviewFinalBillDialog from './discharge/ReviewFinalBillDialog';
 import { PAYMENT_METHODS, rupee } from './discharge/constants';
 import { SafetyGateOverride } from './discharge/ClinicalFormSections';
+import { useFinanceOverride, FinanceRowActions } from './AdminFinanceOverrides';
 
 const Stat = ({ label, value, tone }) => (
   <div>
@@ -50,6 +51,7 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
     updateClinical,
     goToStep, advanceStep, handleNext, handleBack, printBill, downloadBill, printGatePass, printDischargeSummary, printAdmissionDetail, submitDeposit,
   } = checkout;
+  const { openOverride, overrideDialog } = useFinanceOverride({ onDone: () => checkout.fetchAll() });
 
   if (loading) {
     return (
@@ -303,10 +305,13 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
                   <div className="bg-gray-50 px-3 py-1.5 text-xs font-medium">Deposits ({deposits.length})</div>
                   <div className="max-h-32 overflow-y-auto text-xs">
                     {deposits.map(d => (
-                      <div key={d.id} className="flex justify-between px-3 py-1 border-t">
+                      <div key={d.id} className="flex justify-between items-center px-3 py-1 border-t">
                         <span>{d.deposit_number} · {d.payment_method}</span>
-                        <span className={d.deposit_type === 'refund' ? 'text-blue-700' : ''}>
-                          {d.deposit_type === 'refund' ? '-' : ''}{rupee(d.amount)}
+                        <span className="flex items-center gap-1">
+                          <span className={d.deposit_type === 'refund' ? 'text-blue-700' : ''}>
+                            {d.deposit_type === 'refund' ? '-' : ''}{rupee(d.amount)}
+                          </span>
+                          <FinanceRowActions kind="deposit" row={d} openOverride={openOverride} />
                         </span>
                       </div>
                     ))}
@@ -338,6 +343,7 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
                     <Button size="sm" variant="outline" className="h-7 text-xs" onClick={downloadBill}>
                       <Download className="h-3.5 w-3.5 mr-1" /> Download
                     </Button>
+                    <FinanceRowActions kind="bill" row={finalBill} openOverride={openOverride} />
                   </span>
                 </div>
               ) : (
@@ -532,6 +538,7 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
         doctorsList={doctorsList}
         onSaved={() => refreshSummary()}
       />
+      {overrideDialog}
     </FormNavContainer>
   );
 };

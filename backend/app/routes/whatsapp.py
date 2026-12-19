@@ -1,10 +1,12 @@
 """WhatsApp (via Web sidecar) — admin controls and staff-triggered sends."""
+import json
 from datetime import date, datetime, time, timedelta
 from typing import List, Optional
 
 from sqlalchemy import func
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -13,29 +15,16 @@ from app.models.user import User
 from app.models.whatsapp import WhatsAppMessageLog
 from app.services import whatsapp_service as wa
 from app.services.audit_service import log_action
-from app.utils.dependencies import get_current_user, require_hospital_admin_or_above
+from app.utils.dependencies import _user_has_any_role, get_current_user, require_hospital_admin_or_above
+from app.utils.auth import UserRoles
 from config.database import get_db
 
 router = APIRouter()
 
 MAX_FILE_BYTES = 15 * 1024 * 1024
+QUEUE_FULL_MSG = "WhatsApp queue is full, try again shortly"
 MAX_FILES = 5
 ALLOWED_MIME = {"application/pdf", "image/png", "image/jpeg"}
-
-
-def _record(db: Session, user: User, kind: str, status: str, attachments: int,
-            delivered: int, patient_ref: Optional[str], number: str, error: Optional[str] = None,
-            sent_via: Optional[str] = None) -> None:
-    """Persist one usage row. Never lets a logging problem break the send."""
-    try:
-        db.add(WhatsAppMessageLog(
-            kind=kind, status=status, attachments=attachments, delivered=delivered,
-            user_id=user.id, patient_ref=(patient_ref or None), phone_last4=number[-4:],
-            error=(error or None), sent_via=(sent_via or None),
-        ))
-        db.commit()
-    except Exception:
-        db.rollback()
 
 
 class SettingsUpdate(BaseModel):
@@ -48,7 +37,10 @@ class SettingsUpdate(BaseModel):
 def status(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Lightweight flag for the UI: show WhatsApp buttons only when enabled + linked."""
     enabled = wa.is_enabled(db)
+    # Served from the poller's in-memory snapshot: never a sidecar round trip.
     # Sending works while any linked number (primary or backup) is connected.
+    if enabled:
+        wa.start_poller()  # self-heal if the poller is not running; cheap no-op otherwise
     slots = wa.connected_slots() if enabled else []
     return {"enabled": enabled, "connected": bool(slots), "connected_slots": slots}
 
@@ -75,29 +67,40 @@ def update_settings(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     if body.enabled is True:
-        wa.ensure_sidecar_running()
+        wa.start_poller()      # starts the sidecar in the background
+        wa.request_refresh()
     elif body.enabled is False:
+        wa.stop_poller()
         wa.stop_sidecar()
+        wa._reset_status_cache()
     log_action(db, admin, "update_whatsapp_settings", "settings", "whatsapp", None,
                "WhatsApp settings updated", details={"enabled": body.enabled})
     return wa.get_settings(db)
 
 
 @router.get("/connection")
-def connection(admin: User = Depends(require_hospital_admin_or_above), db: Session = Depends(get_db)):
+def connection(watch: bool = False, admin: User = Depends(require_hospital_admin_or_above),
+               db: Session = Depends(get_db)):
     """Connection state + QR (data URL) for every linked-number slot.
 
     Top-level fields describe the primary; ``sessions`` has one entry per
     slot (primary, secondary) and ``slots`` gives the failover order.
+    Served from the status cache. ``watch=1`` (the settings page) makes the
+    poller refresh faster and keeps un-linked numbers showing a QR code.
     """
     if not wa.is_enabled(db):
         return {"state": "disabled", "slots": list(wa.SLOTS), "sessions": {}}
-    ok, msg = wa.ensure_sidecar_running()
+    wa.start_poller()
+    if watch:
+        wa.note_admin_watching()
+    ok, msg = wa.service_health()
     conn = wa.get_connection()
     if conn.get("state") == "stopped":
-        conn["state"] = "starting" if ok else "unavailable"
         if not ok:
+            conn["state"] = "unavailable"
             conn["message"] = msg
+        elif not conn.get("message"):
+            conn["state"] = "starting"
         for sess in conn["sessions"].values():
             sess["state"] = conn["state"]
     conn["slots"] = list(wa.SLOTS)
@@ -126,6 +129,9 @@ def diagnostics(lines: int = 80, admin: User = Depends(require_hospital_admin_or
         "sidecar": conn.get("service"),
         "sessions": sessions,
         "host": wa.service_diagnostics(),
+        "status_age_s": (round(wa.status_age(), 1) if wa.status_age() is not None else None),
+        "poller_running": wa.poller_running(),
+        "send_queue": wa.queue_size(),
         "log": wa.log_tail(max(1, min(lines, 500))),
     }
 
@@ -136,6 +142,7 @@ def restart_service(admin: User = Depends(require_hospital_admin_or_above), db: 
     if not wa.is_enabled(db):
         raise HTTPException(status_code=403, detail="Enable WhatsApp first")
     ok, msg = wa.restart_sidecar()
+    wa.request_refresh()
     log_action(db, admin, "whatsapp_service_restart", "settings", "whatsapp", None,
                f"WhatsApp service restarted ({msg})")
     if not ok:
@@ -154,6 +161,7 @@ def reconnect_slot(slot: str, reset_session: bool = False,
         result = wa.reconnect(slot, reset_session)
     except wa.WhatsAppError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    wa.request_refresh()
     if reset_session:
         label = wa.SLOT_LABELS.get(slot, slot)
         log_action(db, admin, "whatsapp_reset_session", "settings", "whatsapp", None,
@@ -176,9 +184,11 @@ def start_linking(slot: str, admin: User = Depends(require_hospital_admin_or_abo
         raise HTTPException(status_code=403, detail="Enable WhatsApp first")
     wa.ensure_sidecar_running()
     try:
-        return wa.start_slot(slot)
+        result = wa.start_slot(slot)
     except wa.WhatsAppError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    wa.request_refresh()
+    return result
 
 
 @router.post("/logout")
@@ -189,13 +199,14 @@ def logout(slot: str = wa.PRIMARY, admin: User = Depends(require_hospital_admin_
         wa.logout(slot)
     except wa.WhatsAppError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    wa.request_refresh()
     label = wa.SLOT_LABELS.get(slot, slot)
     log_action(db, admin, "whatsapp_unlink", "settings", "whatsapp", None, f"WhatsApp {label} number unlinked")
     return {"ok": True}
 
 
-@router.post("/send")
-async def send_message(
+@router.post("/send", status_code=202)
+def send_message(
     phone: str = Form(...),
     kind: str = Form("custom"),
     message: Optional[str] = Form(None),
@@ -206,6 +217,12 @@ async def send_message(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Validate and queue a message; a background worker sends it.
+
+    Returns 202 ``{ok, id, status: "queued"}`` right away. Poll
+    ``GET /api/whatsapp/messages/{id}`` for the outcome. A plain ``def`` so
+    nothing here ever blocks the event loop.
+    """
     if not wa.is_enabled(db):
         raise HTTPException(status_code=403, detail="WhatsApp messaging is disabled by the administrator")
     if kind not in wa.TEMPLATE_KINDS:
@@ -217,7 +234,6 @@ async def send_message(
 
     ctx = {}
     if context:
-        import json
         try:
             parsed = json.loads(context)
             ctx = parsed if isinstance(parsed, dict) else {}
@@ -239,7 +255,7 @@ async def send_message(
 
     attachments = []
     for f in files:
-        data = await f.read()
+        data = f.file.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise HTTPException(status_code=413, detail=f"{f.filename or 'Attachment'} is too large (15 MB max)")
         mimetype = f.content_type or "application/pdf"
@@ -249,37 +265,53 @@ async def send_message(
             raise HTTPException(status_code=422, detail=f"{f.filename or 'Attachment'} is not a valid PDF")
         attachments.append((data, f.filename or "document.pdf", mimetype))
 
-    # First attachment carries the text as its caption; the rest follow without one.
-    # Each part goes out through the primary number, failing over to the
-    # secondary; once a number works the remaining parts stick to it.
-    sent = 0
-    used: Optional[str] = None
-    used_slots: list = []
+    if wa.queue_full():
+        raise HTTPException(status_code=503, detail=QUEUE_FULL_MSG)
+    row = WhatsAppMessageLog(
+        kind=kind, status=wa.STATUS_QUEUED, attachments=len(attachments), delivered=0,
+        user_id=current_user.id, patient_ref=(patient_id or None), phone_last4=number[-4:],
+    )
+    db.add(row)
+    db.commit()
+    job = wa.SendJob(log_id=row.id, user_id=current_user.id, kind=kind, patient_ref=patient_id or None,
+                     number=number, text=text, attachments=attachments, bind=db.get_bind())
     try:
-        if not attachments:
-            used = wa.send_with_failover(number, text)
-            used_slots.append(used)
-        for idx, (data, filename, mimetype) in enumerate(attachments):
-            used = wa.send_with_failover(number, text if idx == 0 else "", data, filename, mimetype, prefer=used)
-            used_slots.append(used)
-            sent += 1
-    except wa.WhatsAppError as exc:
-        _record(db, current_user, kind, "failed", len(attachments), sent, patient_id, number, str(exc),
-                sent_via=",".join(dict.fromkeys(used_slots)) or None)
-        log_action(db, current_user, "whatsapp_send_failed", "whatsapp", kind, patient_id,
-                   f"WhatsApp {kind} failed after {sent}/{len(attachments)} attachments: {exc}")
-        detail = str(exc)
-        if sent:
-            detail = f"{detail} ({sent} of {len(attachments)} attachments were already delivered)"
-        raise HTTPException(status_code=502, detail=detail)
-    via = ",".join(dict.fromkeys(used_slots))
-    _record(db, current_user, kind, "sent", len(attachments), max(1, len(attachments)), patient_id, number,
-            sent_via=via)
-    names = ", ".join(a[1] for a in attachments)
-    failover_note = "" if via == wa.PRIMARY else f" via {via} number"
-    log_action(db, current_user, "whatsapp_send", "whatsapp", kind, patient_id,
-               f"WhatsApp {kind} sent to ***{number[-4:]}" + (f" with {names}" if names else "") + failover_note)
-    return {"ok": True, "attachments": len(attachments), "sent_via": via, "failover": via != wa.PRIMARY}
+        wa.enqueue(job)
+    except wa.QueueFull:
+        db.delete(row)  # never queued: not a message attempt
+        db.commit()
+        raise HTTPException(status_code=503, detail=QUEUE_FULL_MSG)
+    return JSONResponse(status_code=202, content={
+        "ok": True, "id": row.id, "status": wa.STATUS_QUEUED, "attachments": len(attachments)})
+
+
+def _message_view(row: WhatsAppMessageLog) -> dict:
+    via = row.sent_via or None
+    error = row.error or None
+    if row.status == wa.STATUS_FAILED and error and (row.delivered or 0) and row.attachments:
+        error = f"{error} ({row.delivered} of {row.attachments} attachments were already delivered)"
+    return {
+        "id": row.id,
+        "status": row.status,
+        "kind": row.kind,
+        "error": error,
+        "sent_via": via,
+        "failover": bool(via) and row.status == wa.STATUS_SENT and via != wa.PRIMARY,
+        "attachments": row.attachments or 0,
+        "delivered": row.delivered or 0,
+        "phone_last4": row.phone_last4,
+    }
+
+
+@router.get("/messages/{message_id}")
+def message_status(message_id: int, current_user: User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """Outcome of a queued send. Visible to the sender and to hospital admins."""
+    row = db.get(WhatsAppMessageLog, message_id)
+    is_admin = _user_has_any_role(current_user, [UserRoles.SUPER_ADMIN, UserRoles.HOSPITAL_ADMIN])
+    if row is None or (row.user_id != current_user.id and not is_admin):
+        raise HTTPException(status_code=404, detail="Message not found")
+    return _message_view(row)
 
 
 @router.get("/templates/preview")
@@ -303,8 +335,12 @@ def _count(db: Session, start: Optional[datetime], end: Optional[datetime]) -> d
     if end:
         q = q.filter(WhatsAppMessageLog.created_at < end)
     by_kind = {k: {"kind": k, "sent": 0, "failed": 0, "whatsapp_messages": 0} for k in wa.TEMPLATE_KINDS}
+    pending = 0
     for kind, status, n, delivered in q.group_by(WhatsAppMessageLog.kind, WhatsAppMessageLog.status).all():
         row = by_kind.setdefault(kind, {"kind": kind, "sent": 0, "failed": 0, "whatsapp_messages": 0})
+        if status in wa.PENDING_STATUSES:
+            pending += int(n)  # still in the send queue: neither sent nor failed yet
+            continue
         row["sent" if status == "sent" else "failed"] += int(n)
         row["whatsapp_messages"] += int(delivered or 0)
     rows = list(by_kind.values())
@@ -325,6 +361,7 @@ def _count(db: Session, start: Optional[datetime], end: Optional[datetime]) -> d
         "sent": sum(r["sent"] for r in rows),
         "failed": sum(r["failed"] for r in rows),
         "whatsapp_messages": sum(r["whatsapp_messages"] for r in rows),
+        "pending": pending,
     }
 
 

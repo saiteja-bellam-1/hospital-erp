@@ -8,6 +8,9 @@ import { Loader2, Search } from 'lucide-react';
 import { printPdfFromUrl } from '../../../../utils/printPdf';
 import DischargePrintBar from './DischargePrintBar';
 import DischargedAdmissionDetailDialog from './DischargedAdmissionDetailDialog';
+import { useAdminRecordOverride } from '../../../../components/inpatient/AdminRecordOverride';
+import { AdminRowActions, overrideErrorMessage } from '../../../../components/admin/AdminOverride';
+import { useToast } from '../../../../hooks/use-toast';
 
 const DischargeHistory = ({
   doctorsList = [],
@@ -47,6 +50,19 @@ const DischargeHistory = ({
   }, [page]);
 
   useEffect(() => { fetchRows(); }, [fetchRows]);
+
+  // Super/hospital admin: edit or hard-delete the admission, edit the
+  // discharge record, or undo the discharge (DELETE on the discharge record).
+  const { toast } = useToast();
+  const adminOv = useAdminRecordOverride(() => fetchRows());
+  const openDischargeOverride = async (a, mode) => {
+    try {
+      const r = await axios.get(`/api/inpatient/admissions/${a.id}/discharge`);
+      adminOv.open('discharges', r.data, mode);
+    } catch (err) {
+      toast({ title: 'Discharge record not found', description: overrideErrorMessage(err), variant: 'destructive' });
+    }
+  };
 
   const filtered = rows.filter(a => {
     if (!isMyPatient(a)) return false;
@@ -142,6 +158,15 @@ const DischargeHistory = ({
                     <Button size="sm" variant="outline" onClick={() => setDetailId(a.id)}>
                       View details
                     </Button>
+                    <div className="flex justify-end gap-1 mt-1">
+                      <AdminRowActions
+                        editLabel="Edit discharge"
+                        deleteLabel="Undo discharge"
+                        onEdit={() => openDischargeOverride(a, 'edit')}
+                        onDelete={() => openDischargeOverride(a, 'delete')}
+                      />
+                      {adminOv.actions('admissions', a, { editLabel: 'Edit admission', deleteLabel: 'Delete admission' })}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -169,6 +194,7 @@ const DischargeHistory = ({
         doctorsList={doctorsList}
         canWriteSummary={canWriteSummary}
       />
+      {adminOv.dialog}
     </div>
   );
 };

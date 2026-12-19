@@ -17,6 +17,11 @@ import { useToast } from '../../../hooks/use-toast';
 import { formatInr } from './BillingReportControls';
 import { localDateString } from '../../../utils/localDate';
 import { Landmark, RefreshCw, Shield, Wallet } from 'lucide-react';
+import {
+  AdminReasonDialog, AdminRowActions, adminOverrideDelete, adminOverrideUpdate,
+} from '../../../components/admin/AdminOverride';
+
+const AO = '/api/admin-override/billing';
 
 const METHODS = [
   { value: 'neft', label: 'NEFT' },
@@ -75,6 +80,9 @@ export default function InsuranceReceivablesPage() {
   const [saving, setSaving] = useState(false);
   const [voidingId, setVoidingId] = useState(null);
   const [voidReason, setVoidReason] = useState('');
+  // Admin override: { mode: 'edit'|'delete', kind: 'receipt'|'receivable', row }
+  const [adminTarget, setAdminTarget] = useState(null);
+  const [adminForm, setAdminForm] = useState({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -94,6 +102,57 @@ export default function InsuranceReceivablesPage() {
   }, [status, appliedQ, dateFrom, dateTo]);
 
   useEffect(() => { load(); }, [load]);
+
+  const openAdmin = (mode, kind, row) => {
+    setAdminForm(kind === 'receipt'
+      ? {
+        amount: String(row.amount ?? ''), payment_method: row.payment_method || 'neft',
+        payment_date: row.payment_date || '', reference: row.reference || '', restore: false,
+      }
+      : {
+        payer_name: row.payer_name || '', approval_reference: row.approval_reference || '',
+        approved_amount: String(row.approved_amount ?? ''),
+      });
+    setAdminTarget({ mode, kind, row });
+  };
+
+  const confirmAdmin = async (reason) => {
+    const { mode, kind, row } = adminTarget;
+    const url = `${AO}/${kind === 'receipt' ? 'insurance-receipts' : 'insurance-receivables'}/${row.id}`;
+    if (mode === 'delete') {
+      await adminOverrideDelete(url, reason);
+    } else {
+      const payload = {};
+      if (kind === 'receipt') {
+        if (Number(adminForm.amount) !== Number(row.amount)) payload.amount = Number(adminForm.amount);
+        if (adminForm.payment_method !== row.payment_method) payload.payment_method = adminForm.payment_method;
+        if (adminForm.payment_date && adminForm.payment_date !== row.payment_date) payload.payment_date = adminForm.payment_date;
+        if ((adminForm.reference || '') !== (row.reference || '')) payload.reference = adminForm.reference;
+        if (adminForm.restore) payload.restore = true;
+      } else {
+        if (adminForm.payer_name !== row.payer_name) payload.payer_name = adminForm.payer_name;
+        if ((adminForm.approval_reference || '') !== (row.approval_reference || '')) payload.approval_reference = adminForm.approval_reference;
+        if (Number(adminForm.approved_amount) !== Number(row.approved_amount)) payload.approved_amount = Number(adminForm.approved_amount);
+      }
+      if (!Object.keys(payload).length) throw new Error('Nothing changed');
+      await adminOverrideUpdate(url, reason, payload);
+    }
+    toast({
+      title: `${kind === 'receipt' ? 'Receipt' : 'Receivable'} ${mode === 'delete' ? 'deleted' : 'updated'}`,
+      description: kind === 'receivable' && mode === 'delete'
+        ? `${formatInr(row.approved_amount)} moved to patient payable.`
+        : undefined,
+    });
+    setAdminTarget(null);
+    if (kind === 'receivable' && mode === 'delete') setSelected(null);
+    if (selected && kind === 'receipt') {
+      try {
+        const res = await axios.get('/api/hospital/billing/insurance-receivables', { params: { status: 'all' } });
+        setSelected((res.data?.rows || []).find((r) => r.id === selected.id) || null);
+      } catch (_) { setSelected(null); }
+    }
+    load();
+  };
 
   const openRow = (row) => {
     setSelected(row);
@@ -314,6 +373,10 @@ export default function InsuranceReceivablesPage() {
                             <Button size="sm" variant="outline" onClick={() => openRow(row)}>
                               {row.outstanding > 0.01 ? 'Record payment' : 'Receipts'}
                             </Button>
+                            <AdminRowActions
+                              onEdit={() => openAdmin('edit', 'receivable', row)}
+                              onDelete={() => openAdmin('delete', 'receivable', row)}
+                            />
                           </td>
                         </tr>
                         {approvals.map((approval, index) => (
@@ -429,7 +492,13 @@ export default function InsuranceReceivablesPage() {
                           {formatInr(receipt.amount)} · {methodLabel(receipt.payment_method)}
                           {receipt.reference ? ` · ${receipt.reference}` : ''}
                         </span>
-                        <span className="text-xs text-gray-500">{receipt.payment_date}</span>
+                        <span className="text-xs text-gray-500">
+                          {receipt.payment_date}
+                          <AdminRowActions
+                            onEdit={() => openAdmin('edit', 'receipt', receipt)}
+                            onDelete={() => openAdmin('delete', 'receipt', receipt)}
+                          />
+                        </span>
                       </div>
                       <div className="text-xs text-gray-500">
                         {receipt.voided_at
@@ -475,6 +544,77 @@ export default function InsuranceReceivablesPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AdminReasonDialog
+        open={!!adminTarget}
+        mode={adminTarget?.mode}
+        title={adminTarget
+          ? `${adminTarget.mode === 'delete' ? 'Delete' : 'Edit'} ${adminTarget.kind === 'receipt' ? 'insurer receipt' : 'insurance receivable'}`
+          : ''}
+        description={adminTarget?.mode === 'delete'
+          ? (adminTarget?.kind === 'receipt'
+            ? 'Permanently deletes this receipt (not just void). Outstanding and day-wise collections are recalculated.'
+            : `Permanently deletes the receivable and all its receipts, and removes the insurer claim: the ${formatInr(adminTarget?.row?.approved_amount)} payer share moves to patient payable on bill ${adminTarget?.row?.bill_number || ''}. The admission's scheme approvals are voided, the bill status is recalculated and the receivable will not come back. Insurer receipts drop out of day-wise collections.`)
+          : (adminTarget?.kind === 'receivable'
+            ? 'Changing the approved amount also changes the payer share on the final bill, so the patient portion and bill status are recalculated. Outstanding and day-wise collections follow.'
+            : 'Outstanding, status and day-wise collections are recalculated.')}
+        onCancel={() => setAdminTarget(null)}
+        onConfirm={confirmAdmin}
+      >
+        {adminTarget?.mode === 'edit' && adminTarget.kind === 'receipt' && (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <Label>Amount</Label>
+              <Input type="number" min="0" step="0.01" value={adminForm.amount}
+                onChange={(e) => setAdminForm({ ...adminForm, amount: e.target.value })} />
+            </div>
+            <div>
+              <Label>Method</Label>
+              <select className="h-9 w-full rounded-md border border-input bg-white px-2 text-sm"
+                value={adminForm.payment_method}
+                onChange={(e) => setAdminForm({ ...adminForm, payment_method: e.target.value })}>
+                {METHODS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <Label>Date received</Label>
+              <Input type="date" value={adminForm.payment_date}
+                onChange={(e) => setAdminForm({ ...adminForm, payment_date: e.target.value })} />
+            </div>
+            <div>
+              <Label>Reference</Label>
+              <Input value={adminForm.reference}
+                onChange={(e) => setAdminForm({ ...adminForm, reference: e.target.value })} />
+            </div>
+            {adminTarget.row.voided_at && (
+              <label className="col-span-2 flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={!!adminForm.restore}
+                  onChange={(e) => setAdminForm({ ...adminForm, restore: e.target.checked })} />
+                Restore this voided receipt
+              </label>
+            )}
+          </div>
+        )}
+        {adminTarget?.mode === 'edit' && adminTarget.kind === 'receivable' && (
+          <div className="grid grid-cols-2 gap-3">
+            <div className="col-span-2">
+              <Label>Payer</Label>
+              <Input value={adminForm.payer_name}
+                onChange={(e) => setAdminForm({ ...adminForm, payer_name: e.target.value })} />
+            </div>
+            <div>
+              <Label>Approval reference</Label>
+              <Input value={adminForm.approval_reference}
+                onChange={(e) => setAdminForm({ ...adminForm, approval_reference: e.target.value })} />
+            </div>
+            <div>
+              <Label>Approved amount</Label>
+              <Input type="number" min="0" step="0.01" value={adminForm.approved_amount}
+                onChange={(e) => setAdminForm({ ...adminForm, approved_amount: e.target.value })} />
+            </div>
+          </div>
+        )}
+      </AdminReasonDialog>
     </div>
   );
 }

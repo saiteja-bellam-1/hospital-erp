@@ -17,7 +17,9 @@ const WhatsAppPdfButton = ({
 }) => {
   const { available } = useWhatsAppStatus();
   const [open, setOpen] = useState(false);
-  if (!available) return null;
+  // Keep an open dialog mounted even if the status flips meanwhile; queued sends
+  // report their outcome through a toast either way (see WhatsAppSendDialog).
+  if (!available && !open) return null;
   return (
     <>
       <Button type="button" size={size} variant={variant} className={`text-green-700 border-green-300 hover:bg-green-50 ${className}`} onClick={() => setOpen(true)}>

@@ -3,20 +3,31 @@
 // ERP can fail over to another number when one is down.
 // Env: WA_PORT, WA_HOST, WA_TOKEN, WA_AUTH_DIR, WA_SLOTS (default "primary,secondary"),
 //      WA_VERSION (optional "2.3000.NNNN" override for the WhatsApp Web client version)
+//      WA_QR_IDLE_MS (optional; default 120000: pause an unwatched QR after this long)
+//
+// Kept deliberately light (it shares a reception PC with the ERP): no history
+// sync, groups/status/channels ignored, signal keys cached in memory, number
+// lookups cached, and un-linked slots stop showing QR codes when nobody looks.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import makeWASocket, {
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import pino from 'pino';
+import {
+  shouldIgnoreJid, shouldSyncHistoryMessage, backoffMs, JidCache, shouldIdle, decodeMeta, parseUrl,
+  QR_IDLE_AFTER_MS,
+} from './lib.js';
 
-const API_VERSION = 3;
+// 4: POST /send-file (raw bytes), GET /status?watch=1, slot state "idle".
+const API_VERSION = 4;
 const PORT = Number(process.env.WA_PORT || 9100);
 const HOST = process.env.WA_HOST || '127.0.0.1';
 const TOKEN = process.env.WA_TOKEN || '';
@@ -133,13 +144,19 @@ function describeClose(err) {
 const authDirFor = (slot) => (slot === PRIMARY ? AUTH_DIR : `${AUTH_DIR}-${slot}`);
 const hasCreds = (slot) => fs.existsSync(`${authDirFor(slot)}/creds.json`);
 
-// slot -> { sock, state: off|connecting|qr|connected, qr, phone, gen, failures, lastError, nextRetryAt, connectedAt }
+// slot -> { sock, state: off|idle|connecting|qr|connected, qr, phone, gen, failures, lastError,
+//           nextRetryAt, connectedAt, pairingSince, creds }
+// "idle" = not linked and nobody looked at the QR for a while: no socket, no
+// reconnect loop. A watch (GET /status?watch=1) or POST /start resumes it.
 const sessions = Object.fromEntries(SLOTS.map((s) => [s, {
   sock: null, state: 'off', qr: null, phone: null, gen: 0,
   failures: 0, lastError: null, nextRetryAt: null, connectedAt: null, timer: null,
+  pairingSince: null, creds: null,
 }]));
+const jidCache = new JidCache();
+let lastWatchAt = 0; // last time the ERP settings page was open (forwarded by the ERP poller)
 
-const backoffMs = (n) => Math.min(60000, 2000 * 2 ** Math.max(0, n - 1)); // 2s,4s,8s..60s
+const isLinked = (slot) => !!sessions[slot].creds?.me?.id;
 
 function scheduleRestart(slot, delay) {
   const s = sessions[slot];
@@ -147,7 +164,7 @@ function scheduleRestart(slot, delay) {
   clearTimeout(s.timer);
   s.nextRetryAt = new Date(Date.now() + delay).toISOString();
   s.timer = setTimeout(() => {
-    if (gen !== s.gen || shuttingDown || s.state === 'off') return;
+    if (gen !== s.gen || shuttingDown || s.state === 'off' || s.state === 'idle') return;
     start(slot).catch((e) => logErr(slot, 'start failed', e));
   }, delay);
 }
@@ -160,10 +177,35 @@ async function start(slot) {
   s.nextRetryAt = null;
   let sock;
   try {
-    const { state: auth, saveCreds } = await useMultiFileAuthState(authDirFor(slot));
+    // Same on-disk folder format as before (existing links keep working); the
+    // in-memory key cache avoids re-reading hundreds of small JSON files, each
+    // of which Windows Defender would otherwise scan.
+    const { state: authState, saveCreds } = await useMultiFileAuthState(authDirFor(slot));
     const version = await resolveVersion();
     if (gen !== s.gen) return;
-    sock = makeWASocket({ auth, version, logger, printQRInTerminal: false, markOnlineOnConnect: false });
+    s.creds = authState.creds;
+    if (!isLinked(slot) && !s.pairingSince) s.pairingSince = Date.now();
+    sock = makeWASocket({
+      auth: { creds: authState.creds, keys: makeCacheableSignalKeyStore(authState.keys, logger) },
+      version,
+      logger,
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      // No chat history: the ERP never reads messages. The small bootstrap
+      // parts (LID mappings, push names) are still processed, see lib.js.
+      syncFullHistory: false,
+      shouldSyncHistoryMessage,
+      // Do not decrypt group / broadcast / status / channel traffic.
+      shouldIgnoreJid,
+      emitOwnEvents: false,
+      generateHighQualityLinkPreview: false,
+      // Kept at Baileys defaults on purpose:
+      //  fireInitQueries: fetches the server AB props that switch on privacy
+      //    tokens for 1:1 messages to new contacts (patients); 3 small queries
+      //    once per connect.
+      //  enableRecentMessageCache: lets Baileys re-send a message when the
+      //    patient's phone asks for a retry (decrypt failure); small LRU, 5 min.
+    });
     sock.ev.on('creds.update', saveCreds);
   } catch (e) {
     // Without this the slot would sit in "connecting" forever.
@@ -187,6 +229,7 @@ async function start(slot) {
     }
     if (u.connection === 'open') {
       s.state = 'connected'; s.qr = null; s.failures = 0; s.lastError = null; s.connectedAt = ts();
+      s.pairingSince = null;
       s.phone = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
       log(slot, 'connected as', s.phone ? `***${s.phone.slice(-4)}` : '(unknown)');
     } else if (u.connection === 'close') {
@@ -194,7 +237,7 @@ async function start(slot) {
       const info = describeClose(err);
       const code = err?.output?.statusCode;
       s.phone = null; s.qr = null; s.connectedAt = null;
-      if (shuttingDown || s.state === 'off') return;
+      if (shuttingDown || s.state === 'off' || s.state === 'idle') return;
       logErr(slot, `closed code=${info.code ?? '-'} msg="${info.message}"${info.hint ? ` hint="${info.hint}"` : ''}`);
 
       if (code === DisconnectReason.restartRequired) { // normal right after a QR scan
@@ -232,25 +275,57 @@ async function wipe(slot) {
   await fs.promises.rm(authDirFor(slot), { recursive: true, force: true });
 }
 
-async function stopSlot(slot) {
+async function stopSlot(slot, state = 'off') {
   const s = sessions[slot];
   s.gen += 1; // drop pending reconnects
   clearTimeout(s.timer);
-  s.state = 'off';
+  s.state = state;
   try { s.sock?.end(undefined); } catch { /* already closed */ }
-  Object.assign(s, { sock: null, qr: null, phone: null, failures: 0, lastError: null, nextRetryAt: null, connectedAt: null });
+  Object.assign(s, { sock: null, qr: null, phone: null, failures: 0, lastError: null, nextRetryAt: null,
+    connectedAt: null, pairingSince: null });
 }
+
+// Resume an idle / off slot for linking with a fresh 2-minute QR window.
+async function resumeForLinking(slot) {
+  const s = sessions[slot];
+  if (s.state !== 'off' && s.state !== 'idle') return;
+  s.pairingSince = Date.now();
+  await start(slot);
+}
+
+// Un-linked slots nobody is looking at stop cycling QR codes.
+const QR_IDLE_MS = Number(process.env.WA_QR_IDLE_MS || QR_IDLE_AFTER_MS);
+const IDLE_CHECK_MS = Math.max(1000, Math.min(10000, Math.floor(QR_IDLE_MS / 4)));
+setInterval(() => {
+  const now = Date.now();
+  for (const slot of SLOTS) {
+    const s = sessions[slot];
+    if (shouldIdle({ state: s.state, linked: isLinked(slot), pairingSince: s.pairingSince, lastWatchAt, now,
+      idleAfterMs: QR_IDLE_MS })) {
+      log(slot, 'no one is looking at the QR code: pausing until the WhatsApp settings page is opened');
+      stopSlot(slot, 'idle').catch((e) => logErr(slot, 'idle failed', e));
+    }
+  }
+}, IDLE_CHECK_MS).unref();
 
 // --------------------------------------------------------------------------
 // HTTP API
 // --------------------------------------------------------------------------
-function readJson(req) {
+const MAX_BODY = 25 * 1024 * 1024;
+function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0;
-    req.on('data', (c) => { size += c.length; if (size > 25 * 1024 * 1024) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString() || '{}')); } catch (e) { reject(e); } });
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(Object.assign(new Error('too large'), { code: 413 })); req.destroy(); } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+async function readJson(req) {
+  const buf = await readBody(req);
+  try { return JSON.parse(buf.toString() || '{}'); } catch { throw Object.assign(new Error('invalid JSON'), { code: 400 }); }
 }
 const reply = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const fail = (code, message) => Object.assign(new Error(message), { code });
@@ -265,6 +340,7 @@ const view = (slot) => {
     slot, state: s.state, qr: s.qr, phone: s.phone,
     attempts: s.failures, last_error: s.lastError, next_retry_at: s.nextRetryAt,
     connected_at: s.connectedAt, has_saved_session: hasCreds(slot),
+    pairing_since: s.pairingSince ? new Date(s.pairingSince).toISOString() : null,
   };
 };
 const serviceInfo = () => ({
@@ -277,19 +353,32 @@ const serviceInfo = () => ({
   wa_version_source: wa.source,
   wa_version_fetched_at: wa.fetchedAt,
   wa_version_error: wa.error,
+  jid_cache_size: jidCache.size,
+  last_watch_at: lastWatchAt ? new Date(lastWatchAt).toISOString() : null,
+  rss_mb: Math.round(process.memoryUsage().rss / 1048576),
 });
 
-async function handleSend(body) {
+async function lookupJid(sock, digits) {
+  let hit = jidCache.get(digits);
+  if (!hit) {
+    const [res] = (await sock.onWhatsApp(digits)) || [];
+    jidCache.set(digits, { jid: res?.jid || null, exists: !!res?.exists });
+    hit = jidCache.get(digits);
+  }
+  if (!hit?.exists) throw fail(422, 'This number is not on WhatsApp');
+  return hit.jid;
+}
+
+// body: {slot, phone, text, filename?, mimetype?, file_base64?}; file = raw Buffer (POST /send-file)
+async function handleSend(body, file = null) {
   const slot = slotOf(body);
   const s = sessions[slot];
   if (s.state !== 'connected') throw fail(409, `WhatsApp ${slot} number is not linked.`);
   const digits = String(body.phone || '').replace(/\D/g, '');
   if (digits.length < 8) throw fail(422, 'Invalid phone');
-  const [hit] = (await s.sock.onWhatsApp(digits)) || [];
-  if (!hit?.exists) throw fail(422, 'This number is not on WhatsApp');
-  const jid = hit.jid;
-  if (body.file_base64) {
-    const buf = Buffer.from(body.file_base64, 'base64');
+  const jid = await lookupJid(s.sock, digits);
+  const buf = file || (body.file_base64 ? Buffer.from(body.file_base64, 'base64') : null);
+  if (buf && buf.length) {
     const mt = body.mimetype || 'application/pdf';
     const msg = mt.startsWith('image/')
       ? { image: buf, caption: body.text || undefined, mimetype: mt }
@@ -301,10 +390,19 @@ async function handleSend(body) {
   return slot;
 }
 
-const server = http.createServer(async (req, res) => {
+// Large header limit: X-WA-Meta carries the (base64) message text.
+const server = http.createServer({ maxHeaderSize: 64 * 1024 }, async (req, res) => {
   if (req.headers['x-token'] !== TOKEN) return reply(res, 401, { error: 'unauthorized' });
+  const { pathname, watch } = parseUrl(req.url);
   try {
-    if (req.method === 'GET' && req.url === '/status') {
+    if (req.method === 'GET' && pathname === '/status') {
+      if (watch) {
+        // The admin has the settings page open: un-linked slots show a QR again.
+        lastWatchAt = Date.now();
+        for (const slot of SLOTS) {
+          if (sessions[slot].state === 'idle') resumeForLinking(slot).catch((e) => logErr(slot, e));
+        }
+      }
       // Top-level fields describe the primary (older ERP builds read these).
       return reply(res, 200, {
         ...view(PRIMARY),
@@ -314,16 +412,25 @@ const server = http.createServer(async (req, res) => {
         service: serviceInfo(),
       });
     }
-    if (req.method === 'POST' && req.url === '/send') {
+    if (req.method === 'POST' && pathname === '/send') {
       const slot = await handleSend(await readJson(req));
       return reply(res, 200, { ok: true, slot });
     }
-    if (req.method === 'POST' && req.url === '/start') {
+    if (req.method === 'POST' && pathname === '/send-file') {
+      // Raw attachment bytes (no base64-in-JSON); metadata in X-WA-Meta.
+      const meta = decodeMeta(req.headers['x-wa-meta']);
+      const file = await readBody(req);
+      if (!file.length) throw fail(400, 'Empty file');
+      const mimetype = meta.mimetype || String(req.headers['content-type'] || 'application/pdf').split(';')[0].trim();
+      const slot = await handleSend({ ...meta, mimetype }, file);
+      return reply(res, 200, { ok: true, slot });
+    }
+    if (req.method === 'POST' && pathname === '/start') {
       const slot = slotOf(await readJson(req));
-      if (sessions[slot].state === 'off') await start(slot);
+      await resumeForLinking(slot);
       return reply(res, 200, view(slot));
     }
-    if (req.method === 'POST' && req.url === '/reconnect') {
+    if (req.method === 'POST' && pathname === '/reconnect') {
       // Retry now instead of waiting for the backoff; refresh the WA version too.
       const body = await readJson(req);
       const slot = slotOf(body);
@@ -338,11 +445,12 @@ const server = http.createServer(async (req, res) => {
       if (s.state !== 'connected' && (slot === PRIMARY || hasCreds(slot) || s.state !== 'off')) {
         try { s.sock?.end(undefined); } catch { /* closed */ }
         s.failures = 0;
+        if (s.state === 'idle' || s.state === 'off') s.pairingSince = Date.now();
         await start(slot);
       }
       return reply(res, 200, view(slot));
     }
-    if (req.method === 'POST' && req.url === '/logout') {
+    if (req.method === 'POST' && pathname === '/logout') {
       const slot = slotOf(await readJson(req));
       const s = sessions[slot];
       if (slot === PRIMARY) {

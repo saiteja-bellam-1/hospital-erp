@@ -18,7 +18,9 @@ import {
   resolveIncludeHeaderForReport,
   usePdfPrintSettings,
 } from '../../../hooks/usePdfPrintSettings';
-import CaseSheetClinicalFields, { EMPTY_CASE_SHEET } from './CaseSheetClinicalFields';
+import CaseSheetClinicalFields, {
+  EMPTY_CASE_SHEET, missingCaseSheetFields,
+} from './CaseSheetClinicalFields';
 import {
   Search, ChevronLeft, ChevronRight, Loader2,
   Banknote, Shield, FileCheck2, Landmark,
@@ -571,6 +573,10 @@ const AdmitPatientWizard = ({
   };
 
   const handleSaveDraft = async () => {
+    if (draft.admission_id && draft.activated) {
+      await handOffDraft();
+      return;
+    }
     const err1 = validateStep1();
     if (err1) {
       toast({ variant: 'destructive', title: 'Check fields', description: err1 });
@@ -683,7 +689,7 @@ const AdmitPatientWizard = ({
       });
       toast({
         title: 'Bed assigned',
-        description: `${admissionNumber} — enter case sheet details on the next step (optional). Documents are available after the admission is complete.`,
+        description: `${admissionNumber} — fill the case sheet now, or hand off so a doctor / nurse can complete it from Drafts.`,
       });
       setStep(4);
     } catch (err) {
@@ -723,11 +729,15 @@ const AdmitPatientWizard = ({
     return Object.values(p).some((v) => !!v);
   };
 
-  const saveCaseSheetAndContinue = async () => {
-    if (!draft.admission_id) {
-      toast({ variant: 'destructive', title: 'No admission', description: 'Create the admission first.' });
-      return;
-    }
+  const validateCaseSheet = () => {
+    const missing = missingCaseSheetFields(draft);
+    return missing.length ? `Fill in: ${missing.join(', ')}.` : null;
+  };
+
+  // Reception's exit point after the bed is assigned: keep whatever case-sheet
+  // text was entered and leave the admission as a draft. A doctor / nurse
+  // resumes it from Inpatient → Admissions → Drafts and completes it.
+  const handOffDraft = async () => {
     setSaving(true);
     try {
       if (hasAnyCaseSheetContent()) {
@@ -736,6 +746,40 @@ const AdmitPatientWizard = ({
           caseSheetPayload(),
         );
       }
+      try { localStorage.removeItem(DRAFT_KEY); } catch {}
+      toast({
+        title: 'Handed off for case sheet',
+        description: `${draft.admission_number || 'Admission'} — a doctor or nurse can fill the case sheet and complete the admission from the Drafts tab.`,
+      });
+      onDraftSaved?.();
+      onClose?.();
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      const msg = typeof detail === 'string'
+        ? detail
+        : (detail?.message || 'Failed to save case sheet');
+      toast({ variant: 'destructive', title: 'Error', description: msg });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveCaseSheetAndContinue = async () => {
+    if (!draft.admission_id) {
+      toast({ variant: 'destructive', title: 'No admission', description: 'Create the admission first.' });
+      return;
+    }
+    const csErr = validateCaseSheet();
+    if (csErr) {
+      toast({ variant: 'destructive', title: 'Case sheet incomplete', description: csErr });
+      return;
+    }
+    setSaving(true);
+    try {
+      await axios.put(
+        `/api/inpatient/admissions/${draft.admission_id}/admission-case-sheet`,
+        caseSheetPayload(),
+      );
       setStep(5);
     } catch (err) {
       const detail = err.response?.data?.detail;
@@ -749,6 +793,12 @@ const AdmitPatientWizard = ({
   };
 
   const finishDeclarations = async () => {
+    const csErr = validateCaseSheet();
+    if (csErr) {
+      toast({ variant: 'destructive', title: 'Case sheet incomplete', description: csErr });
+      setStep(4);
+      return;
+    }
     const err = validateDeclarations();
     if (err) { toast({ variant: 'destructive', title: 'Cannot finish', description: err }); return; }
     if (!draft.admission_id) {
@@ -1270,11 +1320,18 @@ const AdmitPatientWizard = ({
             )}
             <p className="text-sm text-gray-700">
               Enter clinical case sheet details (complaints, history, provisional findings).
-              These carry into the discharge summary and can be completed or edited later. All fields are optional.
+              These carry into the discharge summary. Fields marked <span className="text-red-600">*</span> are
+              required to complete the admission.
             </p>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              Not filled at the desk? Use <b>Hand off to doctor / nurse</b> — the bed stays held and the
+              admission waits in <b>Admissions → Drafts</b> until a doctor or nurse fills the case sheet
+              and completes it.
+            </div>
             <CaseSheetClinicalFields
               values={draft}
               onChange={update}
+              markRequired
               chiefComplaintPlaceholder="Pre-filled from admission reason when available"
             />
           </div>
@@ -1354,7 +1411,11 @@ const AdmitPatientWizard = ({
             )}
           </div>
           <div className="flex gap-2">
-            {step < 6 && <Button variant="ghost" onClick={handleSaveDraft}>Save draft</Button>}
+            {step < 6 && (
+              <Button variant="ghost" onClick={handleSaveDraft} disabled={saving}>
+                {step >= 4 && draft.activated ? 'Hand off to doctor / nurse' : 'Save draft'}
+              </Button>
+            )}
             <Button variant="ghost" onClick={closeAndClear}>{step === 6 ? 'Done' : 'Cancel'}</Button>
             {step < 3 && (
               <Button onClick={goNext}>
@@ -1372,7 +1433,7 @@ const AdmitPatientWizard = ({
             {step === 4 && (
               <Button onClick={saveCaseSheetAndContinue} disabled={saving}>
                 {saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-                {hasAnyCaseSheetContent() ? 'Save & continue' : 'Skip to declarations'}
+                Save & continue
                 <ChevronRight className="h-4 w-4 ml-1" />
               </Button>
             )}

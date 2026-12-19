@@ -12,6 +12,8 @@ import { Plus, Edit2, Loader2 } from 'lucide-react';
 import PatientSearchPicker from '../../../../components/PatientSearchPicker';
 import { useLabFeedback } from '../useLabFeedback';
 import { defaultRateCardId, testPrice } from '../../../../utils/labPricing';
+import { AdminRowActions, useIsOverrideAdmin } from '../../../../components/admin/AdminOverride';
+import { useLabAdminOverride } from '../LabAdminOverrides';
 
 const EMPTY_PARTNER = {
   name: '', contact_person: '', phone: '', email: '', address: '',
@@ -50,7 +52,24 @@ export default function PartnersTab() {
   const [invoiceRef, setInvoiceRef] = useState('');
   const [settling, setSettling] = useState(false);
 
+  const isOverrideAdmin = useIsOverrideAdmin();
+  const [settled, setSettled] = useState([]);
+
+  const loadSettled = useCallback(async () => {
+    if (!isOverrideAdmin) return;
+    try {
+      const [a, b] = await Promise.all([
+        axios.get('/api/lab/partner-orders', { params: { fulfillment: 'send_out', settlement: 'settled' } }),
+        axios.get('/api/lab/partner-orders', { params: { fulfillment: 'receive_in', settlement: 'settled' } }),
+      ]);
+      setSettled([...(a.data || []), ...(b.data || [])]);
+    } catch {
+      setSettled([]);
+    }
+  }, [isOverrideAdmin]);
+
   const load = useCallback(async () => {
+    loadSettled();
     setLoading(true);
     try {
       const [cardsRes, partnersRes, testsRes, payRes, recRes] = await Promise.all([
@@ -74,7 +93,9 @@ export default function PartnersTab() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadSettled]);
+
+  const labAdmin = useLabAdminOverride(() => load());
 
   useEffect(() => { load(); }, [load]);
 
@@ -224,6 +245,7 @@ export default function PartnersTab() {
   return (
     <div className="space-y-6">
       <FeedbackToast />
+      {labAdmin.dialog}
 
       <Card>
         <CardContent className="py-4 space-y-3">
@@ -266,7 +288,15 @@ export default function PartnersTab() {
                     {[p.phone, p.contact_person, p.default_rate_name && `Bill at ${p.default_rate_name}`].filter(Boolean).join(' · ') || 'No contact details'}
                   </p>
                 </div>
-                <Button variant="ghost" size="sm" onClick={() => openPartner(p)}><Edit2 className="h-4 w-4" /></Button>
+                <div className="flex items-center gap-1">
+                  <Button variant="ghost" size="sm" onClick={() => openPartner(p)}><Edit2 className="h-4 w-4" /></Button>
+                  <AdminRowActions
+                    editLabel="Admin edit partner"
+                    deleteLabel="Delete partner"
+                    onEdit={() => labAdmin.open('partner', 'edit', p)}
+                    onDelete={() => labAdmin.open('partner', 'delete', p)}
+                  />
+                </div>
               </CardContent>
             </Card>
           ))}
@@ -366,6 +396,32 @@ export default function PartnersTab() {
           {settling ? 'Settling...' : `Settle ${selectedSettle.length} selected`}
         </Button>
       </div>
+
+      {isOverrideAdmin && settled.length > 0 && (
+        <Card>
+          <CardContent className="py-4 space-y-2">
+            <h2 className="font-semibold">Settled partner orders (admin)</h2>
+            <p className="text-xs text-gray-500">Edit the settlement or revert it to unsettled.</p>
+            {settled.map((o) => (
+              <div key={o.id} className="flex items-center justify-between gap-2 rounded border px-3 py-2 text-sm">
+                <div>
+                  <div className="font-medium">{o.test_name} <span className="text-gray-400 font-normal">({o.order_number})</span></div>
+                  <div className="text-xs text-gray-500">
+                    {o.patient_name} · {o.partner_name || 'Partner'} · {o.fulfillment === 'send_out' ? 'Send out' : 'Receive in'}
+                    {o.partner_invoice_ref ? ` · Invoice ${o.partner_invoice_ref}` : ''}
+                  </div>
+                </div>
+                <AdminRowActions
+                  editLabel="Edit settlement"
+                  deleteLabel="Revert settlement"
+                  onEdit={() => labAdmin.open('settlement', 'edit', o)}
+                  onDelete={() => labAdmin.open('settlement', 'delete', o)}
+                />
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       <Dialog open={showDialog} onOpenChange={setShowDialog}>
         <DialogContent className="max-w-lg">

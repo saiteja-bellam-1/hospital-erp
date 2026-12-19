@@ -5,7 +5,7 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Textarea } from './ui/textarea';
-import { useToast } from '../hooks/use-toast';
+import { useToast, toast as globalToast } from '../hooks/use-toast';
 import { MessageCircle, Paperclip, Plus, X, FileText, Image as ImageIcon } from 'lucide-react';
 
 const MAX_FILES = 5;
@@ -16,6 +16,61 @@ const errText = (e) => {
   const d = e?.response?.data?.detail;
   return typeof d === 'string' ? d : 'Could not send WhatsApp message';
 };
+
+// ---------------------------------------------------------------------------
+// Background delivery tracker. POST /api/whatsapp/send queues the message
+// (HTTP 202) and a server worker sends it. This module-level tracker polls the
+// outcome and shows the result toast, so the user may close the dialog (or the
+// page that opened it) and still hear whether the message went out.
+// ---------------------------------------------------------------------------
+const POLL_MS = 1500;
+const GIVE_UP_MS = 2 * 60 * 1000;
+const inFlight = new Map(); // message id -> Promise
+
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+const resultToast = (res, number) => {
+  if (res.status === 'sent') {
+    globalToast({
+      title: 'Sent on WhatsApp',
+      description: res.failover
+        ? `Message delivered to ${number} from the backup number (primary unavailable)`
+        : `Message delivered to ${number}`,
+    });
+  } else if (res.status === 'failed') {
+    globalToast({ title: 'WhatsApp failed', description: res.error || 'Could not send WhatsApp message', variant: 'destructive' });
+  } else {
+    globalToast({
+      title: 'Still sending on WhatsApp',
+      description: `The message to ${number} is still being sent in the background. Check WhatsApp usage later.`,
+    });
+  }
+};
+
+/** Poll a queued message until sent / failed (or give up). Resolves with {status, ...}. */
+export function trackWhatsAppMessage(id, number) {
+  if (inFlight.has(id)) return inFlight.get(id);
+  const p = (async () => {
+    const deadline = Date.now() + GIVE_UP_MS;
+    let res = { status: 'queued' };
+    while (Date.now() < deadline) {
+      await sleep(POLL_MS);
+      try {
+        res = (await axios.get(`/api/whatsapp/messages/${id}`)).data;
+      } catch (e) {
+        if (e?.response?.status === 404) { res = { status: 'failed', error: 'Message not found' }; break; }
+        continue; // network blip: keep waiting
+      }
+      if (res.status === 'sent' || res.status === 'failed') break;
+    }
+    if (res.status !== 'sent' && res.status !== 'failed') res = { ...res, status: 'timeout' };
+    resultToast(res, number);
+    inFlight.delete(id);
+    return res;
+  })();
+  inFlight.set(id, p);
+  return p;
+}
 
 const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
@@ -39,12 +94,23 @@ const WhatsAppSendDialog = ({
   const fileInput = useRef(null);
   const [number, setNumber] = useState('');
   const [message, setMessage] = useState('');
-  const [sending, setSending] = useState(false);
+  // '' | 'uploading' (request in flight, cannot close) | 'sending' (queued on the server)
+  const [phase, setPhase] = useState('');
+  const sending = phase !== '';
+  const mounted = useRef(true);
+  const seq = useRef(0); // bumps when the dialog closes, so a late result never touches a newer send
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   // { id, name, size?, file?: File, document?: true }
   const [attachments, setAttachments] = useState([]);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      // Closed while a queued message is still going out: the tracker keeps
+      // polling and will toast the result; this dialog forgets about it.
+      seq.current += 1;
+      setPhase('');
+      return undefined;
+    }
     setNumber(phone || '');
     setAttachments(getFile ? [{ id: 'document', name: filename, document: true }] : []);
     let cancelled = false;
@@ -83,7 +149,9 @@ const WhatsAppSendDialog = ({
   const removeAttachment = (id) => setAttachments((prev) => prev.filter((a) => a.id !== id));
 
   const send = async () => {
-    setSending(true);
+    const my = ++seq.current;
+    const current = () => mounted.current && my === seq.current;
+    setPhase('uploading');
     try {
       const form = new FormData();
       form.append('phone', number);
@@ -102,24 +170,30 @@ const WhatsAppSendDialog = ({
         }
       }
       const res = await axios.post('/api/whatsapp/send', form);
-      toast({
-        title: 'Sent on WhatsApp',
-        description: res.data?.failover
-          ? `Message delivered to ${number} from the backup number (primary unavailable)`
-          : `Message delivered to ${number}`,
-      });
+      const sentTo = number;
+      if (res.status === 202 && res.data?.id) {
+        // Queued: the server sends it in the background. The tracker shows the
+        // result toast even if this dialog is closed meanwhile.
+        if (current()) setPhase('sending');
+        const result = await trackWhatsAppMessage(res.data.id, sentTo);
+        if (!current()) return;
+        setPhase('');
+        if (result.status !== 'failed') onClose && onClose();
+        return;
+      }
+      resultToast({ status: 'sent', failover: res.data?.failover }, sentTo); // older backend: sent inline
       onClose && onClose();
     } catch (e) {
       toast({ title: 'WhatsApp failed', description: e.message === 'no-file' ? 'PDF is not ready yet' : errText(e), variant: 'destructive' });
     } finally {
-      setSending(false);
+      if (current()) setPhase((p) => (p === 'uploading' ? '' : p));
     }
   };
 
   const canSend = !sending && number.trim() && (message.trim() || attachments.length > 0);
 
   return (
-    <Dialog open={open} onOpenChange={(v) => { if (!v && !sending) onClose && onClose(); }}>
+    <Dialog open={open} onOpenChange={(v) => { if (!v && phase !== 'uploading') onClose && onClose(); }}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -184,8 +258,15 @@ const WhatsAppSendDialog = ({
             )}
           </div>
 
+          {phase === 'sending' && (
+            <p className="rounded-md bg-green-50 px-3 py-2 text-xs text-green-800">
+              Sending in the background… You can close this window; you will be notified when it is delivered.
+            </p>
+          )}
           <div className="flex gap-3 pt-1">
-            <Button variant="outline" className="flex-1" onClick={onClose} disabled={sending}>Cancel</Button>
+            <Button variant="outline" className="flex-1" onClick={onClose} disabled={phase === 'uploading'}>
+              {phase === 'sending' ? 'Close' : 'Cancel'}
+            </Button>
             <Button className="flex-1 bg-green-600 hover:bg-green-700" onClick={send} disabled={!canSend}>
               {sending ? 'Sending…' : 'Send'}
             </Button>

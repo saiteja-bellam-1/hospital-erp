@@ -126,6 +126,13 @@ router.include_router(_import_router)
 from app.routes.pharmacy_returns import router as _returns_router  # noqa: E402
 router.include_router(_returns_router)
 
+from app.routes.pharmacy_rate_adjust import (  # noqa: E402
+    router as _rate_adjust_router,
+    can_adjust_sale_rate,
+    RATE_ADJUST_DENIED,
+)
+router.include_router(_rate_adjust_router)
+
 
 # ============================================================================
 # Health
@@ -3902,7 +3909,14 @@ class SaleItemIn(BaseModel):
     qty_unit: Optional[str] = Field(None, pattern="^(tablet|strip)$")
     free_quantity: float = 0.0
     batch_id: Optional[int] = None
-    rate: Optional[float] = None    # optional override: strip rate (MRP-equivalent)
+    # Optional strip-rate override for this sale only. A value that differs
+    # from the batch/medicine catalog rate is a rate override: applied directly
+    # for pharmacy_admin / hospital_admin / super_admin; any other seller must
+    # send ``rate_override_approval`` — a token from
+    # POST /api/pharmacy/rate-override/approve (403 otherwise).
+    rate: Optional[float] = None
+    rate_override_reason: Optional[str] = Field(None, max_length=300)
+    rate_override_approval: Optional[str] = Field(None, max_length=4000)
     rate_tier: str = Field("A", pattern="^[AB]$")
     discount_pct: float = 0.0
     barcode_scanned: bool = False
@@ -3913,6 +3927,13 @@ class SaleItemIn(BaseModel):
         if v is None or v == "":
             return None if v is None else 0.0
         return round_money(v)
+
+    @field_validator("rate")
+    @classmethod
+    def _rate_not_negative(cls, v):
+        if v is not None and v < 0:
+            raise ValueError("Rate cannot be negative")
+        return v
 
 
 class SaleItemOut(BaseModel):
@@ -3936,6 +3957,14 @@ class SaleItemOut(BaseModel):
     cgst_pct: float = 0.0
     line_total: float
     barcode_scanned: bool
+    rate_overridden: bool = False
+    original_strip_rate: Optional[float] = None
+    override_strip_rate: Optional[float] = None
+    rate_overridden_by_id: Optional[int] = None
+    rate_override_reason: Optional[str] = None
+    rate_override_requested_by_id: Optional[int] = None
+    rate_overridden_by_name: Optional[str] = None
+    rate_override_requested_by_name: Optional[str] = None
     # Invoice / print enrichment (optional on API responses)
     manufacturer: Optional[str] = None
     schedule: Optional[str] = None
@@ -4175,8 +4204,20 @@ def _resolve_line_hsn_code(db: Session, med: Optional[Medicine], batch: Optional
     return (hsn.code if hsn else "") or ""
 
 
+def _user_name_cached(db: Session, user_id: Optional[int], cache: dict) -> Optional[str]:
+    if not user_id:
+        return None
+    if user_id not in cache:
+        u = db.query(User).filter(User.id == user_id).first()
+        cache[user_id] = (
+            (f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username) if u else None
+        )
+    return cache[user_id]
+
+
 def _shape_sale(s: PharmacySale, db: Session) -> SaleOut:
     items_out: List[SaleItemOut] = []
+    _names: dict = {}
     for it in s.items:
         med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
         batch = db.query(PharmacyInventory).filter(PharmacyInventory.id == it.batch_id).first()
@@ -4202,6 +4243,20 @@ def _shape_sale(s: PharmacySale, db: Session) -> SaleOut:
             sgst_pct=float(getattr(it, "sgst_pct", None) or 0.0),
             cgst_pct=float(getattr(it, "cgst_pct", None) or 0.0),
             line_total=it.line_total or 0.0, barcode_scanned=bool(it.barcode_scanned),
+            rate_overridden=bool(getattr(it, "rate_overridden", False)),
+            original_strip_rate=getattr(it, "original_strip_rate", None),
+            override_strip_rate=getattr(it, "override_strip_rate", None),
+            rate_overridden_by_id=getattr(it, "rate_overridden_by_id", None),
+            rate_override_reason=getattr(it, "rate_override_reason", None),
+            rate_override_requested_by_id=getattr(it, "rate_override_requested_by_id", None),
+            rate_overridden_by_name=(
+                _user_name_cached(db, it.rate_overridden_by_id, _names)
+                if getattr(it, "rate_overridden", False) else None
+            ),
+            rate_override_requested_by_name=(
+                _user_name_cached(db, getattr(it, "rate_override_requested_by_id", None), _names)
+                if getattr(it, "rate_overridden", False) else None
+            ),
             manufacturer=_medicine_manufacturer_name(db, med),
             schedule=_medicine_schedule_label(med),
             expiry_date=exp,
@@ -4527,6 +4582,75 @@ def _get_or_create_history_batch(
     return batch
 
 
+def _verify_line_rate_approval(
+    db: Session,
+    line: "SaleItemIn",
+    med: Medicine,
+    requested_strip: float,
+    current_user: User,
+    consumed_jtis: list,
+) -> dict:
+    """Validate + consume a non-admin line's admin-approval token (403 otherwise)."""
+    from app.services import rate_override_approval as appr
+
+    needs = f"Rate change on {med.name} needs admin approval"
+    token = (line.rate_override_approval or "").strip()
+    if not token:
+        raise HTTPException(status_code=403, detail=needs)
+    try:
+        payload = appr.decode_token(token)
+    except appr.ApprovalError as exc:
+        if exc.expired:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Approval expired, ask the admin again (line: {med.name})",
+            )
+        raise HTTPException(status_code=403, detail=needs)
+    if not appr.token_matches(
+        payload,
+        requester_id=current_user.id,
+        hospital_id=current_user.hospital_id,
+        medicine_id=med.id,
+        batch_id=line.batch_id,
+        strip_rate=requested_strip,
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=f"{needs} (the approval was for a different medicine, batch or rate)",
+        )
+    approver = db.query(User).filter(User.id == payload.get("approver_id")).first()
+    if (
+        approver is None
+        or not approver.is_active
+        or approver.hospital_id != current_user.hospital_id
+        or not can_adjust_sale_rate(approver)
+    ):
+        raise HTTPException(status_code=403, detail=needs)
+    if not appr.reserve_jti(payload["jti"], payload["exp"]):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Approval for {med.name} was already used, ask the admin again",
+        )
+    consumed_jtis.append(payload["jti"])
+    return payload
+
+
+class _release_jtis_on_error:
+    """Give approval tokens back when the sale fails before it is committed."""
+
+    def __init__(self, jtis: list):
+        self.jtis = jtis
+
+    def __enter__(self):
+        return self.jtis
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None and self.jtis:
+            from app.services import rate_override_approval as appr
+            appr.release_jtis(self.jtis)
+        return False
+
+
 def _process_sale_lines(
     db: Session,
     sale: PharmacySale,
@@ -4539,7 +4663,30 @@ def _process_sale_lines(
     *,
     ledger_note: str,
     affect_stock: bool = True,
+    rate_override_mode: str = "trusted",
+    preserved_overrides: Optional[dict] = None,
+    override_log: Optional[list] = None,
+    consumed_jtis: Optional[list] = None,
 ) -> tuple[float, float, float, float, float]:
+    """Price + persist sale lines.
+
+    rate_override_mode:
+      - "trusted": honour ``line.rate`` as before (historical sales import).
+      - "gated": a ``line.rate`` that differs from the catalog strip rate is a
+        per-sale override — allowed only for RATE_ADJUST roles, or when it
+        re-sends an override already on this sale (``preserved_overrides``,
+        keyed by (medicine_id, strip_rate)), or when any other seller's line
+        carries a valid admin approval token (``rate_override_approval``).
+        Overrides are stored on the line and appended to ``override_log`` for
+        auditing. Approval token ids consumed here are appended to
+        ``consumed_jtis`` so the caller can release them if the sale is not
+        saved (see ``_release_jtis_on_error``).
+    """
+    if consumed_jtis is None:
+        consumed_jtis = []
+    gated = rate_override_mode == "gated"
+    user_can_override = can_adjust_sale_rate(current_user)
+    preserved_overrides = preserved_overrides or {}
     subtotal = 0.0
     disc_total = 0.0
     tax_total = 0.0
@@ -4638,6 +4785,7 @@ def _process_sale_lines(
             free_alloc = [0.0] * len(picks)
 
         first_batch_row = True
+        line_approval = None
         allocated_gross = 0.0
         allocated_after = 0.0
         for idx, ((batch, take_qty), free_for_batch) in enumerate(zip(picks, free_alloc)):
@@ -4683,6 +4831,59 @@ def _process_sale_lines(
                 )
                 base_after_disc = round_money(base_after_disc + free_taxable_add)
 
+            override_cols = {}
+            requested_strip = (
+                round_money(line.rate) if line.rate is not None and line.rate > 0 else None
+            )
+            if gated and requested_strip is not None:
+                catalog_strip = strip_sale_rate(
+                    pricing_source(med, batch), tier=line.rate_tier,
+                )
+                if abs(requested_strip - catalog_strip) > 0.004:
+                    kept = preserved_overrides.get((med.id, requested_strip))
+                    reason = (line.rate_override_reason or "").strip() or None
+                    if kept:
+                        # Sale edit re-sending an override already on the sale.
+                        by_id = kept.get("by_id") or current_user.id
+                        requested_by_id = kept.get("requested_by_id") or by_id
+                        reason = reason or kept.get("reason")
+                        approval_kind = "preserved"
+                    elif user_can_override:
+                        by_id = requested_by_id = current_user.id
+                        approval_kind = "admin_direct"
+                    else:
+                        if line_approval is None:
+                            line_approval = _verify_line_rate_approval(
+                                db, line, med, requested_strip, current_user,
+                                consumed_jtis,
+                            )
+                        by_id = line_approval["approver_id"]
+                        requested_by_id = current_user.id
+                        reason = reason or line_approval.get("reason")
+                        approval_kind = "admin_approved"
+                    override_cols = {
+                        "rate_overridden": True,
+                        "original_strip_rate": catalog_strip,
+                        "override_strip_rate": requested_strip,
+                        "rate_overridden_by_id": by_id,
+                        "rate_override_requested_by_id": requested_by_id,
+                        "rate_override_reason": reason,
+                    }
+                    if override_log is not None:
+                        override_log.append({
+                            "medicine_id": med.id,
+                            "medicine_name": med.name,
+                            "batch_id": batch.id,
+                            "batch_number": batch.batch_number,
+                            "original_strip_rate": catalog_strip,
+                            "override_strip_rate": requested_strip,
+                            "reason": reason,
+                            "approved_by_id": by_id,
+                            "requested_by_id": requested_by_id,
+                            "approval": approval_kind,
+                            "preserved": approval_kind == "preserved",
+                        })
+
             hsn_row = _resolve_sale_line_hsn(db, med, batch)
             sgst_snap = (hsn_row.sgst_pct or 0) if hsn_row else 0.0
             cgst_snap = (hsn_row.cgst_pct or 0) if hsn_row else 0.0
@@ -4702,6 +4903,7 @@ def _process_sale_lines(
                 discount_pct=disc, tax_pct=tax_pct,
                 sgst_pct=sgst_snap, cgst_pct=cgst_snap, igst_pct=igst_snap,
                 line_total=line_total, barcode_scanned=line.barcode_scanned,
+                **override_cols,
             )
             db.add(item_row)
             first_batch_row = False
@@ -4734,6 +4936,31 @@ def _process_sale_lines(
         round_money(tax_total),
         grand,
         bill_disc,
+    )
+
+
+def _audit_rate_overrides(
+    db: Session, user: User, sale: PharmacySale, overrides: list,
+    *, edit_reason: Optional[str] = None,
+) -> None:
+    """One audit row per sale listing every line sold at an overridden rate."""
+    if not overrides:
+        return
+    names = ", ".join(
+        f"{o['medicine_name']} ₹{o['original_strip_rate']:.2f}→₹{o['override_strip_rate']:.2f}"
+        for o in overrides
+    )
+    names_cache: dict = {}
+    for o in overrides:
+        o["approved_by"] = _user_name_cached(db, o.get("approved_by_id"), names_cache)
+        o["requested_by"] = _user_name_cached(db, o.get("requested_by_id"), names_cache)
+    details = {"sale_number": sale.sale_number, "lines": overrides}
+    if edit_reason:
+        details["edit_reason"] = edit_reason
+    _audit(
+        db, user, "sale_rate_override", "pharmacy_sale", sale.id,
+        f"Sale {sale.sale_number} rate override: {names}",
+        details=details,
     )
 
 
@@ -4794,34 +5021,41 @@ def create_sale(
         set_attr="sale_number",
     )
 
-    subtotal, disc_total, tax_total, grand, bill_disc = _process_sale_lines(
-        db, sale, data.items, current_user, sale_store_id,
-        data.tax_mode or "inclusive", tax_on_free,
-        float(data.bill_discount_amount or 0),
-        ledger_note=f"Sale {sale.sale_number}",
-    )
+    consumed_jtis: list = []
+    with _release_jtis_on_error(consumed_jtis):
+        rate_overrides: list = []
+        subtotal, disc_total, tax_total, grand, bill_disc = _process_sale_lines(
+            db, sale, data.items, current_user, sale_store_id,
+            data.tax_mode or "inclusive", tax_on_free,
+            float(data.bill_discount_amount or 0),
+            ledger_note=f"Sale {sale.sale_number}",
+            rate_override_mode="gated",
+            override_log=rate_overrides,
+            consumed_jtis=consumed_jtis,
+        )
 
-    sale.subtotal = round(subtotal, 2)
-    sale.discount_total = round(disc_total, 2)
-    sale.bill_discount_amount = round(bill_disc, 2)
-    sale.tax_total = round(tax_total, 2)
-    sale.grand_total = round(grand, 2)
-    if billing_mode == "cash_at_pharmacy":
-        initial = _svc_pay.resolve_initial_amount(
-            sale.grand_total, data.amount_paid,
-            "pending" if data.payment_type == "credit" else "paid",
-        )
-        _svc_pay.set_initial_payment(
-            db, _svc_pay.PHARMACY_SALE, sale, initial,
-            method=data.payment_method or "cash", received_by_id=current_user.id,
-            hospital_id=current_user.hospital_id, reference=data.payment_reference,
-        )
-    if linked_rx:
-        _apply_pos_prescription_sale(db, linked_rx, data, sale, current_user)
-    db.commit(); db.refresh(sale)
+        sale.subtotal = round(subtotal, 2)
+        sale.discount_total = round(disc_total, 2)
+        sale.bill_discount_amount = round(bill_disc, 2)
+        sale.tax_total = round(tax_total, 2)
+        sale.grand_total = round(grand, 2)
+        if billing_mode == "cash_at_pharmacy":
+            initial = _svc_pay.resolve_initial_amount(
+                sale.grand_total, data.amount_paid,
+                "pending" if data.payment_type == "credit" else "paid",
+            )
+            _svc_pay.set_initial_payment(
+                db, _svc_pay.PHARMACY_SALE, sale, initial,
+                method=data.payment_method or "cash", received_by_id=current_user.id,
+                hospital_id=current_user.hospital_id, reference=data.payment_reference,
+            )
+        if linked_rx:
+            _apply_pos_prescription_sale(db, linked_rx, data, sale, current_user)
+        db.commit(); db.refresh(sale)
     _audit(db, current_user, "create_sale", "pharmacy_sale", sale.id,
            f"Created sale {sale.sale_number} (₹{sale.grand_total})",
            details={"prescription_id": linked_rx.id} if linked_rx else None)
+    _audit_rate_overrides(db, current_user, sale, rate_overrides)
     return _shape_sale(sale, db)
 
 
@@ -4883,6 +5117,14 @@ def edit_sale(
     elif getattr(sale, "stock_affected", True):
         _restore_sale_items_stock(db, sale, current_user, reason)
 
+    preserved_overrides = {}
+    for old in list(sale.items):
+        if getattr(old, "rate_overridden", False) and old.override_strip_rate:
+            preserved_overrides[(old.medicine_id, round_money(old.override_strip_rate))] = {
+                "by_id": old.rate_overridden_by_id,
+                "requested_by_id": getattr(old, "rate_override_requested_by_id", None),
+                "reason": old.rate_override_reason,
+            }
     for old in list(sale.items):
         db.delete(old)
     db.flush()
@@ -4898,41 +5140,49 @@ def edit_sale(
     sale.billing_mode = billing_mode
     sale.admission_id = ip_admission_id
 
-    re_affect_stock = bool(getattr(sale, "stock_affected", True))
-    subtotal, disc_total, tax_total, grand, bill_disc = _process_sale_lines(
-        db, sale, data.items, current_user, sale_store_id,
-        data.tax_mode or "inclusive", tax_on_free,
-        float(data.bill_discount_amount or 0),
-        ledger_note=f"Edited sale {sale.sale_number}: {reason}",
-        affect_stock=re_affect_stock,
-    )
+    consumed_jtis: list = []
+    with _release_jtis_on_error(consumed_jtis):
+        re_affect_stock = bool(getattr(sale, "stock_affected", True))
+        rate_overrides: list = []
+        subtotal, disc_total, tax_total, grand, bill_disc = _process_sale_lines(
+            db, sale, data.items, current_user, sale_store_id,
+            data.tax_mode or "inclusive", tax_on_free,
+            float(data.bill_discount_amount or 0),
+            ledger_note=f"Edited sale {sale.sale_number}: {reason}",
+            affect_stock=re_affect_stock,
+            rate_override_mode="gated",
+            preserved_overrides=preserved_overrides,
+            override_log=rate_overrides,
+            consumed_jtis=consumed_jtis,
+        )
 
-    sale.subtotal = round(subtotal, 2)
-    sale.discount_total = round(disc_total, 2)
-    sale.bill_discount_amount = round(bill_disc, 2)
-    sale.tax_total = round(tax_total, 2)
-    sale.grand_total = round(grand, 2)
-    if billing_mode != "cash_at_pharmacy":
-        sale.amount_paid = None
-    elif sale.amount_paid is not None:
-        # Ledger sale: "cash" means settle now — collect any new balance.
-        due = _svc_pay.balance_due(_svc_pay.PHARMACY_SALE, sale)
-        if data.payment_type == "cash" and due > _svc_pay.EPS:
-            _svc_pay.record_payment(
-                db, _svc_pay.PHARMACY_SALE, sale, due, method="cash",
-                received_by_id=current_user.id, hospital_id=current_user.hospital_id,
-                notes=f"Balance on edit: {reason}",
-            )
-        else:
-            sale.payment_type = (
-                "cash" if _svc_pay.balance_due(_svc_pay.PHARMACY_SALE, sale) <= _svc_pay.EPS else "credit"
-            )
-    db.commit(); db.refresh(sale)
+        sale.subtotal = round(subtotal, 2)
+        sale.discount_total = round(disc_total, 2)
+        sale.bill_discount_amount = round(bill_disc, 2)
+        sale.tax_total = round(tax_total, 2)
+        sale.grand_total = round(grand, 2)
+        if billing_mode != "cash_at_pharmacy":
+            sale.amount_paid = None
+        elif sale.amount_paid is not None:
+            # Ledger sale: "cash" means settle now — collect any new balance.
+            due = _svc_pay.balance_due(_svc_pay.PHARMACY_SALE, sale)
+            if data.payment_type == "cash" and due > _svc_pay.EPS:
+                _svc_pay.record_payment(
+                    db, _svc_pay.PHARMACY_SALE, sale, due, method="cash",
+                    received_by_id=current_user.id, hospital_id=current_user.hospital_id,
+                    notes=f"Balance on edit: {reason}",
+                )
+            else:
+                sale.payment_type = (
+                    "cash" if _svc_pay.balance_due(_svc_pay.PHARMACY_SALE, sale) <= _svc_pay.EPS else "credit"
+                )
+        db.commit(); db.refresh(sale)
     _audit(
         db, current_user, "edit_sale", "pharmacy_sale", sale.id,
         f"Edited sale {sale.sale_number}: {reason}",
         details=bill_reversal if bill_reversal else None,
     )
+    _audit_rate_overrides(db, current_user, sale, rate_overrides, edit_reason=reason)
     return _shape_sale(sale, db)
 
 

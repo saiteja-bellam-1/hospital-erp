@@ -1,7 +1,30 @@
 """WhatsApp integration: phone normalisation, templates, admin switch, send route."""
+import os
+
 import pytest
 
-from app.services import whatsapp_service as wa
+# Never launch the real sidecar from the app's startup hook during tests.
+os.environ["KT_WHATSAPP_AUTOSTART"] = "0"
+
+from app.services import whatsapp_service as wa  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _wa_clean_state():
+    wa.stop_poller(timeout=2)
+    wa._reset_status_cache()
+    yield
+    wa.wait_until_idle(10)
+    wa.stop_poller(timeout=2)
+    wa._reset_status_cache()
+
+
+def _finish(client, headers, r):
+    """/send queues (202); wait for the worker and return the message outcome."""
+    assert r.status_code == 202, r.text
+    assert r.json()["status"] == "queued" and r.json()["ok"] is True
+    assert wa.wait_until_idle(10)
+    return client.get(f"/api/whatsapp/messages/{r.json()['id']}", headers=headers).json()
 
 
 def test_normalize_phone():
@@ -33,6 +56,8 @@ def fake_sidecar(monkeypatch):
     monkeypatch.setattr(wa, "ensure_sidecar_running", lambda: (True, "running"))
     monkeypatch.setattr(wa, "stop_sidecar", lambda: None)
     monkeypatch.setattr(wa, "get_connection", lambda: {"state": "connected", "phone": "911111111111"})
+    monkeypatch.setattr(wa, "start_poller", lambda: None)
+    monkeypatch.setattr(wa, "stop_poller", lambda timeout=5.0: None)
     return sent
 
 
@@ -55,7 +80,7 @@ def test_enable_and_send_pdf(client, auth_headers, fake_sidecar):
         files=[("files", ("inv.pdf", pdf, "application/pdf"))],
         headers=auth_headers,
     )
-    assert r.status_code == 200, r.text
+    assert _finish(client, auth_headers, r)["status"] == "sent"
     phone, text, data, fn, mt = fake_sidecar[-1]
     assert phone == "919876543210" and "Asha" in text and data == pdf and fn == "inv.pdf" and mt == "application/pdf"
 
@@ -86,10 +111,12 @@ def test_multiple_and_zero_attachments(client, auth_headers, fake_sidecar):
         files=[("files", ("a.pdf", b"%PDF-1", "application/pdf")), ("files", ("b.png", b"\x89PNG", "image/png"))],
         headers=auth_headers,
     )
-    assert r.status_code == 200 and r.json()["attachments"] == 2
+    assert r.json()["attachments"] == 2
+    assert _finish(client, auth_headers, r)["status"] == "sent"
     assert [(x[1], x[3]) for x in fake_sidecar] == [("hello", "a.pdf"), ("", "b.png")]  # caption only on first
     fake_sidecar.clear()
-    assert client.post("/api/whatsapp/send", data={"phone": "9876543210", "message": "just text"}, headers=auth_headers).status_code == 200
+    r = client.post("/api/whatsapp/send", data={"phone": "9876543210", "message": "just text"}, headers=auth_headers)
+    assert _finish(client, auth_headers, r)["status"] == "sent"
     assert fake_sidecar == [("919876543210", "just text", None, None, None)]
     too_many = [("files", (f"{i}.pdf", b"%PDF-1", "application/pdf")) for i in range(6)]
     assert client.post("/api/whatsapp/send", data={"phone": "9876543210", "message": "x"}, files=too_many, headers=auth_headers).status_code == 422
@@ -101,18 +128,19 @@ def test_usage_counts_per_topic(client, auth_headers, fake_sidecar, monkeypatch)
     base = {r["kind"]: r for r in before["by_kind"]}
 
     def post(kind, files=None):
-        return client.post("/api/whatsapp/send", data={"phone": "9876543210", "kind": kind, "message": "m"},
-                           files=files, headers=auth_headers)
+        r = client.post("/api/whatsapp/send", data={"phone": "9876543210", "kind": kind, "message": "m"},
+                        files=files, headers=auth_headers)
+        return _finish(client, auth_headers, r)["status"]
 
     pdf = lambda n: ("files", (n, b"%PDF-1", "application/pdf"))
-    assert post("lab_report", [pdf("a.pdf")]).status_code == 200
-    assert post("lab_report", [pdf("a.pdf"), pdf("b.pdf")]).status_code == 200
-    assert post("prescription").status_code == 200
+    assert post("lab_report", [pdf("a.pdf")]) == "sent"
+    assert post("lab_report", [pdf("a.pdf"), pdf("b.pdf")]) == "sent"
+    assert post("prescription") == "sent"
 
     def boom(*a, **k):
         raise wa.WhatsAppError("not linked")
     monkeypatch.setattr(wa, "send", boom)
-    assert post("prescription").status_code == 502
+    assert post("prescription") == "failed"
     # validation rejections are not messages
     assert client.post("/api/whatsapp/send", data={"phone": "1", "kind": "lab_report", "message": "m"}, headers=auth_headers).status_code == 422
 
@@ -185,8 +213,8 @@ def test_send_route_uses_secondary_and_records_it(client, auth_headers, fake_sid
     pdf = lambda n: ("files", (n, b"%PDF-1", "application/pdf"))
     r = client.post("/api/whatsapp/send", data={"phone": "9876543210", "kind": "lab_report", "message": "m"},
                     files=[pdf("a.pdf"), pdf("b.pdf")], headers=auth_headers)
-    assert r.status_code == 200, r.text
-    assert r.json()["sent_via"] == "secondary" and r.json()["failover"] is True
+    out = _finish(client, auth_headers, r)
+    assert out["sent_via"] == "secondary" and out["failover"] is True and out["status"] == "sent"
     # first part fails over, second goes straight to the secondary
     assert calls == ["primary", "secondary", "secondary"]
     row = db_session.query(WhatsAppMessageLog).order_by(WhatsAppMessageLog.id.desc()).first()
@@ -238,7 +266,8 @@ def test_connection_reports_service_and_last_error(client, auth_headers, fake_si
 
 def test_connection_unavailable_message(client, auth_headers, fake_sidecar, monkeypatch):
     client.put("/api/whatsapp/settings", json={"enabled": True}, headers=auth_headers)
-    monkeypatch.setattr(wa, "ensure_sidecar_running", lambda: (False, "Port 9100 is already used"))
+    # The poller's last ensure_sidecar_running result, served from the cache.
+    monkeypatch.setattr(wa, "service_health", lambda: (False, "Port 9100 is already used"))
     monkeypatch.setattr(wa, "get_connection", lambda: {
         "state": "stopped", "sessions": {s: {"slot": s, "state": "stopped"} for s in wa.SLOTS}})
     body = client.get("/api/whatsapp/connection", headers=auth_headers).json()
@@ -282,6 +311,8 @@ def test_sidecar_port_in_use_is_reported_and_throttled(tmp_path, monkeypatch):
     # Stand-in for node: run the "index.js" with Python, which exits like a port clash.
     (sdir / "index.js").write_text("import sys; print('cannot listen: EADDRINUSE'); sys.exit(98)\n")
     monkeypatch.setattr(wa, "_find_node", lambda: sys.executable)
+    # Python stands in for node, so drop node's --max-old-space-size flag.
+    monkeypatch.setattr(wa, "_node_command", lambda node: [node, "index.js"])
     monkeypatch.setattr(wa, "_sidecar_dir", lambda: str(sdir))
     monkeypatch.setattr(wa, "_probe", lambda: "down")
     monkeypatch.setattr(wa, "get_state_dir", lambda: str(tmp_path))

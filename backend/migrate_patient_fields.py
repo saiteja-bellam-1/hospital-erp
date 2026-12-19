@@ -235,6 +235,13 @@ NEW_COLUMNS = [
     ("pharmacy_sale_items", "sgst_pct", "FLOAT DEFAULT 0.0"),
     ("pharmacy_sale_items", "cgst_pct", "FLOAT DEFAULT 0.0"),
     ("pharmacy_sale_items", "igst_pct", "FLOAT DEFAULT 0.0"),
+    # Per-sale rate override at the POS (admin roles only).
+    ("pharmacy_sale_items", "rate_overridden", "BOOLEAN DEFAULT 0"),
+    ("pharmacy_sale_items", "original_strip_rate", "FLOAT"),
+    ("pharmacy_sale_items", "override_strip_rate", "FLOAT"),
+    ("pharmacy_sale_items", "rate_overridden_by_id", "INTEGER REFERENCES users(id)"),
+    ("pharmacy_sale_items", "rate_override_reason", "VARCHAR(300)"),
+    ("pharmacy_sale_items", "rate_override_requested_by_id", "INTEGER REFERENCES users(id)"),
     ("pharmacy_purchase_items", "sgst_pct", "FLOAT DEFAULT 0.0"),
     ("pharmacy_purchase_items", "cgst_pct", "FLOAT DEFAULT 0.0"),
     ("pharmacy_purchase_items", "igst_pct", "FLOAT DEFAULT 0.0"),

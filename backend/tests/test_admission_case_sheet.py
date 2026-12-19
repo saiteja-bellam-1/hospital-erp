@@ -111,7 +111,8 @@ class TestAdmissionCaseSheet:
         assert pdf.content[:4] == b"%PDF"
         assert len(pdf.content) > 500
 
-        # Skip path: second patient / room — complete without case sheet PUT
+        # Hand-off path: reception skips the case sheet; completing is blocked
+        # until a nurse (no admit_patients) fills it in.
         room2 = client.post(
             "/api/inpatient/rooms",
             json={
@@ -168,15 +169,87 @@ class TestAdmissionCaseSheet:
             headers=auth_headers,
         )
         assert act2.status_code == 200, act2.text
-        done2 = client.post(
+        blocked = client.post(
             f"/api/inpatient/admissions/{aid2}/complete-admission",
             headers=auth_headers,
         )
-        assert done2.status_code == 200, done2.text
+        assert blocked.status_code == 400, blocked.text
+        detail = blocked.json()["detail"]
+        for label in ("Chief Complaints", "History of Present Illness",
+                      "Past History", "Provisional Diagnosis"):
+            assert label in detail
 
-        # No summary until first edit — 404 is expected
-        missing = client.get(
-            f"/api/inpatient/admissions/{aid2}/discharge-summary",
-            headers=auth_headers,
+        nurse_headers = _nurse_headers(TestSessionLocal, seed_data)
+
+        partial = client.put(
+            f"/api/inpatient/admissions/{aid2}/admission-case-sheet",
+            json={"chief_complaint": "Routine checkup", "past_history": "  "},
+            headers=nurse_headers,
         )
-        assert missing.status_code == 404
+        assert partial.status_code == 200, partial.text
+        still_blocked = client.post(
+            f"/api/inpatient/admissions/{aid2}/complete-admission",
+            headers=nurse_headers,
+        )
+        assert still_blocked.status_code == 400, still_blocked.text
+        assert "Chief Complaints" not in still_blocked.json()["detail"]
+        assert "Past History" in still_blocked.json()["detail"]
+
+        filled = client.put(
+            f"/api/inpatient/admissions/{aid2}/admission-case-sheet",
+            json={
+                "present_medical_history": "Mild fatigue for a week",
+                "past_history": "Hypothyroid on thyroxine",
+                "provisional_diagnosis": "Observation",
+            },
+            headers=nurse_headers,
+        )
+        assert filled.status_code == 200, filled.text
+        done2 = client.post(
+            f"/api/inpatient/admissions/{aid2}/complete-admission",
+            headers=nurse_headers,
+        )
+        assert done2.status_code == 200, done2.text
+        assert done2.json()["status"] == "admitted"
+
+
+def _nurse_headers(TestSessionLocal, seed_data):
+    """A nurse with the default clinical grants — no admit_patients."""
+    from app.models.permissions import RoleModulePermission
+    from app.models.user import User, UserRole
+    from app.utils.auth import create_access_token, get_password_hash
+
+    session = TestSessionLocal()
+    try:
+        role = session.query(UserRole).filter_by(name="nurse").first()
+        if role is None:
+            role = UserRole(name="nurse", is_system_role=True)
+            session.add(role)
+            session.flush()
+        rp = session.query(RoleModulePermission).filter_by(
+            role_id=role.id, module_name="inpatient",
+        ).first()
+        perms = ["view_occupancy", "manage_nursing_notes", "record_consent"]
+        if rp is None:
+            session.add(RoleModulePermission(
+                role_id=role.id, module_name="inpatient", permissions=perms,
+            ))
+        else:
+            rp.permissions = sorted(set(rp.permissions or []) | set(perms))
+        user = session.query(User).filter_by(username="testnurse_cs").first()
+        if user is None:
+            session.add(User(
+                username="testnurse_cs",
+                password_hash=get_password_hash("nurse123"),
+                email="nurse_cs@test.com",
+                first_name="Nina",
+                last_name="Nurse",
+                role_id=role.id,
+                hospital_id=seed_data["hospital_id"],
+                is_active=True,
+            ))
+        session.commit()
+    finally:
+        session.close()
+    token = create_access_token(data={"sub": "testnurse_cs"})
+    return {"Authorization": f"Bearer {token}"}

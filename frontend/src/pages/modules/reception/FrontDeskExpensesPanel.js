@@ -9,6 +9,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Loader2 } from 'lucide-react';
 import { formatInr } from '../billing/BillingReportControls';
 import { localDateString } from '../../../utils/localDate';
+import {
+  AdminReasonDialog, AdminRowActions, adminOverrideDelete, adminOverrideUpdate, useIsOverrideAdmin,
+} from '../../../components/admin/AdminOverride';
+
+const AO = '/api/admin-override/billing';
 
 function errorMessage(err, fallback) {
   const detail = err?.response?.data?.detail;
@@ -33,10 +38,50 @@ export default function FrontDeskExpensesPanel({ dateFrom, dateTo, onChanged }) 
   const [description, setDescription] = useState('');
   const [voidingId, setVoidingId] = useState(null);
   const [voidReason, setVoidReason] = useState('');
+  // Super Admin / Hospital Admin edit + hard delete: { mode, kind: 'expense'|'category', row }
+  const isOverrideAdmin = useIsOverrideAdmin();
+  const [adminTarget, setAdminTarget] = useState(null);
+  const [adminForm, setAdminForm] = useState({});
 
   useEffect(() => {
     setExpenseDate(dateTo || localDateString());
   }, [dateTo]);
+
+  const openAdmin = (mode, kind, row) => {
+    setAdminForm(kind === 'expense'
+      ? {
+        expense_date: row.expense_date, amount: String(row.amount), category_id: row.category_id ? String(row.category_id) : '',
+        description: row.description || '', payment_method: row.payment_method,
+      }
+      : { name: row.name });
+    setAdminTarget({ mode, kind, row });
+  };
+
+  const confirmAdmin = async (reason) => {
+    const { mode, kind, row } = adminTarget;
+    const url = `${AO}/${kind === 'expense' ? 'expenses' : 'expense-categories'}/${row.id}`;
+    if (mode === 'delete') {
+      await adminOverrideDelete(url, reason);
+    } else {
+      const payload = {};
+      if (kind === 'expense') {
+        if (adminForm.expense_date !== row.expense_date) payload.expense_date = adminForm.expense_date;
+        if (Number(adminForm.amount) !== Number(row.amount)) payload.amount = Number(adminForm.amount);
+        if (adminForm.category_id && Number(adminForm.category_id) !== Number(row.category_id)) {
+          payload.category_id = Number(adminForm.category_id);
+        }
+        if (adminForm.description.trim() !== (row.description || '')) payload.description = adminForm.description.trim();
+        if (adminForm.payment_method !== row.payment_method) payload.payment_method = adminForm.payment_method;
+      } else if (adminForm.name.trim() !== row.name) {
+        payload.name = adminForm.name.trim();
+      }
+      if (!Object.keys(payload).length) throw new Error('Nothing changed');
+      await adminOverrideUpdate(url, reason, payload);
+    }
+    setAdminTarget(null);
+    await load();
+    onChanged?.();
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -261,12 +306,16 @@ export default function FrontDeskExpensesPanel({ dateFrom, dateTo, onChanged }) 
                     </td>
                     <td className="py-2 pr-3 whitespace-nowrap">{row.payment_method_label}</td>
                     <td className="py-2 pr-3 text-right whitespace-nowrap">{formatInr(row.amount)}</td>
-                    <td className="py-2 text-right">
+                    <td className="py-2 text-right whitespace-nowrap">
                       {voidingId !== row.id && (
                         <Button type="button" size="sm" variant="ghost" onClick={() => { setVoidingId(row.id); setVoidReason(''); }}>
                           Remove
                         </Button>
                       )}
+                      <AdminRowActions
+                        onEdit={() => openAdmin('edit', 'expense', row)}
+                        onDelete={() => openAdmin('delete', 'expense', row)}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -281,7 +330,85 @@ export default function FrontDeskExpensesPanel({ dateFrom, dateTo, onChanged }) 
             </table>
           </div>
         )}
+
+        {isOverrideAdmin && categories.length > 0 && (
+          <div className="border-t pt-3">
+            <p className="text-xs font-medium text-gray-500 mb-2">Expense categories (admin)</p>
+            <div className="flex flex-wrap gap-2">
+              {categories.map((cat) => (
+                <span key={cat.id} className="inline-flex items-center rounded border bg-gray-50 pl-2 text-xs">
+                  {cat.name}
+                  <AdminRowActions
+                    onEdit={() => openAdmin('edit', 'category', cat)}
+                    onDelete={() => openAdmin('delete', 'category', cat)}
+                  />
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
       </CardContent>
+
+      <AdminReasonDialog
+        open={!!adminTarget}
+        mode={adminTarget?.mode}
+        title={adminTarget
+          ? `${adminTarget.mode === 'delete' ? 'Delete' : 'Edit'} ${adminTarget.kind === 'expense' ? 'expense' : `category "${adminTarget.row.name}"`}`
+          : ''}
+        description={adminTarget?.kind === 'category'
+          ? (adminTarget?.mode === 'delete'
+            ? 'Deletes the category. Expenses filed under it keep their amount and category text.'
+            : 'Renames the category on every expense filed under it.')
+          : (adminTarget?.mode === 'delete'
+            ? 'Permanently deletes the expense. The daily collection net is recalculated.'
+            : 'The daily collection net is recalculated for the old and new dates.')}
+        onCancel={() => setAdminTarget(null)}
+        onConfirm={confirmAdmin}
+      >
+        {adminTarget?.mode === 'edit' && adminTarget.kind === 'expense' && (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <Label className="text-xs">Date</Label>
+              <Input type="date" value={adminForm.expense_date}
+                onChange={(e) => setAdminForm({ ...adminForm, expense_date: e.target.value })} />
+            </div>
+            <div>
+              <Label className="text-xs">Amount</Label>
+              <Input type="number" min="0.01" step="0.01" value={adminForm.amount}
+                onChange={(e) => setAdminForm({ ...adminForm, amount: e.target.value })} />
+            </div>
+            <div>
+              <Label className="text-xs">Category</Label>
+              <select className="h-9 w-full rounded-md border border-input bg-white px-2 text-sm"
+                value={adminForm.category_id}
+                onChange={(e) => setAdminForm({ ...adminForm, category_id: e.target.value })}>
+                {!adminForm.category_id && <option value="">{adminTarget.row.category_label}</option>}
+                {categories.map((c) => <option key={c.id} value={String(c.id)}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <Label className="text-xs">Paid from</Label>
+              <select className="h-9 w-full rounded-md border border-input bg-white px-2 text-sm"
+                value={adminForm.payment_method}
+                onChange={(e) => setAdminForm({ ...adminForm, payment_method: e.target.value })}>
+                {methods.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+              </select>
+            </div>
+            <div className="col-span-2">
+              <Label className="text-xs">What was it for</Label>
+              <Textarea rows={2} maxLength={300} value={adminForm.description}
+                onChange={(e) => setAdminForm({ ...adminForm, description: e.target.value })} />
+            </div>
+          </div>
+        )}
+        {adminTarget?.mode === 'edit' && adminTarget.kind === 'category' && (
+          <div>
+            <Label className="text-xs">Name</Label>
+            <Input maxLength={80} value={adminForm.name}
+              onChange={(e) => setAdminForm({ ...adminForm, name: e.target.value })} />
+          </div>
+        )}
+      </AdminReasonDialog>
     </Card>
   );
 }

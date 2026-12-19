@@ -21,6 +21,7 @@ import {
   CheckCircle,
   XCircle,
   Receipt,
+  ShieldAlert,
 } from 'lucide-react';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
 import { localDateString, localDateStringOffset } from '../../../utils/localDate';
@@ -29,6 +30,8 @@ import PaymentCollectionFields, {
   defaultPaymentValue, validatePayment, DEFAULT_PAYMENT_METHODS,
 } from '../../../components/billing/PaymentCollectionFields';
 import LabBalanceDueList from '../../../components/billing/LabBalanceDueList';
+import { AdminRowActions, useIsOverrideAdmin } from '../../../components/admin/AdminOverride';
+import { useLabAdminOverride, LabOrderAdminActions, LabBillAdminDialog } from '../lab/LabAdminOverrides';
 
 const LAB_PAYMENT_METHODS = [...DEFAULT_PAYMENT_METHODS, { value: 'insurance', label: 'Insurance' }];
 
@@ -329,8 +332,28 @@ const ReceptionLabOrdersPage = () => {
   const pendingTotal = pendingLabOrders.reduce((sum, order) => sum + (order.amount || 0), 0);
   const payableTotal = pendingTotal - (parseFloat(labDiscount) || 0);
 
+  const isOverrideAdmin = useIsOverrideAdmin();
+  const [adminBillGroup, setAdminBillGroup] = useState(null);
+  const labAdmin = useLabAdminOverride(() => fetchOrders(searchTerm));
+
+  const renderAdminBillButton = (groupId) => (
+    isOverrideAdmin && groupId ? (
+      <Button
+        size="sm"
+        variant="ghost"
+        className="h-8 px-2 text-xs text-blue-700"
+        title="Admin: edit / delete bill and payments"
+        onClick={() => setAdminBillGroup(groupId)}
+      >
+        <ShieldAlert className="h-3.5 w-3.5 mr-1" /> Bill
+      </Button>
+    ) : null
+  );
+
   const renderOrderActions = (order, { showCollect = true } = {}) => (
     <div className="flex items-center gap-1 ml-2 shrink-0">
+      <LabOrderAdminActions order={order} open={labAdmin.open} />
+      {!order.package_booking_id && renderAdminBillButton(order.lab_bill_group_id)}
       {order.payment_status !== 'paid' && order.status === 'ordered' && (
         <Button
           size="sm"
@@ -522,6 +545,13 @@ const ReceptionLabOrdersPage = () => {
                         <Banknote className="h-3 w-3 mr-1" /> Collect Payment
                       </Button>
                     )}
+                    <AdminRowActions
+                      editLabel="Edit package booking"
+                      deleteLabel="Delete package booking"
+                      onEdit={() => labAdmin.open('package', 'edit', { ...pkg, package_booking_id: bookingId })}
+                      onDelete={() => labAdmin.open('package', 'delete', { ...pkg, package_booking_id: bookingId })}
+                    />
+                    {renderAdminBillButton(pkg.orders?.[0]?.lab_bill_group_id)}
                     {pkg.orders.some((order) => order.has_report) && (
                       <Button
                         size="sm"
@@ -769,6 +799,14 @@ const ReceptionLabOrdersPage = () => {
         </DialogContent>
       </Dialog>
 
+      {labAdmin.dialog}
+      {adminBillGroup && (
+        <LabBillAdminDialog
+          groupId={adminBillGroup}
+          onClose={() => setAdminBillGroup(null)}
+          onChanged={() => fetchOrders(searchTerm)}
+        />
+      )}
       <PdfPreviewDialog
         open={!!reportPreview}
         onClose={() => setReportPreview(null)}

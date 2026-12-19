@@ -74,8 +74,17 @@ const STATE_TEXT = {
   loggedout: 'Logged out — rescan to relink',
   unavailable: 'Unavailable',
   off: 'Not linked',
+  idle: 'Paused — open to show QR',
   backup: 'Connected (backup number)',
 };
+
+// Poll fast only while something is changing (QR on screen, connecting);
+// otherwise every 30 s. Paused while the browser tab is hidden.
+const FAST_POLL_MS = 3000;
+const SLOW_POLL_MS = 30000;
+const FAST_STATES = new Set(['qr', 'connecting', 'starting', 'idle']);
+const needsFastPoll = (c) => [c?.state, ...Object.values(c?.sessions || {}).map((x) => x?.state)]
+  .some((st) => FAST_STATES.has(st));
 
 const SLOT_INFO = {
   primary: { title: 'Primary number', hint: 'All messages go out from this number.' },
@@ -117,6 +126,17 @@ function SlotCard({ slot, session, onUnlink, onStart, onReconnect, busy }) {
             {slot !== 'primary' && (
               <Button size="sm" variant="ghost" onClick={() => onUnlink(slot)} disabled={busy}>Cancel</Button>
             )}
+          </div>
+        )}
+        {st === 'idle' && (
+          <div className="py-4 text-center">
+            <p className="mb-3 text-sm text-gray-500">
+              The QR code was paused because nobody was looking at it. It comes back automatically
+              while this page is open — or click below.
+            </p>
+            <Button size="sm" onClick={() => onStart(slot)} disabled={busy}>
+              <Link2 className="mr-1 h-4 w-4" /> Show QR code
+            </Button>
           </div>
         )}
         {st === 'off' && (
@@ -290,6 +310,7 @@ const PILL = {
   starting: 'bg-amber-100 text-amber-800',
   connecting: 'bg-amber-100 text-amber-800',
   disabled: 'bg-gray-100 text-gray-600',
+  idle: 'bg-gray-100 text-gray-600',
 };
 
 const WhatsAppSettings = () => {
@@ -341,19 +362,41 @@ const WhatsAppSettings = () => {
   useEffect(() => { if (tab === 'usage') loadStats(); }, [tab, loadStats]);
 
   // Poll connection while enabled (QR refreshes every ~20 s on the WhatsApp side).
+  // `watch=1` tells the backend an admin is looking, so un-linked numbers keep
+  // (or resume) showing a QR code; without it the sidecar pauses them.
+  const pollNow = useRef(null);
   useEffect(() => {
     if (!settings?.enabled) { setConn({ state: 'disabled' }); return undefined; }
     let stop = false;
+    let timer = null;
+    let last = null;
+    const schedule = () => {
+      clearTimeout(timer);
+      if (stop || document.hidden) return;
+      timer = setTimeout(tick, needsFastPoll(last) ? FAST_POLL_MS : SLOW_POLL_MS);
+    };
     const tick = async () => {
+      clearTimeout(timer);
       try {
-        const r = await axios.get('/api/whatsapp/connection');
+        const r = await axios.get('/api/whatsapp/connection', { params: { watch: 1 } });
+        last = r.data;
         if (!stop) setConn(r.data);
       } catch { /* keep last state */ }
+      schedule();
     };
+    const onVisibility = () => { if (document.hidden) clearTimeout(timer); else tick(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    // After an admin action the backend refreshes its status in the background.
+    pollNow.current = () => { clearTimeout(timer); if (!stop) timer = setTimeout(tick, 800); };
     tick();
-    const id = setInterval(tick, 3000);
-    return () => { stop = true; clearInterval(id); };
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+      pollNow.current = null;
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [settings?.enabled]);
+  const refreshSoon = () => pollNow.current && pollNow.current();
 
   const save = async (patch, okMsg) => {
     setSaving(true);
@@ -380,6 +423,7 @@ const WhatsAppSettings = () => {
       await axios.post('/api/whatsapp/logout', null, { params: { slot } });
       toast({ title: `${label} unlinked` });
       queryClient.invalidateQueries({ queryKey: ['whatsapp-status'] });
+      refreshSoon();
     } catch (e) {
       toast({ title: 'Error', description: errText(e, 'Failed to unlink'), variant: 'destructive' });
     } finally {
@@ -391,6 +435,7 @@ const WhatsAppSettings = () => {
     setSlotBusy(true);
     try {
       await axios.post(`/api/whatsapp/connection/${slot}/start`);
+      refreshSoon();
     } catch (e) {
       toast({ title: 'Error', description: errText(e, 'Could not start linking'), variant: 'destructive' });
     } finally {
@@ -405,6 +450,7 @@ const WhatsAppSettings = () => {
     try {
       await axios.post(`/api/whatsapp/connection/${slot}/reconnect`, null, { params: { reset_session: reset } });
       toast({ title: reset ? `${label}: session reset` : `${label}: retrying now` });
+      refreshSoon();
     } catch (e) {
       toast({ title: 'Error', description: errText(e, 'Could not reconnect'), variant: 'destructive' });
     } finally {
@@ -417,6 +463,7 @@ const WhatsAppSettings = () => {
     try {
       await axios.post('/api/whatsapp/service/restart');
       toast({ title: 'WhatsApp service restarting' });
+      refreshSoon();
     } catch (e) {
       toast({ title: 'Error', description: errText(e, 'Could not restart the WhatsApp service'), variant: 'destructive' });
     } finally {
@@ -506,7 +553,7 @@ const WhatsAppSettings = () => {
                     slot={sl}
                     session={{
                       ...(sessions[sl] || (sl === 'primary' ? conn : { state: 'off' })),
-                      ...(conn.message && ['unavailable', 'starting'].includes(conn.state) ? { message: conn.message } : {}),
+                      ...(conn.message && ['unavailable', 'starting', 'stopped'].includes(conn.state) ? { message: conn.message } : {}),
                     }}
                     onUnlink={unlink}
                     onStart={startSlot}

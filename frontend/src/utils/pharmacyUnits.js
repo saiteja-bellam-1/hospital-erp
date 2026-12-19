@@ -106,12 +106,38 @@ export function normalizeTabQtyToStrips(qtyTabs, qtyStrips, source) {
   return { qty_tabs: leftover, qty_strips: strips + whole };
 }
 
+/** For the Qty Tab input: the tabs typed REPLACE the line's strip count instead of
+ *  adding to it. 25 tabs (10/strip) → 2 strips + 5 tabs, however many strips the
+ *  line had before. Fewer tabs than one strip only change the loose tabs and keep
+ *  the strips (so editing the leftover "5" to "3" leaves the 2 strips alone). */
+export function tabEntryToStrips(qtyTabs, qtyStrips, source) {
+  const fromTabs = normalizeTabQtyToStrips(qtyTabs, 0, source);
+  if ((parseFloat(fromTabs.qty_strips) || 0) > 0) return fromTabs;
+  return { qty_tabs: fromTabs.qty_tabs, qty_strips: parseFloat(qtyStrips) || 0 };
+}
+
+/** Per-sale strip rate override on a POS line (admin roles), or null. */
+export function lineOverrideStripRate(line) {
+  const v = parseFloat(line?.override_strip_rate);
+  return Number.isFinite(v) && v > 0 ? roundMoney(v) : null;
+}
+
+/** Catalog strip rate for a line (batch → medicine master), ignoring any override. */
+export function lineCatalogStripRate(line) {
+  return stripSaleRate(linePricingSource(line), line?.rate_tier);
+}
+
+/** Strip rate the line is charged at — the override when set, else catalog. */
+export function lineStripRate(line) {
+  return lineOverrideStripRate(line) ?? lineCatalogStripRate(line);
+}
+
 /** Gross before discount — strip-exact when tabs are full strips. */
 export function lineGrossBeforeDiscount(line) {
   const src = linePricingSource(line);
   const normalized = normalizeTabQtyToStrips(line.qty_tabs, line.qty_strips, src);
-  const tabR = tabSaleRate(src, line.rate_tier);
-  const stripR = stripSaleRate(src, line.rate_tier);
+  const stripR = lineStripRate(line);
+  const tabR = tabSaleRate(src, line.rate_tier, stripR);
   return roundMoney(
     (parseFloat(normalized.qty_tabs) || 0) * tabR
     + (parseFloat(normalized.qty_strips) || 0) * stripR,

@@ -545,6 +545,17 @@ class PharmacySaleItem(Base):
     igst_pct = Column(Float, default=0.0)
     line_total = Column(Float, default=0.0)
     barcode_scanned = Column(Boolean, default=False)
+    # Per-sale rate override (pharmacy_admin / hospital_admin / super_admin only).
+    # `rate` above already holds the applied per-tab price; these columns keep
+    # the strip rate that was applied and the catalog strip rate it replaced.
+    rate_overridden = Column(Boolean, default=False)
+    original_strip_rate = Column(Float, nullable=True)
+    override_strip_rate = Column(Float, nullable=True)
+    rate_overridden_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    rate_override_reason = Column(String(300), nullable=True)
+    # Seller who asked for the override (equals rate_overridden_by_id when an
+    # admin applied it directly; differs when an admin approved on the spot).
+    rate_override_requested_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     sale = relationship("PharmacySale", back_populates="items")
     medicine = relationship("Medicine")

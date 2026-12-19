@@ -10,7 +10,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Badge } from '../../../components/ui/badge';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../../../components/ui/dialog';
 import { useToast } from '../../../hooks/use-toast';
-import { Search, Trash2, Receipt, Printer, Plus, ArrowLeftRight, AlertTriangle, ChevronDown, ChevronUp, User, Pencil } from 'lucide-react';
+import { ToastAction } from '../../../components/ui/toast';
+import { Search, Trash2, Receipt, Printer, Plus, ChevronDown, ChevronUp, User, Pencil } from 'lucide-react';
 import { errMsg } from '../PharmacyModule';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
 import PatientSearchPicker from '../../../components/PatientSearchPicker';
@@ -24,7 +25,10 @@ import {
   formatRatesHint,
   lineGrossBeforeDiscount,
   linePricingSource,
+  lineCatalogStripRate,
+  lineOverrideStripRate,
   normalizeTabQtyToStrips,
+  tabEntryToStrips,
   pharmacyNoSpinInputClass,
   stripSaleRate,
   supportsStripSale,
@@ -38,6 +42,9 @@ import { usePharmacyPermissions } from '../../../hooks/usePharmacyPermissions';
 import FormNavContainer from '../../../components/FormNavContainer';
 import { NAV_SKIP_ATTR, navCellProps } from '../../../utils/formNavigation';
 import { groupSaleItemsForCart, lineHasStockIssue, lineEditStoreStock } from './saleEditUtils';
+import { useAuth } from '../../../contexts/AuthContext';
+import { userRoleList } from '../../../components/admin/AdminOverride';
+import SaleRateOverrideDialog, { RATE_ADJUST_ROLES, RATE_OVERRIDE_RESET } from '../../../components/pharmacy/SaleRateOverrideDialog';
 
 function medicineNeedsDoctor(medicine) {
   if (!medicine) return false;
@@ -117,6 +124,15 @@ export default function SalesCounter() {
   const isEditing = Boolean(saleId);
   const { activeStoreId, activeStore, storeLocked } = usePharmacyStore();
   const { hasPerm } = usePharmacyPermissions();
+  const { user } = useAuth();
+  // Per-sale rate override: any seller may request one; pharmacy_admin /
+  // hospital_admin / super_admin apply it directly, everyone else needs an
+  // admin to approve it on the spot (username + password in the dialog).
+  const isRateAdmin = useMemo(
+    () => userRoleList(user).some((r) => RATE_ADJUST_ROLES.includes(r)),
+    [user],
+  );
+  const [rateEditIndex, setRateEditIndex] = useState(null);
 
   const [customer, setCustomer] = useState({
     patient_phone: '', patient_ip_id: '', patient_name: '', patient_address: '',
@@ -343,6 +359,12 @@ export default function SalesCounter() {
             batch_number: ln.batch_number || batch?.batch_number || null,
             original_need_qty,
             barcode_scanned: ln.barcode_scanned,
+            override_strip_rate: ln.override_strip_rate ?? null,
+            rate_override_reason: ln.rate_override_reason || '',
+            // Saved override: re-sending it unchanged needs no new approval.
+            stored_override_strip_rate: ln.override_strip_rate ?? null,
+            stored_override_approved_by: ln.rate_overridden_by_name || null,
+            rate_override_approved_by: ln.rate_overridden_by_name || null,
           };
         }));
         if (!cancelled) {
@@ -844,7 +866,23 @@ export default function SalesCounter() {
     return false;
   };
 
-  const updateLine = (i, patch) => setItems(s => s.map((x, idx) => idx === i ? { ...x, ...patch } : x));
+  const updateLine = (i, patch) => {
+    const cur = items[i];
+    // An admin approval is bound to the line's batch: switching batch voids it.
+    const voidsApproval = !!cur?.rate_override_approval
+      && Object.prototype.hasOwnProperty.call(patch, 'batch_id')
+      && (patch.batch_id || null) !== (cur.rate_override_approval_batch_id || null)
+      && !Object.prototype.hasOwnProperty.call(patch, 'rate_override_approval');
+    if (voidsApproval) {
+      toast({
+        title: 'Rate change removed',
+        description: `${cur.medicine?.name || 'Line'}: batch changed — ask the admin to approve the rate again.`,
+      });
+    }
+    setItems(s => s.map((x, idx) => (
+      idx === i ? { ...x, ...patch, ...(voidsApproval ? RATE_OVERRIDE_RESET : {}) } : x
+    )));
+  };
   const removeLine = (i) => setItems(s => s.filter((_, idx) => idx !== i));
 
   const openBatchPick = async (lineIndex, { rateOnly = false } = {}) => {
@@ -910,7 +948,7 @@ export default function SalesCounter() {
     const parsed = raw === '' ? 0 : parseFloat(raw);
     const tabs = Number.isNaN(parsed) ? 0 : parsed;
     const src = linePricingSource(ln);
-    updateLine(i, normalizeTabQtyToStrips(tabs, ln.qty_strips, src));
+    updateLine(i, tabEntryToStrips(tabs, ln.qty_strips, src));
   };
 
   const hsnForMedicine = (medicine) => {
@@ -977,6 +1015,51 @@ export default function SalesCounter() {
       },
     });
   };
+
+  // POS errors go to the bottom-right toast stack only (no banners in the header).
+  // Stock problems are toasted once per medicine/qty, debounced so typing a
+  // quantity doesn't fire a toast per keystroke.
+  const toastedStockKeys = useRef(new Set());
+  useEffect(() => {
+    if (loadingEdit) return undefined;
+    const timer = setTimeout(() => {
+      const current = new Set();
+      stockIssues.forEach((issue) => {
+        const key = `${issue.ln.medicine.id}:${issue.ln.batch_id || ''}:${issue.need}`;
+        current.add(key);
+        if (toastedStockKeys.current.has(key)) return;
+        const canTransfer = canRequestTransfer && issue.master > 0 && !isEditing;
+        toast({
+          variant: 'destructive',
+          title: `Not enough stock at ${activeStore?.code || 'this store'}`,
+          description: `${issue.ln.medicine.name}: need ${issue.need}, have ${issue.avail}`
+            + (issue.master > 0 ? ` (master has ${issue.master})` : ''),
+          action: canTransfer ? (
+            <ToastAction altText="Request transfer" onClick={() => requestTransfer(issue)}>
+              Request transfer
+            </ToastAction>
+          ) : undefined,
+        });
+      });
+      toastedStockKeys.current = current;
+    }, 600);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stockIssues, loadingEdit]);
+
+  const noStoreToasted = useRef(false);
+  useEffect(() => {
+    if (counterStoreId || loadingEdit || noStoreToasted.current) return;
+    const timer = setTimeout(() => {
+      noStoreToasted.current = true;
+      toast({
+        variant: 'destructive',
+        title: 'No pharmacy store for your account',
+        description: 'Ask an administrator to assign you to a store under Pharmacy → Stores.',
+      });
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [counterStoreId, loadingEdit, toast]);
 
   const validateSaleForm = () => {
     if (!counterStoreId) {
@@ -1065,6 +1148,11 @@ export default function SalesCounter() {
           discount_pct: parseFloat(ln.discount_pct || 0),
           batch_id: ln.batch_id || null,
           barcode_scanned: !!ln.barcode_scanned,
+          ...(lineOverrideStripRate(ln) != null ? {
+            rate: lineOverrideStripRate(ln),
+            rate_override_reason: (ln.rate_override_reason || '').trim() || null,
+            ...(ln.rate_override_approval ? { rate_override_approval: ln.rate_override_approval } : {}),
+          } : {}),
         })),
       };
       const r = isEditing
@@ -1159,33 +1247,6 @@ export default function SalesCounter() {
         <p className="text-center py-12 text-sm text-gray-500">Loading sale…</p>
       ) : (
       <>
-      {!counterStoreId && (
-        <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 shrink-0">
-          No pharmacy store is available for your account. Ask an administrator to assign you to a store under Pharmacy → Stores.
-        </div>
-      )}
-
-      {stockIssues.length > 0 && (
-        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 space-y-2 shrink-0">
-          <div className="flex items-center gap-2 text-sm font-medium text-red-900">
-            <AlertTriangle className="h-4 w-4" /> Some lines exceed stock at {activeStore?.code || 'this store'}
-          </div>
-          {stockIssues.map((issue, idx) => (
-            <div key={idx} className="flex flex-wrap items-center justify-between gap-2 text-sm text-red-800">
-              <span>
-                {issue.ln.medicine.name}: need {issue.need}, have {issue.avail}
-                {issue.master > 0 ? ` (master has ${issue.master})` : ''}
-              </span>
-              {canRequestTransfer && issue.master > 0 && !isEditing && (
-                <Button size="sm" variant="outline" className="h-7" onClick={() => requestTransfer(issue)}>
-                  <ArrowLeftRight className="h-3 w-3 mr-1" /> Request transfer
-                </Button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-
       <FormNavContainer mode="grid" className="grid grid-cols-1 xl:grid-cols-[minmax(280px,320px)_1fr] grid-rows-[auto_minmax(0,1fr)] xl:grid-rows-none gap-2 items-stretch flex-1 min-h-0">
       <Card className="order-2 xl:order-2 min-w-0 min-h-0 flex flex-col overflow-hidden rounded-none xl:rounded-lg border-x-0 xl:border-x">
         <CardHeader className="py-2 px-3 shrink-0 space-y-0">
@@ -1429,7 +1490,49 @@ export default function SalesCounter() {
                           value={displayPharmacyNumericInput(ln.discount_pct)} onChange={e => updateLine(i, { discount_pct: e.target.value })}
                           {...navCellProps(i, 3)} />
                       </td>
-                      <td className="py-2 pl-2 text-right align-top whitespace-nowrap">₹{calcSaleLine(ln).total.toFixed(2)}</td>
+                      <td className="py-2 pl-2 text-right align-top whitespace-nowrap">
+                        <div>₹{calcSaleLine(ln).total.toFixed(2)}</div>
+                        {(() => {
+                          const overrideRate = lineOverrideStripRate(ln);
+                          const catalogRate = lineCatalogStripRate(ln);
+                          const unit = supportsStripSale(pricing) ? '/strip' : '';
+                          const rateText = overrideRate != null ? (
+                            <span className="inline-flex flex-col items-end leading-tight">
+                              <span className="text-gray-400 line-through">₹{catalogRate.toFixed(2)}{unit}</span>
+                              <span className="text-amber-700 font-medium">₹{overrideRate.toFixed(2)}{unit}</span>
+                            </span>
+                          ) : (
+                            <span>₹{catalogRate.toFixed(2)}{unit}</span>
+                          );
+                          return (
+                            <div className="text-[10px] text-gray-500 mt-0.5 flex flex-col items-end gap-0.5">
+                              <button
+                                type="button"
+                                className="hover:text-blue-700 focus:outline-none focus-visible:underline"
+                                title={isRateAdmin ? 'Change rate for this sale' : 'Change rate for this sale (needs admin approval)'}
+                                {...{ [NAV_SKIP_ATTR]: '' }}
+                                onClick={() => setRateEditIndex(i)}
+                              >
+                                {rateText}
+                              </button>
+                              {overrideRate != null && (
+                                <Badge
+                                  variant="outline"
+                                  className="px-1 py-0 text-[9px] border-amber-400 text-amber-700"
+                                  title={ln.rate_override_reason || 'Rate changed for this sale'}
+                                >
+                                  edited
+                                </Badge>
+                              )}
+                              {overrideRate != null && ln.rate_override_approved_by && (
+                                <span className="text-[9px] text-amber-700" title="Admin who approved this rate">
+                                  approved by {ln.rate_override_approved_by}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
                       <td className="py-2 align-top">
                         <Button size="sm" variant="ghost" className="h-8 w-8 p-0" onClick={() => removeLine(i)}><Trash2 className="h-3 w-3 text-red-500" /></Button>
                       </td>
@@ -1741,6 +1844,18 @@ export default function SalesCounter() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <SaleRateOverrideDialog
+        open={rateEditIndex != null && !!items[rateEditIndex]}
+        line={rateEditIndex != null ? items[rateEditIndex] : null}
+        requireApproval={!isRateAdmin}
+        storeId={counterStoreId}
+        onOpenChange={(open) => { if (!open) setRateEditIndex(null); }}
+        onApply={(patch) => {
+          if (rateEditIndex != null) updateLine(rateEditIndex, patch);
+          setRateEditIndex(null);
+        }}
+      />
 
       <PharmacyBatchSelectDialog
         open={!!batchPick}

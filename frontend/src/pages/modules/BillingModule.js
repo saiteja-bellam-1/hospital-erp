@@ -23,6 +23,14 @@ import EditBillDialog, { canEditBill, canCancelBill, isPharmacyPosBill } from '.
 import { localDateString, localDateStringOffset, localWeekStart, localMonthStart, localLastMonthRange } from '../../utils/localDate';
 import ActionKpiCard from '../../components/dashboard/ActionKpiCard';
 import CollectPaymentDialog from '../../components/billing/CollectPaymentDialog';
+import { useToast } from '../../hooks/use-toast';
+import {
+  AdminReasonDialog, AdminRowActions, adminOverrideDelete, useIsOverrideAdmin,
+} from '../../components/admin/AdminOverride';
+import {
+  AdminAppointmentBillDialog, AdminBillEditDialog, AdminCreditNotesPanel, AdminPaymentDialog,
+  adminDeleteUrlForRow, adminTargetForRow,
+} from '../../components/billing/AdminBillingOverrides';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -159,6 +167,14 @@ const BillingModule = () => {
   const [pdfPreview, setPdfPreview] = useState(null);
   const [exporting, setExporting] = useState(false);
   const [editBill, setEditBill] = useState(null);
+
+  // Super Admin / Hospital Admin overrides (edit / hard delete with a reason)
+  const isOverrideAdmin = useIsOverrideAdmin();
+  const { toast } = useToast();
+  const [adminBillEditId, setAdminBillEditId] = useState(null);
+  const [adminAptEditId, setAdminAptEditId] = useState(null);
+  const [adminDeleteRow, setAdminDeleteRow] = useState(null);
+  const [adminPaymentTarget, setAdminPaymentTarget] = useState(null);
 
   const buildBillingParams = useCallback(() => {
     const params = new URLSearchParams();
@@ -328,6 +344,10 @@ const BillingModule = () => {
       openBillDetail(bill);
       return;
     }
+    if (isOverrideAdmin && adminTargetForRow(bill)?.kind === 'bill') {
+      openBillDetail(bill, true);
+      return;
+    }
     const path = getBillPdfPath(bill);
     if (path) {
       setPdfPreview({ title: `Bill — ${bill.reference || bill.patient_name}`, path, whatsapp: whatsappForBill(bill) });
@@ -403,9 +423,9 @@ const BillingModule = () => {
     }
   };
 
-  const openBillDetail = async (bill) => {
+  const openBillDetail = async (bill, forceBillTable = false) => {
     // Bills backed by the bills table use the detail endpoint
-    if (bill.type === 'admission' || bill.type === 'consolidated' || bill.type === 'day_care' || bill.type === 'physiotherapy') {
+    if (forceBillTable || bill.type === 'admission' || bill.type === 'consolidated' || bill.type === 'day_care' || bill.type === 'physiotherapy') {
       setDetailBill(bill);
       setDetailLoading(true);
       setSplits([]);
@@ -430,6 +450,22 @@ const BillingModule = () => {
       setDetailBill(bill);
       setDetailData(null);
     }
+  };
+
+  const refreshDetail = async () => {
+    fetchBills();
+    if (!detailBill?.bill_id || !detailData) return;
+    try {
+      const res = await axios.get(`/api/hospital/billing/bills/${detailBill.bill_id}`);
+      setDetailData(res.data);
+    } catch (_) { /* bill may have been deleted */ }
+  };
+
+  const openAdminEdit = (bill) => {
+    const t = adminTargetForRow(bill);
+    if (!t) return;
+    if (t.kind === 'bill') setAdminBillEditId(t.id);
+    else if (t.kind === 'appointment') setAdminAptEditId(t.id);
   };
 
   const openSplitEditor = () => {
@@ -1255,12 +1291,18 @@ const BillingModule = () => {
                                     <Ban className="w-3 h-3" />
                                   </Button>
                                 )}
-                                {(bill.payment_status === 'cancelled') && bill.bill_id && (
+                                {(bill.payment_status === 'cancelled') && bill.bill_id && !(isOverrideAdmin && adminTargetForRow(bill)) && (
                                   <Button size="sm" variant="ghost" className="h-6 text-[10px] text-red-600 hover:text-red-800 hover:bg-red-50 px-2"
                                     onClick={() => setDeleteBill(bill)}
                                     title="Delete cancelled bill">
                                     <Trash2 className="w-3 h-3" />
                                   </Button>
+                                )}
+                                {adminTargetForRow(bill) && (
+                                  <AdminRowActions
+                                    onEdit={adminTargetForRow(bill).kind !== 'canteen' ? () => openAdminEdit(bill) : undefined}
+                                    onDelete={() => setAdminDeleteRow(bill)}
+                                  />
                                 )}
                               </div>
                             </td>
@@ -1425,11 +1467,21 @@ const BillingModule = () => {
                               PDF
                             </Button>
                           )}
+                          {p.payment_method_name !== 'credit_note' && detailBill?.type !== 'admission' && (
+                            <AdminRowActions
+                              onEdit={() => setAdminPaymentTarget({ mode: 'edit', kind: 'bill', payment: { id: p.id, amount: p.amount_paid, payment_method: p.payment_method_name, payment_date: p.payment_date, reference: p.transaction_reference } })}
+                              onDelete={() => setAdminPaymentTarget({ mode: 'delete', kind: 'bill', payment: { id: p.id, amount: p.amount_paid, payment_method: p.payment_method_name, payment_date: p.payment_date, reference: p.transaction_reference } })}
+                            />
+                          )}
                         </div>
                       </div>
                     ))}
                   </div>
                 </div>
+              )}
+
+              {detailBill?.bill_id && detailBill?.type !== 'admission' && (
+                <AdminCreditNotesPanel billId={detailBill.bill_id} onChanged={refreshDetail} />
               )}
 
               {/* Bill Splits (admission only) */}
@@ -1503,7 +1555,19 @@ const BillingModule = () => {
                     <Ban className="h-4 w-4 mr-1" /> Cancel Bill
                   </Button>
                 )}
-                {detailData.status !== 'cancelled' && detailData.amount_paid === 0 && (
+                {isOverrideAdmin && adminTargetForRow(detailBill)?.kind === 'bill' && (
+                  <>
+                    <Button variant="outline" size="sm" className="text-blue-700 border-blue-300"
+                      onClick={() => setAdminBillEditId(detailBill.bill_id)}>
+                      <Pencil className="h-4 w-4 mr-1" /> Edit / Discount / Tax (admin)
+                    </Button>
+                    <Button variant="outline" size="sm" className="text-red-700 border-red-300"
+                      onClick={() => setAdminDeleteRow(detailBill)}>
+                      <Trash2 className="h-4 w-4 mr-1" /> Delete bill (admin)
+                    </Button>
+                  </>
+                )}
+                {detailData.status !== 'cancelled' && detailData.amount_paid === 0 && !(isOverrideAdmin && adminTargetForRow(detailBill)?.kind === 'bill') && (
                   <>
                     <Button variant="outline" size="sm" onClick={() => openAdjustDialog('discount')}>
                       Apply Discount
@@ -1583,6 +1647,7 @@ const BillingModule = () => {
           ? [{ value: 'cash', label: 'Cash' }, { value: 'upi', label: 'UPI' }, { value: 'card', label: 'Card' }]
           : undefined}
         onSuccess={() => fetchBills()}
+        adminPaymentKind={['consultation', 'canteen'].includes(servicePayRow?.type) ? 'service' : null}
       />
 
       {/* Payment Dialog */}
@@ -2071,6 +2136,37 @@ const BillingModule = () => {
         path={pdfPreview?.path || null}
         filename="invoice.pdf"
         whatsapp={pdfPreview?.whatsapp || null}
+      />
+
+      <AdminBillEditDialog
+        billId={adminBillEditId}
+        onClose={() => setAdminBillEditId(null)}
+        onDone={refreshDetail}
+      />
+      <AdminAppointmentBillDialog
+        appointmentId={adminAptEditId}
+        onClose={() => setAdminAptEditId(null)}
+        onDone={() => fetchBills()}
+      />
+      <AdminPaymentDialog
+        target={adminPaymentTarget}
+        onClose={() => setAdminPaymentTarget(null)}
+        onDone={refreshDetail}
+      />
+      <AdminReasonDialog
+        open={!!adminDeleteRow}
+        mode="delete"
+        title={`Delete bill ${adminDeleteRow?.reference || adminDeleteRow?.bill_number || ''}`}
+        description="Permanently deletes this bill with its items, payments, refunds and credit notes — no need to cancel first. Linked consultations, lab orders and orders become unbilled again; catch-up sources are purged (pharmacy stock restored). Day-wise collections are recalculated."
+        onCancel={() => setAdminDeleteRow(null)}
+        onConfirm={async (reason) => {
+          await adminOverrideDelete(adminDeleteUrlForRow(adminDeleteRow), reason);
+          toast({ title: 'Bill deleted', description: 'Collections and reports recalculated.' });
+          setAdminDeleteRow(null);
+          setDetailBill(null);
+          setDetailData(null);
+          fetchBills();
+        }}
       />
 
       <EditBillDialog

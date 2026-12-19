@@ -37,6 +37,10 @@ import DischargeHistory from './inpatient/discharge/DischargeHistory';
 import CanteenOrderPanel from './canteen/CanteenOrderPanel';
 import DischargeSummaryEditor from './inpatient/DischargeSummaryEditor';
 import DischargeSummaryTemplatePage from './inpatient/DischargeSummaryTemplatePage';
+import { useFinanceOverride, FinanceRowActions } from './inpatient/AdminFinanceOverrides';
+import { useAdminRecordOverride } from '../../components/inpatient/AdminRecordOverride';
+import AdmissionRecordsPanel from '../../components/inpatient/AdmissionRecordsPanel';
+import CodeBlueEventsList from '../../components/inpatient/CodeBlueEventsList';
 import TakeHomeMedicinesSection from '../../components/prescription/TakeHomeMedicinesSection';
 import {
   Plus, Search, Edit2, Trash2, Bed, Activity, Clock, User, Users,
@@ -998,6 +1002,65 @@ const InpatientModule = () => {
       setTpaList(res.data || []);
     } catch { setTpaList([]); }
   }, []);
+
+  // Admin (super/hospital admin) edit + hard delete of money records.
+  // After any change, reload every bill / deposit / insurance view.
+  const { openOverride: openFinanceOverride, overrideDialog: financeOverrideDialog } = useFinanceOverride({
+    onDone: () => {
+      const id = activityAdmission?.id;
+      if (!id) return;
+      fetchBill(id);
+      fetchDeposits(id);
+      fetchBalance(id);
+      fetchAdmissionBills(id);
+      fetchAncillaryCharges(id);
+      fetchInsuranceLedger(id);
+      fetchAdmissionPackage(id);
+    },
+  });
+
+  // Admin (super/hospital admin) edit + hard delete of clinical / admission
+  // records (backend: routes/admin_override_inpatient.py). Refresh what changed.
+  const adminRecord = useAdminRecordOverride((entity, row, mode) => {
+    const id = activityAdmission?.id;
+    switch (entity) {
+      case 'admissions':
+        fetchAdmissions('admitted', admissionsPage);
+        fetchRooms();
+        if (mode === 'delete' && id && id === row?.id) setActivityAdmission(null);
+        break;
+      case 'visits':
+        if (id) { fetchVisits(id); fetchBill(id); fetchAdmissionBills(id); }
+        break;
+      case 'nursing-notes': if (id) fetchNursingNotes(id); break;
+      case 'vitals': if (id) fetchVitals(id); break;
+      case 'mar': if (id) fetchMAR(id, marDate); break;
+      case 'io': if (id) { fetchIoEntries(id, ioDate); fetchIoBalance(id, ioDate); } break;
+      case 'consents': if (id) fetchConsents(id); break;
+      case 'documents': if (id) fetchAdmissionDocs(id); break;
+      case 'nurse-assignments': if (id) fetchNurseAssignments(id); break;
+      case 'transfers': if (id) { fetchTransferHistory(id); fetchBill(id); } break;
+      case 'loa': if (loaDialog.admissionId) fetchLoaList(loaDialog.admissionId); break;
+      case 'maintenance': fetchMaintenance(); break;
+      case 'ot':
+        fetchOTSchedules();
+        if (id) { fetchBill(id); fetchAdmissionBills(id); }
+        break;
+      case 'reservations': fetchReservations(); break;
+      case 'mortality':
+      case 'discharges':
+        fetchMortalityList();
+        fetchAdmissions('admitted', admissionsPage);
+        fetchRooms();
+        break;
+      case 'beds':
+        if (selectedRoomForBeds?.id) fetchBeds(selectedRoomForBeds.id);
+        fetchRooms();
+        break;
+      case 'room-types': fetchRoomTypeRates(); break;
+      default: break;
+    }
+  });
 
   const fetchRoomTypeRates = useCallback(async () => {
     try {
@@ -3546,6 +3609,10 @@ const InpatientModule = () => {
 
                 {admissionSubTab === 'drafts' ? (
                   <AdmissionDraftsList
+                    canAdmit={ip('admit_patients')}
+                    canFillCaseSheet={
+                      ip('admit_patients') || ip('write_discharge_summary') || ip('manage_nursing_notes')
+                    }
                     onResume={(adm) => {
                       setInitialAdmitPatient(null);
                       setResumeAdmissionId(adm.id);
@@ -3637,6 +3704,7 @@ const InpatientModule = () => {
                             <td className="py-2 text-sm">{daysSince(adm.admission_date)}</td>
                             <td className="py-2">
                               <div className="flex gap-1" onClick={e => e.stopPropagation()}>
+                                {adminRecord.actions('admissions', adm)}
                                 {adm.status === 'admitted' && isClinicalDischargeOnly && (
                                   <Button variant="ghost" size="sm" className="text-blue-600" onClick={() => openDischargeCheckout(adm)} title="Write discharge summary">
                                     <FileText className="h-4 w-4" />
@@ -3870,6 +3938,7 @@ const InpatientModule = () => {
                         operations: { label: 'Operations', tabs: [
                           { v: 'staff', l: 'Staff' },
                           { v: 'docs', l: 'Docs' },
+                          { v: 'records', l: 'Records' },
                         ]},
                       };
                       const groupOf = (tab) => Object.entries(TAB_GROUPS).find(([, g]) => g.tabs.some(t => t.v === tab))?.[0] || 'clinical';
@@ -3922,6 +3991,7 @@ const InpatientModule = () => {
                                   </div>
                                   <div className="flex items-center gap-2">
                                     <span className="text-gray-600">₹{parseFloat(v.charge_amount || 0).toFixed(2)}</span>
+                                    {adminRecord.actions('visits', v)}
                                     {v.billed ? (
                                       <Badge className="bg-green-100 text-green-800 text-xs">Billed</Badge>
                                     ) : (
@@ -3980,6 +4050,7 @@ const InpatientModule = () => {
                                       <span className="text-gray-500 text-xs">by {n.nurse_name || 'N/A'}</span>
                                     </div>
                                     <div className="flex items-center gap-1">
+                                      {adminRecord.actions('nursing-notes', n)}
                                       <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => {
                                         setEditingNursingNote(n);
                                         setNursingNoteForm({ shift: n.shift, note_type: n.note_type, content: n.content });
@@ -4137,9 +4208,12 @@ const InpatientModule = () => {
                                     )}
                                     <p className="text-xs text-gray-600">Includes: {(billData.package.included_services || []).join(', ') || 'core only'}</p>
                                   </div>
-                                  <Button variant="ghost" size="sm" onClick={() => setConfirmState({ open: true, title: 'Remove package?', description: 'Bill will revert to itemised mode.', onConfirm: () => { setConfirmState({ open: false }); handleRemovePackage(); } })}>
-                                    <X className="h-4 w-4" />
-                                  </Button>
+                                  <div className="flex items-center">
+                                    <FinanceRowActions kind="package" row={admissionPackage} openOverride={openFinanceOverride} />
+                                    <Button variant="ghost" size="sm" onClick={() => setConfirmState({ open: true, title: 'Remove package?', description: 'Bill will revert to itemised mode.', onConfirm: () => { setConfirmState({ open: false }); handleRemovePackage(); } })}>
+                                      <X className="h-4 w-4" />
+                                    </Button>
+                                  </div>
                                 </div>
                               </div>
                             )}
@@ -4163,6 +4237,7 @@ const InpatientModule = () => {
                                           onClick={() => handlePrintBillPdf(activityAdmission.id, b.id)}>
                                           <Eye className="h-3 w-3 mr-1" />View
                                         </Button>
+                                        <FinanceRowActions kind="bill" row={b} openOverride={openFinanceOverride} />
                                         {b.status !== 'cancelled' && (
                                           <>
                                             <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => openSplitDialog(b)}>Split</Button>
@@ -4394,7 +4469,8 @@ const InpatientModule = () => {
                                                 ? <Badge variant="outline" className="text-[10px]">billed</Badge>
                                                 : <Badge variant="secondary" className="text-[10px]">open</Badge>}
                                             </td>
-                                            <td className="px-1 py-1.5">
+                                            <td className="px-1 py-1.5 whitespace-nowrap">
+                                              <FinanceRowActions kind="ancillary" row={c} openOverride={openFinanceOverride} />
                                               {!c.billed && (
                                                 <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-red-600"
                                                   onClick={() => setConfirmState({
@@ -4501,9 +4577,12 @@ const InpatientModule = () => {
                                         </td>
                                         <td className="px-2 py-1.5">{d.received_by_name || '–'}</td>
                                         <td className="px-2 py-1.5">
-                                          <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => handlePrintDepositReceipt(d.id)}>
-                                            <FileText className="h-3.5 w-3.5" />
-                                          </Button>
+                                          <div className="flex items-center">
+                                            <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => handlePrintDepositReceipt(d.id)}>
+                                              <FileText className="h-3.5 w-3.5" />
+                                            </Button>
+                                            <FinanceRowActions kind="deposit" row={d} openOverride={openFinanceOverride} />
+                                          </div>
                                         </td>
                                       </tr>
                                     ))}
@@ -4556,6 +4635,7 @@ const InpatientModule = () => {
                                     )}
                                   </div>
                                   <div className="flex gap-1">
+                                    {adminRecord.actions('consents', c)}
                                     <Button size="sm" variant="ghost" className="h-7" onClick={() => handlePrintConsent(
                                       c.id,
                                       (c.template_name
@@ -4601,9 +4681,12 @@ const InpatientModule = () => {
                                     <span className="text-xs text-gray-500 ml-2">{a.assignment_date && new Date(a.assignment_date).toLocaleDateString()}</span>
                                     {a.notes && <p className="text-xs text-gray-500 mt-0.5">{a.notes}</p>}
                                   </div>
-                                  <Button size="sm" variant="ghost" className="h-6 w-6 p-0" onClick={() => handleRemoveNurseAssignment(a.id)}>
-                                    <Trash2 className="h-3.5 w-3.5 text-red-500" />
-                                  </Button>
+                                  <div className="flex items-center">
+                                    {adminRecord.actions('nurse-assignments', a, { noDelete: true })}
+                                    <Button size="sm" variant="ghost" className="h-6 w-6 p-0" onClick={() => handleRemoveNurseAssignment(a.id)}>
+                                      <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                                    </Button>
+                                  </div>
                                 </div>
                               ))}
                             </div>
@@ -4646,6 +4729,7 @@ const InpatientModule = () => {
                                         {t.transfer_note && <p className="text-xs italic text-gray-600 mt-0.5">{t.transfer_note}</p>}
                                         <p className="text-xs text-gray-400 mt-1">{new Date(t.transferred_at).toLocaleString()} by {t.transferred_by_name || '—'}</p>
                                       </div>
+                                      {adminRecord.actions('transfers', t)}
                                       {t.status === 'pending' && (
                                         <div className="flex gap-1">
                                           <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => handleAcceptTransfer(t.id)}>Accept</Button>
@@ -4689,7 +4773,7 @@ const InpatientModule = () => {
                                 ) : (
                                   <table className="w-full text-xs">
                                     <thead className="text-left text-gray-500">
-                                      <tr><th className="py-1">Date</th><th>Reference</th><th>Status</th><th className="text-right">Amount</th></tr>
+                                      <tr><th className="py-1">Date</th><th>Reference</th><th>Status</th><th className="text-right">Amount</th><th></th></tr>
                                     </thead>
                                     <tbody>
                                       {schemeApprovals.map(a => (
@@ -4698,6 +4782,7 @@ const InpatientModule = () => {
                                           <td>{a.approval_reference || '—'}</td>
                                           <td>{a.status}</td>
                                           <td className="text-right">{inr(a.amount)}</td>
+                                          <td className="text-right"><FinanceRowActions kind="scheme_approval" row={a} openOverride={openFinanceOverride} /></td>
                                         </tr>
                                       ))}
                                     </tbody>
@@ -4712,7 +4797,7 @@ const InpatientModule = () => {
                                 ) : (
                                   <table className="w-full text-xs">
                                     <thead className="text-left text-gray-500">
-                                      <tr><th className="py-1">Receipt</th><th>Method</th><th>Reference</th><th className="text-right">Amount</th></tr>
+                                      <tr><th className="py-1">Receipt</th><th>Method</th><th>Reference</th><th className="text-right">Amount</th><th></th></tr>
                                     </thead>
                                     <tbody>
                                       {payerDeposits.map(d => (
@@ -4721,6 +4806,7 @@ const InpatientModule = () => {
                                           <td>{d.payment_method}</td>
                                           <td>{d.reference_number || '—'}</td>
                                           <td className="text-right">{d.deposit_type === 'refund' ? '-' : ''}{inr(d.amount)}</td>
+                                          <td className="text-right"><FinanceRowActions kind="deposit" row={d} openOverride={openFinanceOverride} /></td>
                                         </tr>
                                       ))}
                                     </tbody>
@@ -4735,7 +4821,7 @@ const InpatientModule = () => {
                                 ) : (
                                   <table className="w-full text-xs">
                                     <thead className="text-left text-gray-500">
-                                      <tr><th className="py-1">Provider</th><th>TPA</th><th>Status</th><th className="text-right">Requested</th><th className="text-right">Approved</th></tr>
+                                      <tr><th className="py-1">Provider</th><th>TPA</th><th>Status</th><th className="text-right">Requested</th><th className="text-right">Approved</th><th></th></tr>
                                     </thead>
                                     <tbody>
                                       {admissionPreauths.map(p => (
@@ -4745,6 +4831,7 @@ const InpatientModule = () => {
                                           <td>{p.status}</td>
                                           <td className="text-right">{inr(p.requested_amount)}</td>
                                           <td className="text-right">{p.approved_amount != null ? inr(p.approved_amount) : '—'}</td>
+                                          <td className="text-right"><FinanceRowActions kind="preauth" row={p} openOverride={openFinanceOverride} /></td>
                                         </tr>
                                       ))}
                                     </tbody>
@@ -4759,7 +4846,7 @@ const InpatientModule = () => {
                                 ) : (
                                   <table className="w-full text-xs">
                                     <thead className="text-left text-gray-500">
-                                      <tr><th className="py-1">Bill</th><th>Payer</th><th>Status</th><th className="text-right">Amount</th></tr>
+                                      <tr><th className="py-1">Bill</th><th>Payer</th><th>Status</th><th className="text-right">Amount</th><th></th></tr>
                                     </thead>
                                     <tbody>
                                       {insuranceSplits.map(s => (
@@ -4768,6 +4855,7 @@ const InpatientModule = () => {
                                           <td>{s.tpa_name || s.payer_name} ({s.payer_type})</td>
                                           <td>{s.payment_status}{s.payment_reference ? ` · ${s.payment_reference}` : ''}</td>
                                           <td className="text-right">{inr(s.amount)}</td>
+                                          <td className="text-right"><FinanceRowActions kind="split" row={s} openOverride={openFinanceOverride} /></td>
                                         </tr>
                                       ))}
                                     </tbody>
@@ -5072,6 +5160,7 @@ const InpatientModule = () => {
                                     </div>
                                   </div>
                                   <div className="flex gap-1 shrink-0">
+                                    {adminRecord.actions('documents', doc)}
                                     <Button
                                       variant="ghost"
                                       size="sm"
@@ -5180,7 +5269,8 @@ const InpatientModule = () => {
                                         ) : '–'}
                                       </td>
                                       <td className="px-2 py-1.5">{v.recorded_by_name || '–'}</td>
-                                      <td className="px-2 py-1.5">
+                                      <td className="px-2 py-1.5 whitespace-nowrap">
+                                        {adminRecord.actions('vitals', v)}
                                         {canRecordVitals && (
                                           <Button variant="ghost" size="sm" className="h-6 w-6 p-0"
                                             onClick={() => setConfirmState({ open: true, title: 'Delete vitals?', description: 'This entry will be removed. A copy is kept in the audit log.', onConfirm: () => { setConfirmState({ open: false }); handleDeleteVitals(v.id); } })}>
@@ -5251,6 +5341,7 @@ const InpatientModule = () => {
                                       {d.reason_if_not_given && <div className="text-xs italic text-orange-700 mt-1">Reason: {d.reason_if_not_given}</div>}
                                       {d.notes && <div className="text-xs text-gray-600 mt-1">Notes: {d.notes}</div>}
                                     </div>
+                                    {adminRecord.actions('mar', d)}
                                     {d.status === 'scheduled' && (
                                       <Button size="sm" onClick={() => openAdministerDialog(d)}>
                                         <Check className="h-4 w-4 mr-1" /> Administer
@@ -5338,7 +5429,8 @@ const InpatientModule = () => {
                                     <td className="px-2 py-1.5 capitalize">{e.category.replace(/_/g, ' ')}</td>
                                     <td className="px-2 py-1.5 text-right font-semibold">{e.amount_ml}</td>
                                     <td className="px-2 py-1.5 text-xs">{e.recorded_by_name || '–'}</td>
-                                    <td className="px-2 py-1.5">
+                                    <td className="px-2 py-1.5 whitespace-nowrap">
+                                      {adminRecord.actions('io', e, { noDelete: true })}
                                       <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => handleDeleteIO(e.id)}>
                                         <Trash2 className="h-3.5 w-3.5 text-red-500" />
                                       </Button>
@@ -5349,6 +5441,11 @@ const InpatientModule = () => {
                             </table>
                           </div>
                         )}
+                      </TabsContent>
+
+                      {/* Records sub-tab — handovers, code blue, gate pass, DAMA, body release, meal orders */}
+                      <TabsContent value="records" className="space-y-3 mt-3">
+                        <AdmissionRecordsPanel admission={activityAdmission} can={ip} />
                       </TabsContent>
 
                       {/* Allergies sub-tab */}
@@ -5543,6 +5640,7 @@ const InpatientModule = () => {
                       {m.description && <p className="text-xs text-gray-500 mt-0.5 truncate">{m.description}</p>}
                       {m.assigned_to && <p className="text-xs text-gray-400">Assigned: {m.assigned_to}</p>}
                     </div>
+                    {adminRecord.actions('maintenance', m)}
                     {m.status !== 'completed' && (
                       <div className="flex gap-1 flex-shrink-0">
                         {m.status === 'open' && <button onClick={() => handleUpdateMaintenance(m.id, { status: 'in_progress' })} className="text-xs px-2 py-1 bg-blue-50 text-blue-600 rounded hover:bg-blue-100">Start</button>}
@@ -5733,6 +5831,7 @@ const InpatientModule = () => {
                         </p>
                       </div>
                       <div className="flex gap-1">
+                        {adminRecord.actions('ot', ot)}
                         {ot.status === 'scheduled' && (
                           <>
                             <Button size="sm" variant="outline" onClick={() => handleUpdateOTStatus(ot.id, 'in_progress')}>Start</Button>
@@ -6112,6 +6211,7 @@ const InpatientModule = () => {
                             <p className="text-xs text-gray-400 mt-1">Created by {r.reserved_by_name || '—'}</p>
                           </div>
                           <div className="flex gap-1">
+                            {adminRecord.actions('reservations', r)}
                             {r.patient_id && ip('admit_patients') && (
                               <Button size="sm" variant="outline" onClick={() => { setConvertingReservation(r); setConvertForm({ admitting_doctor_id: '', admission_type: 'elective', admission_reason: '', condition_on_admission: 'stable' }); setShowConvertReservationDialog(true); }}>Convert to Admission</Button>
                             )}
@@ -6168,6 +6268,9 @@ const InpatientModule = () => {
                 )}
               </div>
 
+              {/* Code Blue / RRT */}
+              {ip('view_occupancy') && <CodeBlueEventsList />}
+
               {/* Mortality */}
               <div>
                 <h3 className="text-md font-semibold mb-2 flex items-center gap-1.5"><Skull className="h-4 w-4" /> Mortality Records ({mortalityList.length})</h3>
@@ -6197,6 +6300,8 @@ const InpatientModule = () => {
                               </div>
                             </div>
                             <div className="flex gap-1 flex-wrap justify-end">
+                              {adminRecord.actions('mortality', m, { id: m.discharge_id, editLabel: 'Edit mortality', deleteLabel: 'Clear mortality details' })}
+                              {adminRecord.actions('discharges', m, { id: m.discharge_id, noEdit: true, deleteLabel: 'Undo discharge' })}
                               <Button size="sm" variant="outline" onClick={() => openMortalityDialog({ id: m.admission_id, discharge: m })}>Edit Details</Button>
                               <Button size="sm" variant="outline" onClick={() => openBodyRelease(m.admission_id)}>
                                 Body Release
@@ -6434,7 +6539,10 @@ const InpatientModule = () => {
                         <tbody>
                           {roomTypeRates.map(r => (
                             <tr key={r.room_type} className="border-t">
-                              <td className="px-4 py-2 font-medium">{r.room_type_label}</td>
+                              <td className="px-4 py-2 font-medium">
+                                {r.room_type_label}
+                                {adminRecord.actions('room-types', { ...r, label: r.room_type_label }, { id: r.room_type })}
+                              </td>
                               <td className="px-4 py-2">
                                 <Input
                                   type="number"
@@ -6999,6 +7107,7 @@ const InpatientModule = () => {
                       </span>
                       <span className="text-xs text-gray-500 truncate max-w-md">{l.reason}</span>
                     </div>
+                    {adminRecord.actions('loa', l)}
                     {l.status === 'active' && (
                       <div className="flex gap-1">
                         <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => handleLoaAction(l.id, 'return')}>Returned</Button>
@@ -7552,6 +7661,9 @@ const InpatientModule = () => {
       </Dialog>
 
       {/* Bill Split Dialog */}
+      {financeOverrideDialog}
+      {adminRecord.dialog}
+
       <Dialog open={showSplitDialog} onOpenChange={setShowSplitDialog}>
         <DialogContent className="max-w-2xl">
           <DialogHeader><DialogTitle>Split Bill — {billForSplit?.bill_number}</DialogTitle></DialogHeader>
@@ -9549,6 +9661,7 @@ const InpatientModule = () => {
                           <Activity className="h-3 w-3" />
                         </Button>
                       )}
+                      {adminRecord.actions('beds', bed)}
                       {!bed.current_admission_id && (
                         <Button variant="ghost" size="sm" className="text-red-500 h-7"
                           onClick={() => handleDeleteBed(bed.id)} title="Delete">

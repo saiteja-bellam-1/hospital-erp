@@ -15,6 +15,7 @@ import { useToast } from '../../../hooks/use-toast';
 import PatientSearchPicker from '../../../components/PatientSearchPicker';
 import { errorDetail } from '../../../utils/apiErrors';
 import { Plus, Trash2, Upload, Download, Paperclip } from 'lucide-react';
+import { useFinanceOverride, FinanceRowActions } from './AdminFinanceOverrides';
 
 const STATUS_COLOR = {
   requested: 'bg-blue-100 text-blue-800',
@@ -112,6 +113,8 @@ export default function PreAuthorisationsTab({ canManage = false }) {
   useEffect(() => {
     fetchPreauths();
   }, [fetchPreauths]);
+
+  const { openOverride, overrideDialog } = useFinanceOverride({ onDone: () => fetchPreauths() });
 
   useEffect(() => {
     fetchTpaList();
@@ -346,16 +349,20 @@ export default function PreAuthorisationsTab({ canManage = false }) {
                       {(p.expansions || []).length > 0 && (
                         <div className="mt-2 space-y-1">
                           {p.expansions.map((e) => (
-                            <div key={e.id} className="text-xs text-gray-500">
-                              Expansion {e.status}: {inr(e.requested_amount)}
-                              {e.approved_amount > 0 && <> · approved {inr(e.approved_amount)}</>}
-                              {e.reason ? <> · {e.reason}</> : null}
+                            <div key={e.id} className="text-xs text-gray-500 flex items-center gap-1">
+                              <span>
+                                Expansion {e.status}: {inr(e.requested_amount)}
+                                {e.approved_amount > 0 && <> · approved {inr(e.approved_amount)}</>}
+                                {e.reason ? <> · {e.reason}</> : null}
+                              </span>
+                              <FinanceRowActions kind="expansion" row={e} openOverride={openOverride} />
                             </div>
                           ))}
                         </div>
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1 justify-end shrink-0">
+                      <FinanceRowActions kind="preauth" row={p} openOverride={openOverride} />
                       {canManage && p.status === 'requested' && (
                         <Button
                           size="sm"
@@ -669,6 +676,8 @@ export default function PreAuthorisationsTab({ canManage = false }) {
           )}
         </DialogContent>
       </Dialog>
+
+      {overrideDialog}
 
       <ConfirmDialog
         open={confirmState.open}

@@ -6,6 +6,8 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { DEFAULT_PAYMENT_METHODS } from './PaymentCollectionFields';
+import { AdminRowActions } from '../admin/AdminOverride';
+import { AdminPaymentDialog } from './AdminBillingOverrides';
 
 const money = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -60,12 +62,17 @@ export default function CollectPaymentDialog({
   onSuccess,
   mapInfo = (d) => d,
   mapBody = (b) => b,
+  // 'service' (service_payments ledger) or 'bill' (payments table): lets
+  // Super Admin / Hospital Admin edit or delete a listed receipt.
+  adminPaymentKind = null,
 }) {
   const [info, setInfo] = useState(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [form, setForm] = useState({ amount: '', payment_method: methods[0]?.value || 'cash', reference: '', notes: '' });
+  const [adminTarget, setAdminTarget] = useState(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     if (!open || !infoUrl) return;
@@ -88,7 +95,7 @@ export default function CollectPaymentDialog({
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, infoUrl]);
+  }, [open, infoUrl, reloadKey]);
 
   const balance = Number(info?.balance_due || 0);
   const amount = Number(form.amount);
@@ -144,7 +151,15 @@ export default function CollectPaymentDialog({
                       {p.payment_date ? new Date(p.payment_date).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—'}
                       {' · '}{(p.payment_method || 'cash').toUpperCase()}
                     </span>
-                    <span className="font-medium">{money(p.amount)}</span>
+                    <span className="flex items-center gap-1">
+                      <span className="font-medium">{money(p.amount)}</span>
+                      {adminPaymentKind && p.id && (
+                        <AdminRowActions
+                          onEdit={() => setAdminTarget({ mode: 'edit', kind: adminPaymentKind, payment: p })}
+                          onDelete={() => setAdminTarget({ mode: 'delete', kind: adminPaymentKind, payment: p })}
+                        />
+                      )}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -194,6 +209,11 @@ export default function CollectPaymentDialog({
           )}
         </div>
       </DialogContent>
+      <AdminPaymentDialog
+        target={adminTarget}
+        onClose={() => setAdminTarget(null)}
+        onDone={() => { setReloadKey((k) => k + 1); onSuccess?.(null); }}
+      />
     </Dialog>
   );
 }
