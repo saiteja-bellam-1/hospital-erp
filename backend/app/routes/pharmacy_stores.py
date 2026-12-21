@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func as sa_func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.hospital import Hospital
 from app.models.pharmacy import (
@@ -85,6 +85,14 @@ class UserStoreAssignIn(BaseModel):
     store_ids: List[int] = Field(default_factory=list)
 
 
+def _store_name_lookup(db: Session, store_ids) -> dict:
+    """{store_id: name} for the given ids in one query."""
+    ids = {i for i in store_ids if i is not None}
+    if not ids:
+        return {}
+    return dict(db.query(PharmacyStore.id, PharmacyStore.name).filter(PharmacyStore.id.in_(ids)).all())
+
+
 @router.get("/stores/settings", response_model=StoreSettingsOut)
 def get_store_settings(
     db: Session = Depends(get_db),
@@ -93,11 +101,11 @@ def get_store_settings(
     hosp = db.query(Hospital).filter(Hospital.id == current_user.hospital_id).first()
     stores = list_accessible_stores(db, current_user, active_only=False)
     out = []
+    _parent_names = _store_name_lookup(db, (st.parent_store_id for st in stores))
     for s in stores:
         parent_name = None
         if s.parent_store_id:
-            parent = db.query(PharmacyStore).filter(PharmacyStore.id == s.parent_store_id).first()
-            parent_name = parent.name if parent else None
+            parent_name = _parent_names.get(s.parent_store_id)
         out.append(StoreOut(
             id=s.id, code=s.code, name=s.name, store_type=s.store_type,
             parent_store_id=s.parent_store_id, parent_store_name=parent_name,
@@ -120,11 +128,11 @@ def list_my_stores(
 ):
     stores = list_accessible_stores(db, current_user)
     out = []
+    _parent_names = _store_name_lookup(db, (st.parent_store_id for st in stores))
     for s in stores:
         parent_name = None
         if s.parent_store_id:
-            parent = db.query(PharmacyStore).filter(PharmacyStore.id == s.parent_store_id).first()
-            parent_name = parent.name if parent else None
+            parent_name = _parent_names.get(s.parent_store_id)
         out.append(StoreOut(
             id=s.id, code=s.code, name=s.name, store_type=s.store_type,
             parent_store_id=s.parent_store_id, parent_store_name=parent_name,
@@ -146,11 +154,11 @@ def list_stores(
         q = q.filter(PharmacyStore.is_active == True)  # noqa: E712
     stores = q.order_by(PharmacyStore.store_type.asc(), PharmacyStore.name.asc()).all()
     out = []
+    _parent_names = _store_name_lookup(db, (st.parent_store_id for st in stores))
     for s in stores:
         parent_name = None
         if s.parent_store_id:
-            parent = db.query(PharmacyStore).filter(PharmacyStore.id == s.parent_store_id).first()
-            parent_name = parent.name if parent else None
+            parent_name = _parent_names.get(s.parent_store_id)
         out.append(StoreOut(
             id=s.id, code=s.code, name=s.name, store_type=s.store_type,
             parent_store_id=s.parent_store_id, parent_store_name=parent_name,
@@ -438,23 +446,39 @@ def _next_transfer_number(db: Session, hospital_id: int) -> str:
     return f"{prefix}{seq:04d}"
 
 
-def _shape_transfer(tr: PharmacyTransfer, db: Session) -> TransferOut:
-    from_store = db.query(PharmacyStore).filter(PharmacyStore.id == tr.from_store_id).first()
-    to_store = db.query(PharmacyStore).filter(PharmacyStore.id == tr.to_store_id).first()
+def _transfer_lookup_maps(db: Session, transfers) -> tuple:
+    """Bulk {store_id: name} and {medicine_id: name} for many transfers."""
+    transfers = list(transfers)
+    store_ids = {i for tr in transfers for i in (tr.from_store_id, tr.to_store_id) if i is not None}
+    med_ids = {it.medicine_id for tr in transfers for it in tr.items if it.medicine_id is not None}
+    store_names = (
+        dict(db.query(PharmacyStore.id, PharmacyStore.name).filter(PharmacyStore.id.in_(store_ids)).all())
+        if store_ids else {}
+    )
+    med_names = (
+        dict(db.query(Medicine.id, Medicine.name).filter(Medicine.id.in_(med_ids)).all())
+        if med_ids else {}
+    )
+    return store_names, med_names
+
+
+def _shape_transfer(tr: PharmacyTransfer, db: Session, maps: Optional[tuple] = None) -> TransferOut:
+    if maps is None:
+        maps = _transfer_lookup_maps(db, [tr])
+    store_names, med_names = maps
     items_out = []
     for it in tr.items:
-        med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
         items_out.append(TransferItemOut(
             id=it.id, medicine_id=it.medicine_id,
-            medicine_name=med.name if med else None,
+            medicine_name=med_names.get(it.medicine_id),
             source_batch_id=it.source_batch_id,
             batch_number=it.batch_number, expiry_date=it.expiry_date,
             quantity=it.quantity, target_inventory_id=it.target_inventory_id,
         ))
     return TransferOut(
         id=tr.id, transfer_number=tr.transfer_number, entry_date=tr.entry_date,
-        from_store_id=tr.from_store_id, from_store_name=from_store.name if from_store else None,
-        to_store_id=tr.to_store_id, to_store_name=to_store.name if to_store else None,
+        from_store_id=tr.from_store_id, from_store_name=store_names.get(tr.from_store_id),
+        to_store_id=tr.to_store_id, to_store_name=store_names.get(tr.to_store_id),
         status=tr.status, notes=tr.notes,
         item_count=tr.item_count or 0, total_qty=tr.total_qty or 0.0,
         items=items_out, created_at=tr.created_at, confirmed_at=tr.confirmed_at,
@@ -499,8 +523,12 @@ def list_transfers(
         )
     if status:
         q = q.filter(PharmacyTransfer.status == status)
-    rows = q.order_by(PharmacyTransfer.id.desc()).limit(200).all()
-    return [_shape_transfer(r, db) for r in rows]
+    rows = (
+        q.options(selectinload(PharmacyTransfer.items))
+        .order_by(PharmacyTransfer.id.desc()).limit(200).all()
+    )
+    maps = _transfer_lookup_maps(db, rows)
+    return [_shape_transfer(r, db, maps) for r in rows]
 
 
 @router.post("/transfers", response_model=TransferOut, status_code=201)

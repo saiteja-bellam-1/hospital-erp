@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 import os
@@ -16,9 +16,57 @@ def _get_engine():
         from app.utils.paths import get_db_path
         db_path = get_db_path()
         url = f"sqlite:///{db_path}"
-        _engine = create_engine(url, connect_args={"check_same_thread": False})
+        _engine = create_engine(
+            url,
+            # timeout: wait up to 15s for a competing writer instead of
+            # failing fast with "database is locked" under concurrent load.
+            connect_args={"check_same_thread": False, "timeout": 15},
+        )
+        use_wal = _wal_enabled()
+        event.listen(
+            _engine, "connect",
+            lambda conn, rec: _apply_sqlite_pragmas(conn, rec, use_wal),
+        )
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
     return _engine
+
+
+def _wal_enabled() -> bool:
+    """WAL is on by default. Opt out with KTHEALTH_SQLITE_WAL=0 or
+    ``"sqlite_wal": false`` in config.json — needed only when the data folder
+    sits on a network share, where WAL's shared-memory file is unreliable."""
+    env = os.environ.get("KTHEALTH_SQLITE_WAL")
+    if env is not None:
+        return env.strip().lower() not in ("0", "false", "no", "off")
+    try:
+        from app.utils.config import load_config
+        return bool(load_config().get("sqlite_wal", True))
+    except Exception:
+        return True
+
+
+def _apply_sqlite_pragmas(dbapi_conn, _record, use_wal: bool = True):
+    """Per-connection tuning. WAL lets page loads (readers) run while a bill
+    or dispense (writer) commits, and lets the 60s mirror backup read without
+    blocking writers. synchronous=NORMAL is the recommended, crash-safe
+    pairing for WAL (a power cut can lose only the last commit, never
+    corrupt the file)."""
+    cur = dbapi_conn.cursor()
+    try:
+        if use_wal:
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
+        else:
+            # journal_mode is persistent in the file — switch back explicitly.
+            cur.execute("PRAGMA journal_mode=DELETE")
+        cur.execute("PRAGMA busy_timeout=15000")
+        cur.execute("PRAGMA cache_size=-32000")   # ~32 MB page cache per connection
+        cur.execute("PRAGMA temp_store=MEMORY")   # sorts / GROUP BY temp tables in RAM
+    except Exception:
+        # Never block startup on tuning — e.g. a read-only data folder.
+        pass
+    finally:
+        cur.close()
 
 
 def _get_session_local():

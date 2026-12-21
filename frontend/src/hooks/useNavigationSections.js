@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import axios from 'axios';
+import { getMyPermissions } from '../utils/myPermissions';
 import {
   Home, Users, Calendar, CalendarClock, Package, Share2, Receipt, TrendingUp,
   FileText, TestTube, LayoutDashboard, BedDouble, Scissors, FileCheck,
@@ -75,7 +75,7 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
       return;
     }
     let cancelled = false;
-    axios.get('/api/admin/me/permissions')
+    getMyPermissions()
       .then((res) => {
         if (cancelled) return;
         setPermState({

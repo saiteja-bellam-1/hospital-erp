@@ -856,8 +856,24 @@ async def get_prescriptions(
     prescriptions = query.order_by(
         SimplePrescription.prescription_date.desc()
     ).offset(offset).limit(limit).all()
-    
-    return [build_prescription_response(prescription, db) for prescription in prescriptions]
+
+    # Bulk-load patients/doctors once (was 2 queries per prescription).
+    patient_uuids = {p.patient_id for p in prescriptions if p.patient_id is not None}
+    doctor_ids = {p.doctor_id for p in prescriptions if p.doctor_id is not None}
+    patients_by_uuid = {}
+    if patient_uuids:
+        for pt in db.query(Patient).filter(Patient.patient_id.in_(patient_uuids)).order_by(Patient.id.desc()).all():
+            # .first() on an unordered query normally returns the lowest rowid;
+            # iterating newest->oldest lets the lowest id win on duplicates.
+            patients_by_uuid[pt.patient_id] = pt
+    doctors_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(doctor_ids)).all()}
+        if doctor_ids else {}
+    )
+    return [
+        build_prescription_response(prescription, db, patients_by_uuid, doctors_by_id)
+        for prescription in prescriptions
+    ]
 
 @router.get("/{prescription_id}", response_model=PrescriptionResponse)
 async def get_prescription(
@@ -1204,10 +1220,21 @@ async def cancel_prescription(
     
     return {"message": "Prescription cancelled successfully"}
 
-def build_prescription_response(prescription: SimplePrescription, db: Session) -> PrescriptionResponse:
+def build_prescription_response(
+    prescription: SimplePrescription,
+    db: Session,
+    patients_by_uuid: Optional[dict] = None,
+    doctors_by_id: Optional[dict] = None,
+) -> PrescriptionResponse:
     """Build prescription response with related data"""
-    patient = db.query(Patient).filter(Patient.patient_id == prescription.patient_id).first()
-    doctor = db.query(User).filter(User.id == prescription.doctor_id).first()
+    if patients_by_uuid is not None:
+        patient = patients_by_uuid.get(prescription.patient_id)
+    else:
+        patient = db.query(Patient).filter(Patient.patient_id == prescription.patient_id).first()
+    if doctors_by_id is not None:
+        doctor = doctors_by_id.get(prescription.doctor_id)
+    else:
+        doctor = db.query(User).filter(User.id == prescription.doctor_id).first()
     
     return PrescriptionResponse(
         id=prescription.id,

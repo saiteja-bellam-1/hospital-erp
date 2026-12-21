@@ -213,6 +213,104 @@ class TestAdmissionCaseSheet:
         assert done2.json()["status"] == "admitted"
 
 
+    def test_handoff_completes_admission_without_case_sheet(
+        self, client, auth_headers, seed_data, TestSessionLocal,
+    ):
+        """Reception's "Hand off to doctor / nurse": skip the case sheet, admit now."""
+        from app.models.patient import Patient
+        from datetime import date
+        import uuid
+
+        room = client.post(
+            "/api/inpatient/rooms",
+            json={
+                "room_number": "CS-HANDOFF",
+                "room_type": "general",
+                "floor": "2",
+                "department": "Case Sheet Ward",
+                "bed_count": 1,
+                "room_charge_per_day": 400.0,
+            },
+            headers=auth_headers,
+        )
+        assert room.status_code == 201, room.text
+        session = TestSessionLocal()
+        try:
+            p = Patient(
+                patient_id=str(uuid.uuid4()),
+                first_name="Handoff",
+                last_name="Case",
+                gender="male",
+                date_of_birth=date(1985, 5, 5),
+                primary_phone="9888888888",
+                hospital_id=seed_data["hospital_id"],
+            )
+            session.add(p)
+            session.commit()
+            patient_id = p.id
+        finally:
+            session.close()
+
+        adm = client.post(
+            "/api/inpatient/admissions",
+            json={
+                "patient_id": patient_id,
+                "admitting_doctor_id": seed_data["doctor_user_id"],
+                "room_id": room.json()["id"],
+                "admission_type": "elective",
+                "admission_reason": "Abdominal pain",
+                "save_as_draft": True,
+            },
+            headers=auth_headers,
+        )
+        assert adm.status_code == 201, adm.text
+        aid = adm.json()["id"]
+
+        act = client.post(
+            f"/api/inpatient/admissions/{aid}/activate",
+            json={"deposit_amount": 0, "deposit_waived": True, "deposit_waiver_reason": "test"},
+            headers=auth_headers,
+        )
+        assert act.status_code == 200, act.text
+
+        # Partial case sheet entered at the desk, then handed off.
+        cs = client.put(
+            f"/api/inpatient/admissions/{aid}/admission-case-sheet",
+            json={"chief_complaint": "Abdominal pain"},
+            headers=auth_headers,
+        )
+        assert cs.status_code == 200, cs.text
+
+        # Without the flag the old rule still applies.
+        blocked = client.post(
+            f"/api/inpatient/admissions/{aid}/complete-admission",
+            headers=auth_headers,
+        )
+        assert blocked.status_code == 400, blocked.text
+
+        done = client.post(
+            f"/api/inpatient/admissions/{aid}/complete-admission",
+            json={"case_sheet_handoff": True},
+            headers=auth_headers,
+        )
+        assert done.status_code == 200, done.text
+        assert done.json()["status"] == "admitted"
+
+        # Clinicians can still fill the case sheet on the admitted patient.
+        nurse_headers = _nurse_headers(TestSessionLocal, seed_data)
+        later = client.put(
+            f"/api/inpatient/admissions/{aid}/admission-case-sheet",
+            json={
+                "present_medical_history": "Pain since morning",
+                "past_history": "Nil",
+                "provisional_diagnosis": "Gastritis",
+            },
+            headers=nurse_headers,
+        )
+        assert later.status_code == 200, later.text
+        assert later.json()["chief_complaint"] == "Abdominal pain"
+
+
 def _nurse_headers(TestSessionLocal, seed_data):
     """A nurse with the default clinical grants — no admit_patients."""
     from app.models.permissions import RoleModulePermission

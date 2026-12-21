@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, contains_eager
 from pydantic import BaseModel
 from typing import List, Optional
 
@@ -47,7 +47,7 @@ async def get_medicines(
     db: Session = Depends(get_db)
 ):
     """Get medicines with optional filters"""
-    query = db.query(Medicine).join(MedicineCategory)
+    query = db.query(Medicine).join(MedicineCategory).options(contains_eager(Medicine.category))
     
     # Filter by hospital
     query = query.filter(Medicine.hospital_id == current_user.hospital_id)

@@ -10,10 +10,11 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from sqlalchemy import func as sql_func
 
 from app.services import service_payments as _svc_pay
+from app.services.collection_by_method import day_range
 from app.models.billing import Bill, BillItem, Payment
 from app.models.patient import Patient
 from app.models.outpatient import Appointment
@@ -335,10 +336,13 @@ def collect_sales_invoices(db: Session, hospital_id: int, d_from: date, d_to: da
     rows = []
 
     # OPD appointments
-    apts = db.query(Appointment).join(Patient).filter(
+    # contains_eager: the Patient join already returns the row, so a.patient
+    # below does not lazy-load one patient per appointment.
+    apts = db.query(Appointment).join(Patient).options(
+        contains_eager(Appointment.patient),
+    ).filter(
         Patient.hospital_id == hospital_id,
-        sql_func.date(Appointment.appointment_date) >= d_from,
-        sql_func.date(Appointment.appointment_date) <= d_to,
+        day_range(Appointment.appointment_date, d_from, d_to),
     ).all()
     for a in apts:
         if (a.payment_status or "") in SKIP_APT_STATUS:
@@ -360,10 +364,11 @@ def collect_sales_invoices(db: Session, hospital_id: int, d_from: date, d_to: da
         ))
 
     # Lab (OPD only — IP lab is on the admission bill)
-    lab_orders = db.query(PatientLabOrder).join(Patient).filter(
+    lab_orders = db.query(PatientLabOrder).join(Patient).options(
+        contains_eager(PatientLabOrder.patient),
+    ).filter(
         Patient.hospital_id == hospital_id,
-        sql_func.date(PatientLabOrder.created_at) >= d_from,
-        sql_func.date(PatientLabOrder.created_at) <= d_to,
+        day_range(PatientLabOrder.created_at, d_from, d_to),
         PatientLabOrder.inpatient_bill_id.is_(None),
     ).all()
     grouped = {}
@@ -400,11 +405,12 @@ def collect_sales_invoices(db: Session, hospital_id: int, d_from: date, d_to: da
     # Hospital bills (admission / day care / physio / catch-up / consultation ledger)
     bills = (
         db.query(Bill)
-        .options(joinedload(Bill.items), joinedload(Bill.payments), joinedload(Bill.patient))
+        # selectinload for the two collections: joinedload of items AND
+        # payments returned items x payments rows per bill.
+        .options(selectinload(Bill.items), selectinload(Bill.payments), joinedload(Bill.patient))
         .filter(
             Bill.hospital_id == hospital_id,
-            sql_func.date(Bill.bill_date) >= d_from,
-            sql_func.date(Bill.bill_date) <= d_to,
+            day_range(Bill.bill_date, d_from, d_to),
         )
         .all()
     )
@@ -460,8 +466,7 @@ def collect_sales_invoices(db: Session, hospital_id: int, d_from: date, d_to: da
     sales = db.query(PharmacySale).options(joinedload(PharmacySale.items)).filter(
         PharmacySale.hospital_id == hospital_id,
         PharmacySale.status == "completed",
-        sql_func.date(PharmacySale.sale_date) >= d_from,
-        sql_func.date(PharmacySale.sale_date) <= d_to,
+        day_range(PharmacySale.sale_date, d_from, d_to),
     ).all()
     for s in sales:
         mode = s.billing_mode or "cash_at_pharmacy"
@@ -492,8 +497,7 @@ def collect_sales_invoices(db: Session, hospital_id: int, d_from: date, d_to: da
     canteen = db.query(CanteenSale).filter(
         CanteenSale.hospital_id == hospital_id,
         CanteenSale.status == "completed",
-        sql_func.date(CanteenSale.sale_date) >= d_from,
-        sql_func.date(CanteenSale.sale_date) <= d_to,
+        day_range(CanteenSale.sale_date, d_from, d_to),
     ).all()
     for s in canteen:
         billed = _money(s.grand_total)
@@ -823,8 +827,7 @@ def gst_outward_hsn(db: Session, hospital_id: int, d_from: date, d_to: date,
     ).filter(
         PharmacySale.hospital_id == hospital_id,
         PharmacySale.status == "completed",
-        sql_func.date(PharmacySale.sale_date) >= d_from,
-        sql_func.date(PharmacySale.sale_date) <= d_to,
+        day_range(PharmacySale.sale_date, d_from, d_to),
     )
     buckets = {}
     for it, sale, med, hsn in q.all():
@@ -982,8 +985,7 @@ def gst_b2b_b2c(db: Session, hospital_id: int, d_from: date, d_to: date,
     ).filter(
         PharmacySale.hospital_id == hospital_id,
         PharmacySale.status == "completed",
-        sql_func.date(PharmacySale.sale_date) >= d_from,
-        sql_func.date(PharmacySale.sale_date) <= d_to,
+        day_range(PharmacySale.sale_date, d_from, d_to),
     )
     b2b = []
     b2c_buckets = {}
@@ -1110,12 +1112,11 @@ def gst_cdnr(db: Session, hospital_id: int, d_from: date, d_to: date) -> dict:
             "tax": _money(-(r.tax_total or 0)),
             "grand_total": _money(-(r.grand_total or 0)),
         })
-    notes = db.query(Bill).filter(
+    notes = db.query(Bill).options(joinedload(Bill.patient)).filter(
         Bill.hospital_id == hospital_id,
         Bill.bill_type == "credit_note",
         Bill.status != "cancelled",
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
     ).all()
     for b in notes:
         p = b.patient
@@ -1148,8 +1149,7 @@ def gst_legacy_tax(db: Session, hospital_id: int, d_from: date, d_to: date) -> d
         Bill.hospital_id == hospital_id,
         Bill.status != "cancelled",
         Bill.bill_type != "credit_note",
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
         Bill.tax_amount > 0,
     ).all()
     rows = []

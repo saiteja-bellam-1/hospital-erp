@@ -22,6 +22,7 @@ import {
   FileSpreadsheet
 } from 'lucide-react';
 import axios from 'axios';
+import { invalidateEnabledModules } from '../../utils/enabledModules';
 import BulkUserImportDialog from './admin/BulkUserImport';
 import ModuleConfigForm from './ModuleConfigForm';
 import RolePermissionsEditor from './admin/RolePermissionsEditor';
@@ -192,6 +193,7 @@ const AdminModule = () => {
       await axios.put(`/api/admin/modules/${moduleId}`, {
         is_enabled: !currentStatus
       });
+      invalidateEnabledModules();
       
       toast({
         title: "Success",

@@ -10,6 +10,7 @@ import {
   Users, UserPlus, Search, Phone, Calendar, Eye, RefreshCw, BedDouble
 } from 'lucide-react';
 import axios from 'axios';
+import { getEnabledModules } from '../../utils/enabledModules';
 import { formatPatientAge } from '../../utils/patientAge';
 import SteppedFormDialog from '../../components/SteppedFormDialog';
 import PatientRegisterFormFields, {
@@ -90,7 +91,7 @@ const PatientsModule = () => {
   }, [location.state]);
 
   useEffect(() => {
-    axios.get('/api/system/enabled-modules').then(res => {
+    getEnabledModules().then(res => {
       const mod = (res.data || []).find(m => m.module_name === 'inpatient');
       if (mod?.is_enabled) setInpatientEnabled(true);
       const ehr = (res.data || []).find(m => m.module_name === 'ehr');

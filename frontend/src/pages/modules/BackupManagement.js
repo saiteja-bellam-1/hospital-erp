@@ -147,7 +147,10 @@ const BackupManagement = () => {
     fetchGdriveLive();
     fetchLogErrors({ openPopup: true });
     if (canSeeStorage) fetchStorage();
-    const interval = setInterval(() => { fetchMirrorStatus(); fetchSnapshotStatus(); fetchGdriveStatus(); }, 15000);
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      fetchMirrorStatus(); fetchSnapshotStatus(); fetchGdriveStatus();
+    }, 15000);
     return () => clearInterval(interval);
   }, [canSeeStorage]);
 

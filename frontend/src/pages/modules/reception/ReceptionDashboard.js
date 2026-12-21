@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { getEnabledModules } from '../../../utils/enabledModules';
 import WhatsAppPdfButton from '../../../components/WhatsAppPdfButton';
 import { Link, useNavigate } from 'react-router-dom';
 import LabTestBookingDialog from '../../../components/LabTestBookingDialog';
@@ -78,14 +79,10 @@ const ReceptionDashboard = () => {
   useEffect(() => {
     const fetchModules = async () => {
       try {
-        const token = localStorage.getItem('token');
-        const res = await fetch('/api/system/enabled-modules', { headers: { Authorization: `Bearer ${token}` } });
-        if (res.ok) {
-          const mods = await res.json();
-          const map = {};
-          mods.forEach(m => { map[m.module_name] = m.is_enabled; });
-          setEnabledModules(map);
-        }
+        const res = await getEnabledModules();
+        const map = {};
+        res.data.forEach(m => { map[m.module_name] = m.is_enabled; });
+        setEnabledModules(map);
       } catch {
         setEnabledModules({ outpatient: true, lab: true });
       }

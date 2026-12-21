@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { getEnabledModules } from '../../utils/enabledModules';
 import { Routes, Route, useNavigate, useParams } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
@@ -77,8 +78,8 @@ const EHRPage = () => {
   }, []);
 
   useEffect(() => {
-    fetch('/api/system/enabled-modules', { headers })
-      .then((res) => (res.ok ? res.json() : []))
+    getEnabledModules()
+      .then((res) => res.data)
       .then((mods) => {
         const map = {};
         (mods || []).forEach((m) => { map[m.module_name] = m.is_enabled; });

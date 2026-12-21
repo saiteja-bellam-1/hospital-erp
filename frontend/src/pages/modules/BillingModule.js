@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../../componen
 import { Textarea } from '../../components/ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import axios from 'axios';
+import { getEnabledModules } from '../../utils/enabledModules';
 import {
   Receipt, Search, Download, DollarSign, TrendingUp, Clock,
   CheckCircle2, Loader2, XCircle,   Ban, CreditCard, Eye,
@@ -214,7 +215,7 @@ const BillingModule = () => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await axios.get('/api/system/enabled-modules');
+        const res = await getEnabledModules();
         const map = {};
         (res.data || []).forEach((m) => {
           map[m.module_name] = !!m.is_enabled;

@@ -5,10 +5,10 @@ counter, canteen, and admission deposits keep the tender on their own rows.
 This helper unions those sources for one date range and nets refunds, without
 counting the same receipt twice when a catch-up flow also wrote a Payment.
 """
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import and_, func as sql_func, or_
+from sqlalchemy import String, and_, func as sql_func, or_, type_coerce
 from sqlalchemy.orm import Session
 
 from app.models.billing import Bill, InsuranceReceivable, InsuranceReceipt, Payment, ServicePayment
@@ -126,8 +126,33 @@ def _day(value) -> Optional[str]:
     return None
 
 
+def _iso_day(value) -> str:
+    if isinstance(value, datetime):
+        value = value.date()
+    return value.isoformat()
+
+
+def day_range(column, d_from: date, d_to: date):
+    """Rows whose calendar day is in ``[d_from, d_to]`` (both inclusive).
+
+    Same rows as ``date(column) BETWEEN d_from AND d_to``, but written as a
+    plain text range on the stored ISO value (``YYYY-MM-DD HH:MM:SS[.ffffff]``
+    or ``YYYY-MM-DD``) so SQLite can use an index on ``column`` instead of
+    calling ``date()`` on every row of the table.
+    """
+    col = type_coerce(column, String)
+    lo = _iso_day(d_from)
+    if isinstance(d_to, datetime):
+        d_to = d_to.date()
+    try:
+        hi = (d_to + timedelta(days=1)).isoformat()
+    except OverflowError:
+        return and_(col >= lo, sql_func.date(column) <= d_to)
+    return and_(col >= lo, col < hi)
+
+
 def _in_range(column, d_from: date, d_to: date):
-    return and_(sql_func.date(column) >= d_from, sql_func.date(column) <= d_to)
+    return day_range(column, d_from, d_to)
 
 
 def _receipt_day_filter(primary, fallback, d_from: date, d_to: date):

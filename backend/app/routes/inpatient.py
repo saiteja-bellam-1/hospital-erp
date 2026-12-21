@@ -527,6 +527,12 @@ class AdmissionActivateRequest(BaseModel):
 class AdmissionCancelRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=500)
 
+
+class AdmissionCompleteRequest(BaseModel):
+    # Reception clicked "Hand off to doctor / nurse": admit now and let the
+    # clinical team fill the case sheet afterwards (Discharge Summary editor).
+    case_sheet_handoff: bool = False
+
 class AdmissionUpdate(BaseModel):
     room_id: Optional[int] = None
     bed_id: Optional[int] = None
@@ -2614,6 +2620,7 @@ def get_admission_case_sheet_pdf(
 @router.post("/admissions/{admission_id}/complete-admission", response_model=AdmissionResponse)
 def complete_admission_draft(
     admission_id: int,
+    data: Optional[AdmissionCompleteRequest] = Body(default=None),
     current_user: User = Depends(require_feature_permission_any(
         Modules.INPATIENT, *_CASE_SHEET_EDIT_PERMISSIONS,
     )),
@@ -2621,8 +2628,12 @@ def complete_admission_draft(
 ):
     """Wizard final step — after admission/consent forms signed, promote draft to admitted.
 
-    Requires the case sheet's clinical fields (see _CASE_SHEET_REQUIRED_FIELDS).
+    Requires the case sheet's clinical fields (see _CASE_SHEET_REQUIRED_FIELDS),
+    unless reception handed the case sheet off to the doctor / nurse
+    (``case_sheet_handoff``). The case sheet stays editable after admission and
+    must still be completed before discharge (discharge summary gate).
     """
+    handoff = bool(data and data.case_sheet_handoff)
     admission = _scoped_admission_query(db, current_user).filter(Admission.id == admission_id).first()
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
@@ -2633,7 +2644,7 @@ def complete_admission_draft(
         AdmissionDischargeSummary.admission_id == admission_id,
     ).first()
     missing = _missing_case_sheet_fields(summary)
-    if missing:
+    if missing and not handoff:
         raise HTTPException(
             status_code=400,
             detail="Case sheet incomplete — a doctor or nurse must fill: " + ", ".join(missing),
@@ -2641,8 +2652,15 @@ def complete_admission_draft(
 
     admission.status = "admitted"
     db.commit()
-    log_action(db, current_user, "complete_admission", "inpatient", "Admission", admission.id,
-               f"Completed admission {admission.admission_number}")
+    if missing:
+        log_action(
+            db, current_user, "complete_admission", "inpatient", "Admission", admission.id,
+            f"Completed admission {admission.admission_number} — case sheet handed off to doctor / nurse",
+            details={"case_sheet_handoff": True, "case_sheet_pending": missing},
+        )
+    else:
+        log_action(db, current_user, "complete_admission", "inpatient", "Admission", admission.id,
+                   f"Completed admission {admission.admission_number}")
     return _load_admission_response(db, admission.id)
 
 
@@ -2771,6 +2789,10 @@ def list_triage_queue(
         joinedload(Admission.patient),
         joinedload(Admission.admitting_doctor),
         joinedload(Admission.room),
+        joinedload(Admission.bed),
+        joinedload(Admission.discharge),
+        joinedload(Admission.payer_scheme),
+        joinedload(Admission.referring_doctor),
     ).filter(
         Admission.admission_type == "emergency",
         Admission.status == "admitted",
@@ -2815,6 +2837,7 @@ def list_admissions(
         joinedload(Admission.discharge),
         joinedload(Admission.payer_scheme),
         joinedload(Admission.referring_doctor),
+        joinedload(Admission.bed),
     ).order_by(Admission.admission_date.desc()).offset(skip).limit(limit).all()
     return PaginatedAdmissionResponse(
         items=[_admission_to_response(a) for a in admissions],
@@ -3045,6 +3068,8 @@ def get_patient_admissions(
         joinedload(Admission.room),
         joinedload(Admission.discharge),
         joinedload(Admission.bed),
+        joinedload(Admission.payer_scheme),
+        joinedload(Admission.referring_doctor),
     ).filter(
         Admission.patient_id == patient_id
     ).order_by(Admission.admission_date.desc()).all()
@@ -3067,17 +3092,29 @@ def _build_census_payload(db: Session) -> dict:
     on_leave = 0
 
     # Count active LOAs to subtract from "occupied"
-    active_loa_admissions = {l.admission_id for l in db.query(LeaveOfAbsence).filter(
+    active_loa_admissions = {aid for (aid,) in db.query(LeaveOfAbsence.admission_id).filter(
         LeaveOfAbsence.status == "active").all()}
+
+    # Two grouped queries instead of two queries per room.
+    bed_counts = {}  # room_id -> {status: count}
+    for room_id, bstatus, cnt in db.query(
+        Bed.room_id, Bed.status, sqlfunc.count(Bed.id),
+    ).group_by(Bed.room_id, Bed.status).all():
+        bed_counts.setdefault(room_id, {})[bstatus] = int(cnt or 0)
+    admitted_by_room = {}  # room_id -> [admission ids]
+    for adm_id, room_id in db.query(Admission.id, Admission.room_id).filter(
+        Admission.status == "admitted",
+    ).all():
+        admitted_by_room.setdefault(room_id, []).append(adm_id)
 
     for r in rooms:
         # Prefer structured Bed counts when available
-        beds_in_room = db.query(Bed).filter(Bed.room_id == r.id).all()
-        if beds_in_room:
-            r_total = len(beds_in_room)
-            r_occ = sum(1 for b in beds_in_room if b.status == "occupied")
-            r_clean = sum(1 for b in beds_in_room if b.status == "cleaning")
-            r_free = sum(1 for b in beds_in_room if b.status == "available")
+        status_counts = bed_counts.get(r.id)
+        if status_counts:
+            r_total = sum(status_counts.values())
+            r_occ = status_counts.get("occupied", 0)
+            r_clean = status_counts.get("cleaning", 0)
+            r_free = status_counts.get("available", 0)
         else:
             r_total = r.bed_count or 0
             r_free = r.available_beds or 0
@@ -3085,11 +3122,7 @@ def _build_census_payload(db: Session) -> dict:
             r_clean = 0
 
         # Count on-leave subset of occupied beds in this room
-        adms_in_room = db.query(Admission).filter(
-            Admission.room_id == r.id,
-            Admission.status == "admitted",
-        ).all()
-        r_on_leave = sum(1 for a in adms_in_room if a.id in active_loa_admissions)
+        r_on_leave = sum(1 for aid in admitted_by_room.get(r.id, ()) if aid in active_loa_admissions)
 
         total_beds += r_total
         occupied_beds += r_occ
@@ -3183,8 +3216,11 @@ class LOAReturn(BaseModel):
     notes: Optional[str] = None
 
 
-def _loa_to_response(loa: LeaveOfAbsence, db: Session) -> dict:
-    doc = db.query(User).filter(User.id == loa.approved_by_doctor_id).first()
+def _loa_to_response(loa: LeaveOfAbsence, db: Session, _user_cache: Optional[dict] = None) -> dict:
+    if _user_cache is not None:
+        doc = _user_cache.get(loa.approved_by_doctor_id)
+    else:
+        doc = db.query(User).filter(User.id == loa.approved_by_doctor_id).first()
     return {
         **{c.name: getattr(loa, c.name) for c in loa.__table__.columns},
         "approved_by_name": f"Dr. {doc.first_name} {doc.last_name}" if doc else None,
@@ -3325,11 +3361,15 @@ def list_active_loas(
     rows = db.query(LeaveOfAbsence).filter(
         LeaveOfAbsence.status == "active"
     ).order_by(LeaveOfAbsence.expected_return_datetime).all()
+    # Bulk-load admissions, patients and approving doctors (was 3 queries/row).
+    adms = _bulk_by_id(db, Admission, (r.admission_id for r in rows))
+    patients = _bulk_by_id(db, Patient, (a.patient_id for a in adms.values()))
+    doctors = _bulk_by_id(db, User, (r.approved_by_doctor_id for r in rows))
     out = []
     for r in rows:
-        adm = db.query(Admission).filter(Admission.id == r.admission_id).first()
-        patient = db.query(Patient).filter(Patient.id == adm.patient_id).first() if adm else None
-        d = _loa_to_response(r, db)
+        adm = adms.get(r.admission_id)
+        patient = patients.get(adm.patient_id) if adm else None
+        d = _loa_to_response(r, db, doctors)
         d["admission_number"] = adm.admission_number if adm else None
         d["patient_name"] = f"{patient.first_name} {patient.last_name}" if patient else None
         out.append(d)
@@ -3356,8 +3396,8 @@ class ShiftHandoverCreate(BaseModel):
 
 
 def _handover_to_response(h: ShiftHandover, db: Session) -> dict:
-    fn = db.query(User).filter(User.id == h.from_nurse_id).first()
-    tn = db.query(User).filter(User.id == h.to_nurse_id).first() if h.to_nurse_id else None
+    fn = _get_row(db, User, h.from_nurse_id)
+    tn = _get_row(db, User, h.to_nurse_id) if h.to_nurse_id else None
     return {
         **{c.name: getattr(h, c.name) for c in h.__table__.columns},
         "from_nurse_name": f"{fn.first_name} {fn.last_name}" if fn else None,
@@ -3435,6 +3475,7 @@ def list_handovers(
     rows = db.query(ShiftHandover).filter(
         ShiftHandover.admission_id == admission_id
     ).order_by(ShiftHandover.handover_date.desc()).limit(limit).all()
+    _keep = _prefetch(db, rows, [(User, "from_nurse_id"), (User, "to_nurse_id")])
     return [_handover_to_response(r, db) for r in rows]
 
 
@@ -3508,8 +3549,8 @@ class CodeBlueCreate(BaseModel):
 
 
 def _code_blue_to_response(c: CodeBlueEvent, db: Session) -> dict:
-    activator = db.query(User).filter(User.id == c.activated_by_id).first()
-    patient = db.query(Patient).filter(Patient.id == c.patient_id).first() if c.patient_id else None
+    activator = _get_row(db, User, c.activated_by_id)
+    patient = _get_row(db, Patient, c.patient_id) if c.patient_id else None
     return {
         **{col.name: getattr(c, col.name) for col in c.__table__.columns},
         "activated_by_name": f"{activator.first_name} {activator.last_name}" if activator else None,
@@ -3566,6 +3607,7 @@ def list_code_blue(
     if getattr(current_user, "hospital_id", None) is not None:
         q = q.filter(CodeBlueEvent.hospital_id == current_user.hospital_id)
     rows = q.order_by(CodeBlueEvent.event_datetime.desc()).all()
+    _keep = _prefetch(db, rows, [(User, "activated_by_id"), (Patient, "patient_id")])
     return [_code_blue_to_response(r, db) for r in rows]
 
 
@@ -4607,7 +4649,7 @@ def discharge_patient(
     # remaining balance becomes a debt to settle post-exit). For normal/transfer
     # exits with a negative balance (patient still owes), require an explicit
     # override + reason that we audit-log.
-    balance = _admission_balance_summary(db, admission)
+    balance = _admission_balance_summary(db, admission, live_breakdown=charges)
     is_protected_exit = data.discharge_type in ("death", "against_advice")
     forced_gates = []
 
@@ -5103,29 +5145,84 @@ _PKG_CAT_LAB = "lab"
 _PKG_CAT_ANCILLARY = "ancillary"
 
 
-def _pharmacy_rx_billable_amount(db: Session, rx: Prescription) -> float:
-    """Bill dispensed qty with HSN GST (exclusive) so Rx matches POS tax policy."""
+def _chunked(seq, size: int = 500):
+    """Yield slices of ``seq`` small enough for SQLite's bound-parameter limit."""
+    seq = list(seq)
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _bulk_by_id(db: Session, model, ids) -> dict:
+    """{id: row} for the given primary keys in one (chunked) query."""
+    wanted = {i for i in ids if i is not None}
+    out = {}
+    for chunk in _chunked(sorted(wanted)):
+        for row in db.query(model).filter(model.id.in_(chunk)).all():
+            out[row.id] = row
+    return out
+
+
+def _get_row(db: Session, model, pk):
+    """Row by primary key, or None. Uses the session identity map first, so
+    rows pre-loaded with _prefetch / _bulk_by_id cost no extra query."""
+    if pk is None:
+        return None
+    return db.get(model, pk)
+
+
+def _prefetch(db: Session, rows, spec) -> list:
+    """Bulk-load related rows into the session for a list endpoint.
+    ``spec`` is [(Model, attr_name), ...]. Returns the loaded dicts; the caller
+    must keep the return value alive while it serializes (the identity map
+    only holds weak references)."""
+    return [_bulk_by_id(db, model, (getattr(r, attr, None) for r in rows)) for model, attr in spec]
+
+
+def _pharmacy_rx_billable_amounts(db: Session, rxs) -> dict:
+    """{rx.id: billable amount} for many prescriptions with a fixed number of
+    queries (items, medicines, HSN codes) instead of per-item lookups.
+    Same math as the per-Rx version: dispensed qty with HSN GST (exclusive)."""
     from app.utils.pharmacy_pricing import compute_line_tax, round_money
     from app.models.pharmacy import Medicine, PharmacyHSN
 
-    items = db.query(PrescriptionItem).filter(
-        PrescriptionItem.prescription_id == rx.id,
-    ).all()
-    total = 0.0
-    for i in items:
-        qty = float(i.quantity_dispensed or 0)
-        if qty <= 0:
-            continue
-        base = float(i.unit_price or 0) * qty
-        tax_pct = 0.0
-        med = db.query(Medicine).filter(Medicine.id == i.medicine_id).first()
-        if med and med.hsn_id:
-            hsn = db.query(PharmacyHSN).filter(PharmacyHSN.id == med.hsn_id).first()
-            if hsn:
-                tax_pct = float(hsn.sgst_pct or 0) + float(hsn.cgst_pct or 0)
-        _t, _tax, line_total = compute_line_tax(base, tax_pct, tax_mode="exclusive")
-        total += line_total
-    return round_money(total)
+    rx_ids = [rx.id for rx in rxs]
+    if not rx_ids:
+        return {}
+    items_by_rx = {rid: [] for rid in rx_ids}
+    for chunk in _chunked(rx_ids):
+        for i in db.query(PrescriptionItem).filter(
+            PrescriptionItem.prescription_id.in_(chunk),
+        ).order_by(PrescriptionItem.id.asc()).all():
+            items_by_rx.setdefault(i.prescription_id, []).append(i)
+
+    dispensed = [i for rows in items_by_rx.values() for i in rows
+                 if float(i.quantity_dispensed or 0) > 0]
+    meds = _bulk_by_id(db, Medicine, (i.medicine_id for i in dispensed))
+    hsns = _bulk_by_id(db, PharmacyHSN, (m.hsn_id for m in meds.values() if m.hsn_id))
+
+    out = {}
+    for rid in rx_ids:
+        total = 0.0
+        for i in items_by_rx.get(rid, []):
+            qty = float(i.quantity_dispensed or 0)
+            if qty <= 0:
+                continue
+            base = float(i.unit_price or 0) * qty
+            tax_pct = 0.0
+            med = meds.get(i.medicine_id)
+            if med and med.hsn_id:
+                hsn = hsns.get(med.hsn_id)
+                if hsn:
+                    tax_pct = float(hsn.sgst_pct or 0) + float(hsn.cgst_pct or 0)
+            _t, _tax, line_total = compute_line_tax(base, tax_pct, tax_mode="exclusive")
+            total += line_total
+        out[rid] = round_money(total)
+    return out
+
+
+def _pharmacy_rx_billable_amount(db: Session, rx: Prescription) -> float:
+    """Bill dispensed qty with HSN GST (exclusive) so Rx matches POS tax policy."""
+    return _pharmacy_rx_billable_amounts(db, [rx]).get(rx.id, 0.0)
 
 
 def _allocate_pos_sale_line_totals(sale) -> list:
@@ -5156,10 +5253,13 @@ def _allocate_pos_sale_line_totals(sale) -> list:
 def _pharmacy_pos_sale_entries(db: Session, sales: list) -> list:
     """Serialize deferred POS sales for bill preview / review UI."""
     out = []
+    meds = _bulk_by_id(db, Medicine, (
+        it.medicine_id for sale in sales for it in (sale.items or [])
+    ))
     for sale in sales:
         line_items = []
         for item, total_price in _allocate_pos_sale_line_totals(sale):
-            med = db.query(Medicine).filter(Medicine.id == item.medicine_id).first()
+            med = meds.get(item.medicine_id)
             line_items.append({
                 "id": item.id,
                 "medicine_id": item.medicine_id,
@@ -5629,7 +5729,7 @@ def _compute_admission_charges(
         anc_q = anc_q.filter(AdmissionAncillaryCharge.billed == False)
     anc_entries = anc_q.all()
     ancillary_total = sum(float(c.total_amount or 0) for c in anc_entries)
-    ancillary_breakdown = [_ancillary_to_response(c, db) for c in anc_entries]
+    ancillary_breakdown = _ancillary_list_to_response(anc_entries, db)
 
     # Pharmacy — exclude Rx already paid at the pharmacy counter
     rx_q = db.query(Prescription).filter(
@@ -5640,7 +5740,8 @@ def _compute_admission_charges(
     if unbilled_only:
         rx_q = rx_q.filter(Prescription.inpatient_bill_id.is_(None))
     pharmacy_rxs = rx_q.all()
-    pharmacy_rx_total = sum(_pharmacy_rx_billable_amount(db, rx) for rx in pharmacy_rxs)
+    rx_amounts = _pharmacy_rx_billable_amounts(db, pharmacy_rxs)
+    pharmacy_rx_total = sum(rx_amounts.get(rx.id, 0.0) for rx in pharmacy_rxs)
 
     # POS counter sales deferred to the admission bill (not paid at counter).
     pos_q = db.query(PharmacySale).options(joinedload(PharmacySale.items)).filter(
@@ -5673,8 +5774,9 @@ def _compute_admission_charges(
     lab_orders = lab_q.all()
     lab_total = sum(float(o.amount or 0) for o in lab_orders)
     lab_entries = []
+    lab_tests_by_id = _bulk_by_id(db, LabTest, (o.test_id for o in lab_orders if o.test_id))
     for o in lab_orders:
-        test = db.query(LabTest).filter(LabTest.id == o.test_id).first() if o.test_id else None
+        test = lab_tests_by_id.get(o.test_id) if o.test_id else None
         lab_entries.append({
             "id": o.id,
             "test_id": o.test_id,
@@ -5908,7 +6010,7 @@ def _compute_admission_charges(
             pkg_pharmacy_covered_total = 0.0
             for rx in pharmacy_rxs:
                 rx_dt = getattr(rx, "dispensed_date", None) or getattr(rx, "prescription_date", None)
-                amt = _pharmacy_rx_billable_amount(db, rx)
+                amt = rx_amounts.get(rx.id, 0.0)
                 covers = rx_type_in_pkg and _pkg_covers(pkg_boundary, rx_dt)
                 if covers:
                     pkg_pharmacy_covered_total += amt
@@ -6106,7 +6208,11 @@ def get_admission_bill(
         for d in deposit_rows
         if (d.payment_method or "") != "scheme_approval"
     ]
-    money = _admission_balance_summary(db, admission)
+    money = _admission_balance_summary(
+        db, admission,
+        live_breakdown=None if unbilled_only else breakdown,
+        unbilled_breakdown=breakdown if unbilled_only else None,
+    )
     net_deposits = float(money["patient_deposits"])
     payer_share = float(money["payer_share"])
     # This payload is the live charge list. Patient due follows those charges,
@@ -6152,6 +6258,15 @@ def list_admission_bills(
     if not include_cancelled:
         q = q.filter(Bill.status != "cancelled")
     bills = q.order_by(Bill.bill_date.asc()).all()
+    item_counts = {}
+    bill_ids = [b.id for b in bills]
+    if bill_ids:
+        item_counts = dict(
+            db.query(BillItem.bill_id, sqlfunc.count(BillItem.id))
+            .filter(BillItem.bill_id.in_(bill_ids))
+            .group_by(BillItem.bill_id)
+            .all()
+        )
     return [
         {
             "id": b.id,
@@ -6163,7 +6278,7 @@ def list_admission_bills(
             "tax_amount": float(b.tax_amount or 0),
             "total_amount": float(b.total_amount or 0),
             "status": b.status,
-            "item_count": db.query(BillItem).filter(BillItem.bill_id == b.id).count(),
+            "item_count": int(item_counts.get(b.id, 0)),
         }
         for b in bills
     ]
@@ -7521,7 +7636,7 @@ def get_bill_pdf(
 
     # Same four numbers as the admission balance. Scheme-approval rows are
     # payer share, not cash, so they are left out of the deposit trail.
-    bal = _admission_balance_summary(db, admission)
+    bal = _admission_balance_summary(db, admission, live_breakdown=breakdown)
     deposits_total = float(bal.get("patient_deposits") or 0)
     payer_share = float(bal.get("payer_share") or 0)
     balance_due = float(bal.get("patient_due") or 0)
@@ -7674,21 +7789,27 @@ def inpatient_dashboard(
         Admission.admission_date >= today_start,
     ).count()
 
-    # Pending discharges (admitted patients with estimated_stay_days exceeded)
-    active_admissions = db.query(Admission).filter(Admission.status == "admitted").all()
+    # Pending discharges (admitted patients with estimated_stay_days exceeded).
+    # Only the two columns the check needs are loaded (not full ORM rows).
+    active_admissions = db.query(
+        Admission.admission_date, Admission.estimated_stay_days,
+    ).filter(Admission.status == "admitted").all()
     pending_discharges = 0
-    for a in active_admissions:
-        if a.estimated_stay_days:
-            elapsed = (datetime.now() - a.admission_date).days
-            if elapsed >= a.estimated_stay_days:
+    for adm_date, est_days in active_admissions:
+        if est_days:
+            elapsed = (datetime.now() - adm_date).days
+            if elapsed >= est_days:
                 pending_discharges += 1
 
-    # Average stay days (from discharged patients)
-    discharged = db.query(DischargeRecord).all()
+    # Average stay days (from discharged patients) — aggregated in SQL instead
+    # of loading every DischargeRecord row.
+    discharged_count, total_stay = db.query(
+        sqlfunc.count(DischargeRecord.id),
+        sqlfunc.coalesce(sqlfunc.sum(DischargeRecord.total_stay_days), 0),
+    ).one()
     avg_stay = 0
-    if discharged:
-        total_stay = sum(d.total_stay_days or 0 for d in discharged)
-        avg_stay = round(total_stay / len(discharged), 1)
+    if discharged_count:
+        avg_stay = round(float(total_stay or 0) / discharged_count, 1)
 
     return {
         "total_beds": total_beds,
@@ -7779,7 +7900,13 @@ def list_ot_schedules(
         joinedload(OTSchedule.surgeon),
     )
     if schedule_date:
-        query = query.filter(cast(OTSchedule.scheduled_date, Date) == schedule_date)
+        # Half-open day range. cast(col, Date) on SQLite becomes CAST(col AS DATE),
+        # which yields only the year (numeric affinity) and never matched.
+        _day_start = datetime.combine(schedule_date, datetime.min.time())
+        query = query.filter(
+            OTSchedule.scheduled_date >= _day_start,
+            OTSchedule.scheduled_date < _day_start + timedelta(days=1),
+        )
     if surgeon_id:
         query = query.filter(OTSchedule.surgeon_id == surgeon_id)
     if ot_status:
@@ -7880,7 +8007,9 @@ def today_ot_schedules(
         joinedload(OTSchedule.patient),
         joinedload(OTSchedule.surgeon),
     ).filter(
-        cast(OTSchedule.scheduled_date, Date) == today
+        # Half-open day range (see list_ot_schedules: CAST AS DATE is broken on SQLite).
+        OTSchedule.scheduled_date >= datetime.combine(today, datetime.min.time()),
+        OTSchedule.scheduled_date < datetime.combine(today, datetime.min.time()) + timedelta(days=1),
     ).order_by(OTSchedule.scheduled_date).all()
 
     results = [_ot_to_response(ot) for ot in schedules]
@@ -8500,8 +8629,13 @@ def list_early_warnings(
 ):
     """Admitted patients whose most recent vitals have NEWS2 >= ``min_score``
     (default 5 = medium/high), worst first. Drives the nurse-station alert board."""
+    # Only aggregate vitals of currently admitted patients — the outer query
+    # discards everyone else anyway, and the vitals history of discharged
+    # admissions grows without bound.
+    admitted_ids = db.query(Admission.id).filter(Admission.status == "admitted")
     latest = (
         db.query(VitalSigns.admission_id, sqlfunc.max(VitalSigns.recorded_at).label("t"))
+        .filter(VitalSigns.admission_id.in_(admitted_ids))
         .group_by(VitalSigns.admission_id).subquery()
     )
     rows = (
@@ -8510,6 +8644,7 @@ def list_early_warnings(
         .join(latest, (latest.c.admission_id == VitalSigns.admission_id) & (latest.c.t == VitalSigns.recorded_at))
         .filter(Admission.status == "admitted", VitalSigns.news2_score >= min_score)
         .with_entities(Admission, VitalSigns)
+        .options(joinedload(Admission.patient))
         .order_by(VitalSigns.news2_score.desc())
         .all()
     )
@@ -9192,7 +9327,9 @@ def _admission_patient_cash(db: Session, admission_id: int) -> dict:
     }
 
 
-def _admission_balance_summary(db: Session, admission: Admission) -> dict:
+def _admission_balance_summary(db: Session, admission: Admission,
+                               live_breakdown: Optional[dict] = None,
+                               unbilled_breakdown: Optional[dict] = None) -> dict:
     """One admission balance.
 
     Patient due = charges − payer share − patient deposits.
@@ -9201,18 +9338,28 @@ def _admission_balance_summary(db: Session, admission: Admission) -> dict:
     While a final bill exists, charges are that bill's total. Later services
     stay visible as ``unbilled_charges`` and do not raise the due until the
     bill is cancelled.
+
+    ``live_breakdown`` / ``unbilled_breakdown`` let a caller that already ran
+    _compute_admission_charges (same admission, same request) pass the result
+    in so the expensive computation is not repeated.
     """
     cash = _admission_patient_cash(db, admission.id)
     bills = cash["bills"]
     final_bill = next((b for b in bills if b.bill_subtype == "final"), None)
 
+    # The live total is only used when there is no final bill (a final bill's
+    # own total is the charge figure), so skip that computation otherwise.
+    live_total = 0.0
+    if not final_bill:
+        try:
+            live = live_breakdown if live_breakdown is not None else \
+                _compute_admission_charges(db, admission, unbilled_only=False)
+            live_total = float(live.get("subtotal", 0) or 0)
+        except Exception:
+            live_total = 0.0
     try:
-        live = _compute_admission_charges(db, admission, unbilled_only=False)
-        live_total = float(live.get("subtotal", 0) or 0)
-    except Exception:
-        live_total = 0.0
-    try:
-        unbilled = _compute_admission_charges(db, admission, unbilled_only=True)
+        unbilled = unbilled_breakdown if unbilled_breakdown is not None else \
+            _compute_admission_charges(db, admission, unbilled_only=True)
         unbilled_subtotal = float(unbilled.get("subtotal", 0) or 0)
     except Exception:
         unbilled_subtotal = 0.0
@@ -9453,7 +9600,7 @@ class DepositResponse(BaseModel):
 
 
 def _deposit_to_response(d: AdmissionDeposit, db: Session) -> dict:
-    rec = db.query(User).filter(User.id == d.received_by_id).first()
+    rec = _get_row(db, User, d.received_by_id)
     return {
         **{c.name: getattr(d, c.name) for c in d.__table__.columns},
         "received_by_name": f"{rec.first_name} {rec.last_name}" if rec else None,
@@ -9503,6 +9650,7 @@ def list_deposits(
     rows = db.query(AdmissionDeposit).filter(
         AdmissionDeposit.admission_id == admission_id
     ).order_by(AdmissionDeposit.received_at.desc()).all()
+    _keep = _prefetch(db, rows, [(User, "received_by_id")])
     return [_deposit_to_response(d, db) for d in rows]
 
 
@@ -10842,9 +10990,9 @@ class PreAuthResponse(BaseModel):
 
 
 def _preauth_to_response(p: InsurancePreAuth, db: Session) -> dict:
-    patient = db.query(Patient).filter(Patient.id == p.patient_id).first()
-    admission = db.query(Admission).filter(Admission.id == p.admission_id).first() if p.admission_id else None
-    tpa = db.query(TPACompany).filter(TPACompany.id == p.tpa_id).first() if p.tpa_id else None
+    patient = _get_row(db, Patient, p.patient_id)
+    admission = _get_row(db, Admission, p.admission_id) if p.admission_id else None
+    tpa = _get_row(db, TPACompany, p.tpa_id) if p.tpa_id else None
     return {
         **{c.name: getattr(p, c.name) for c in p.__table__.columns},
         "patient_name": f"{patient.first_name} {patient.last_name}" if patient else None,
@@ -10908,6 +11056,7 @@ def list_preauths(
     if patient_id:
         q = q.filter(InsurancePreAuth.patient_id == patient_id)
     rows = q.order_by(InsurancePreAuth.request_date.desc()).all()
+    _keep = _prefetch(db, rows, [(Patient, "patient_id"), (Admission, "admission_id"), (TPACompany, "tpa_id")])
     return [_preauth_to_response(p, db) for p in rows]
 
 
@@ -11596,9 +11745,27 @@ class AncillaryChargeResponse(BaseModel):
         from_attributes = True
 
 
-def _ancillary_to_response(c: AdmissionAncillaryCharge, db: Session) -> dict:
-    svc = db.query(AncillaryServiceCatalog).filter(AncillaryServiceCatalog.id == c.service_id).first()
-    perf = db.query(User).filter(User.id == c.performed_by_id).first() if c.performed_by_id else None
+def _ancillary_list_to_response(rows, db: Session) -> list:
+    """Bulk version of _ancillary_to_response: two lookups for the whole list."""
+    rows = list(rows)
+    svcs = _bulk_by_id(db, AncillaryServiceCatalog, (c.service_id for c in rows))
+    users = _bulk_by_id(db, User, (c.performed_by_id for c in rows if c.performed_by_id))
+    return [_ancillary_to_response(c, db, svcs, users) for c in rows]
+
+
+def _ancillary_to_response(c: AdmissionAncillaryCharge, db: Session,
+                           _svc_cache: Optional[dict] = None,
+                           _user_cache: Optional[dict] = None) -> dict:
+    if _svc_cache is not None:
+        svc = _svc_cache.get(c.service_id)
+    else:
+        svc = db.query(AncillaryServiceCatalog).filter(AncillaryServiceCatalog.id == c.service_id).first()
+    if not c.performed_by_id:
+        perf = None
+    elif _user_cache is not None:
+        perf = _user_cache.get(c.performed_by_id)
+    else:
+        perf = db.query(User).filter(User.id == c.performed_by_id).first()
     return {
         **{col.name: getattr(c, col.name) for col in c.__table__.columns},
         "service_name": svc.service_name if svc else None,
@@ -11668,7 +11835,7 @@ def list_ancillary_charges(
     if unbilled_only:
         q = q.filter(AdmissionAncillaryCharge.billed == False)
     rows = q.order_by(AdmissionAncillaryCharge.charged_at.desc()).all()
-    return [_ancillary_to_response(c, db) for c in rows]
+    return _ancillary_list_to_response(rows, db)
 
 
 @router.put("/ancillary-charges/{charge_id}", response_model=AncillaryChargeResponse)
@@ -11822,11 +11989,11 @@ class TransferHistoryResponse(BaseModel):
 
 
 def _transfer_to_response(t: BedTransferHistory, db: Session) -> dict:
-    from_room = db.query(RoomManagement).filter(RoomManagement.id == t.from_room_id).first() if t.from_room_id else None
-    to_room = db.query(RoomManagement).filter(RoomManagement.id == t.to_room_id).first()
-    from_bed = db.query(Bed).filter(Bed.id == t.from_bed_id).first() if t.from_bed_id else None
-    to_bed = db.query(Bed).filter(Bed.id == t.to_bed_id).first() if t.to_bed_id else None
-    tb = db.query(User).filter(User.id == t.transferred_by_id).first()
+    from_room = _get_row(db, RoomManagement, t.from_room_id) if t.from_room_id else None
+    to_room = _get_row(db, RoomManagement, t.to_room_id)
+    from_bed = _get_row(db, Bed, t.from_bed_id) if t.from_bed_id else None
+    to_bed = _get_row(db, Bed, t.to_bed_id) if t.to_bed_id else None
+    tb = _get_row(db, User, t.transferred_by_id)
     return {
         **{c.name: getattr(t, c.name) for c in t.__table__.columns},
         "from_room_number": from_room.room_number if from_room else None,
@@ -11846,6 +12013,7 @@ def list_admission_transfers(
     rows = db.query(BedTransferHistory).filter(
         BedTransferHistory.admission_id == admission_id
     ).order_by(BedTransferHistory.transferred_at.desc()).all()
+    _keep = _prefetch(db, rows, [(RoomManagement, "from_room_id"), (RoomManagement, "to_room_id"), (Bed, "from_bed_id"), (Bed, "to_bed_id"), (User, "transferred_by_id")])
     return [_transfer_to_response(t, db) for t in rows]
 
 
@@ -12033,6 +12201,7 @@ def list_pending_transfers(
     rows = db.query(BedTransferHistory).filter(
         BedTransferHistory.status == "pending"
     ).order_by(BedTransferHistory.transferred_at.desc()).all()
+    _keep = _prefetch(db, rows, [(RoomManagement, "from_room_id"), (RoomManagement, "to_room_id"), (Bed, "from_bed_id"), (Bed, "to_bed_id"), (User, "transferred_by_id")])
     return [_transfer_to_response(t, db) for t in rows]
 
 
@@ -12101,18 +12270,26 @@ def beds_needing_cleaning(
     db: Session = Depends(get_db),
 ):
     rows = db.query(Bed).filter(Bed.status.in_(["dirty", "cleaning"])).all()
+    rooms = _bulk_by_id(db, RoomManagement, (b.room_id for b in rows))
+    # Most recent status change per bed — one grouped query, not one per bed.
+    last_change = {}
+    bed_ids = [b.id for b in rows]
+    for chunk in _chunked(bed_ids):
+        for bed_id, ts in db.query(
+            BedTurnoverLog.bed_id, sqlfunc.max(BedTurnoverLog.changed_at),
+        ).filter(BedTurnoverLog.bed_id.in_(chunk)).group_by(BedTurnoverLog.bed_id).all():
+            last_change[bed_id] = ts
     result = []
     for b in rows:
-        room = db.query(RoomManagement).filter(RoomManagement.id == b.room_id).first()
-        # Most recent status change
-        last_log = db.query(BedTurnoverLog).filter(BedTurnoverLog.bed_id == b.id).order_by(BedTurnoverLog.changed_at.desc()).first()
+        room = rooms.get(b.room_id)
+        since = last_change.get(b.id)
         result.append({
             "bed_id": b.id,
             "bed_label": b.bed_label,
             "room_id": b.room_id,
             "room_number": room.room_number if room else None,
             "status": b.status,
-            "since": last_log.changed_at.isoformat() if last_log else None,
+            "since": since.isoformat() if since else None,
         })
     return result
 
@@ -12128,16 +12305,28 @@ def bed_turnover_stats(
         BedTurnoverLog.status_to == "available",
     ).order_by(BedTurnoverLog.bed_id, BedTurnoverLog.changed_at).all()
 
-    # Pair each cleaning→available with its preceding *→cleaning for the same bed
+    # Pair each cleaning→available with its preceding *→cleaning for the same
+    # bed. All *→cleaning timestamps are loaded once (sorted per bed) and the
+    # latest one strictly before each row is found by binary search, instead
+    # of one query per log row.
+    import bisect
+    cleaning_times = {}
+    for bed_id, ts in db.query(BedTurnoverLog.bed_id, BedTurnoverLog.changed_at).filter(
+        BedTurnoverLog.status_to == "cleaning",
+        BedTurnoverLog.changed_at.isnot(None),
+    ).order_by(BedTurnoverLog.bed_id, BedTurnoverLog.changed_at).all():
+        cleaning_times.setdefault(bed_id, []).append(ts)
     durations = []
     for row in logs:
-        prev = db.query(BedTurnoverLog).filter(
-            BedTurnoverLog.bed_id == row.bed_id,
-            BedTurnoverLog.status_to == "cleaning",
-            BedTurnoverLog.changed_at < row.changed_at,
-        ).order_by(BedTurnoverLog.changed_at.desc()).first()
-        if prev:
-            delta_min = (row.changed_at - prev.changed_at).total_seconds() / 60
+        if row.changed_at is None:
+            continue
+        times = cleaning_times.get(row.bed_id)
+        if not times:
+            continue
+        idx = bisect.bisect_left(times, row.changed_at) - 1
+        if idx >= 0:
+            prev_at = times[idx]
+            delta_min = (row.changed_at - prev_at).total_seconds() / 60
             durations.append(delta_min)
 
     avg = round(sum(durations) / len(durations), 1) if durations else 0
@@ -12202,10 +12391,10 @@ class ReservationResponse(BaseModel):
 
 
 def _reservation_to_response(r: BedReservation, db: Session) -> dict:
-    patient = db.query(Patient).filter(Patient.id == r.patient_id).first() if r.patient_id else None
-    room = db.query(RoomManagement).filter(RoomManagement.id == r.room_id).first() if r.room_id else None
-    bed = db.query(Bed).filter(Bed.id == r.bed_id).first() if r.bed_id else None
-    rb = db.query(User).filter(User.id == r.reserved_by_id).first()
+    patient = _get_row(db, Patient, r.patient_id) if r.patient_id else None
+    room = _get_row(db, RoomManagement, r.room_id) if r.room_id else None
+    bed = _get_row(db, Bed, r.bed_id) if r.bed_id else None
+    rb = _get_row(db, User, r.reserved_by_id)
     patient_name = None
     if patient:
         patient_name = f"{patient.first_name} {patient.last_name}"
@@ -12265,6 +12454,7 @@ def list_reservations(
         from datetime import timedelta
         q = q.filter(BedReservation.reserved_for_date < datetime.combine(to_date, datetime.min.time()) + timedelta(days=1))
     rows = q.order_by(BedReservation.reserved_for_date.asc()).all()
+    _keep = _prefetch(db, rows, [(Patient, "patient_id"), (RoomManagement, "room_id"), (Bed, "bed_id"), (User, "reserved_by_id")])
     return [_reservation_to_response(r, db) for r in rows]
 
 
@@ -12534,12 +12724,18 @@ def my_assigned_patients(
         q = q.filter(NurseAssignment.shift == shift)
     rows = q.all()
 
+    adm_ids = sorted({a.admission_id for a in rows if a.admission_id is not None})
+    adms = {}
+    if adm_ids:
+        adms = {
+            x.id: x for x in db.query(Admission).options(
+                joinedload(Admission.patient),
+                joinedload(Admission.room),
+            ).filter(Admission.id.in_(adm_ids)).all()
+        }
     result = []
     for a in rows:
-        admission = db.query(Admission).options(
-            joinedload(Admission.patient),
-            joinedload(Admission.room),
-        ).filter(Admission.id == a.admission_id).first()
+        admission = adms.get(a.admission_id)
         if not admission or admission.status != "admitted":
             continue
         patient = admission.patient
@@ -14371,8 +14567,8 @@ class CriticalAlertResponse(BaseModel):
 
 
 def _alert_to_response(a: CriticalLabAlert, db: Session) -> dict:
-    patient = db.query(Patient).filter(Patient.id == a.patient_id).first()
-    ack = db.query(User).filter(User.id == a.acknowledged_by_id).first() if a.acknowledged_by_id else None
+    patient = _get_row(db, Patient, a.patient_id)
+    ack = _get_row(db, User, a.acknowledged_by_id) if a.acknowledged_by_id else None
     return {
         **{c.name: getattr(a, c.name) for c in a.__table__.columns},
         "patient_name": f"{patient.first_name} {patient.last_name}" if patient else None,
@@ -14487,6 +14683,7 @@ def list_critical_alerts(
     if admission_id:
         q = q.filter(CriticalLabAlert.admission_id == admission_id)
     rows = q.order_by(CriticalLabAlert.created_at.desc()).all()
+    _keep = _prefetch(db, rows, [(Patient, "patient_id"), (User, "acknowledged_by_id")])
     return [_alert_to_response(a, db) for a in rows]
 
 

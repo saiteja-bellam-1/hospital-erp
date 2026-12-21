@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import axios from 'axios';
+import { getMyPermissions } from '../utils/myPermissions';
 
 /**
  * Effective pharmacy module permissions for the logged-in user.
@@ -10,7 +10,7 @@ export function usePharmacyPermissions() {
 
   useEffect(() => {
     let cancelled = false;
-    axios.get('/api/admin/me/permissions')
+    getMyPermissions()
       .then((res) => {
         if (cancelled) return;
         setState({

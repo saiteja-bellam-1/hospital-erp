@@ -262,6 +262,8 @@ def snapshot_database(src_db: str, dest_dir: str, version: str) -> dict:
         try:
             src.backup(dst)
             dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # Live DB is WAL; keep the saved copy a single self-contained file.
+            dst.execute("PRAGMA journal_mode=DELETE")
         finally:
             dst.close()
     finally:

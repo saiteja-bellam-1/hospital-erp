@@ -4,6 +4,7 @@ import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
 import { Upload, Shield, CheckCircle, AlertTriangle, XCircle, Clock, Cpu, Send, Download } from 'lucide-react';
 import axios from 'axios';
+import { invalidateEnabledModules } from '../../utils/enabledModules';
 import { phoneTel } from '../../utils/supportContact';
 
 const LicenseManagement = () => {
@@ -78,6 +79,7 @@ const LicenseManagement = () => {
       const response = await axios.post('/api/license/upload', fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
+      invalidateEnabledModules();
       setMessage({ type: 'success', text: response.data.message });
       setLicense(response.data.license);
       setPending(null);

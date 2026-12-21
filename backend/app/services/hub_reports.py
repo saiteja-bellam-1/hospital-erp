@@ -16,6 +16,7 @@ from app.models.canteen import CanteenSale, CanteenOrder
 from app.models.pharmacy import PharmacySale, PharmacyInventory, Medicine
 from app.models.inpatient import Admission, DischargeRecord
 from app.services.gst_report_service import _money
+from app.services.collection_by_method import day_range
 
 
 def _dt_end(d: date) -> datetime:
@@ -112,8 +113,7 @@ def lab_volume(
         .join(Patient)
         .filter(
             Patient.hospital_id == hospital_id,
-            sql_func.date(PatientLabOrder.created_at) >= d_from,
-            sql_func.date(PatientLabOrder.created_at) <= d_to,
+            day_range(PatientLabOrder.created_at, d_from, d_to),
             PatientLabOrder.status != "deleted",
         )
     )
@@ -181,8 +181,7 @@ def daycare_volume(db: Session, hospital_id: int, d_from: date, d_to: date) -> d
     bills = db.query(Bill).options(joinedload(Bill.patient), joinedload(Bill.payments)).join(Patient).filter(
         Patient.hospital_id == hospital_id,
         Bill.bill_type.in_(("day_care", "procedure")),
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
         Bill.status != "cancelled",
     ).all()
     by_status = defaultdict(lambda: {"status": "", "count": 0, "billed": 0.0})
@@ -225,14 +224,12 @@ def daycare_volume(db: Session, hospital_id: int, d_from: date, d_to: date) -> d
 def canteen_activity(db: Session, hospital_id: int, d_from: date, d_to: date) -> dict:
     sales = db.query(CanteenSale).filter(
         CanteenSale.hospital_id == hospital_id,
-        sql_func.date(CanteenSale.sale_date) >= d_from,
-        sql_func.date(CanteenSale.sale_date) <= d_to,
+        day_range(CanteenSale.sale_date, d_from, d_to),
         CanteenSale.status == "completed",
     ).all()
     orders = db.query(CanteenOrder).filter(
         CanteenOrder.hospital_id == hospital_id,
-        sql_func.date(CanteenOrder.ordered_at) >= d_from,
-        sql_func.date(CanteenOrder.ordered_at) <= d_to,
+        day_range(CanteenOrder.ordered_at, d_from, d_to),
         CanteenOrder.status != "cancelled",
     ).all()
     pos_total = sum(float(s.grand_total or 0) for s in sales)
@@ -275,8 +272,7 @@ def pharmacy_sales_ops(db: Session, hospital_id: int, d_from: date, d_to: date) 
     sales = db.query(PharmacySale).filter(
         PharmacySale.hospital_id == hospital_id,
         PharmacySale.status == "completed",
-        sql_func.date(PharmacySale.sale_date) >= d_from,
-        sql_func.date(PharmacySale.sale_date) <= d_to,
+        day_range(PharmacySale.sale_date, d_from, d_to),
     ).all()
     by_day = {}
     billed = tax = disc = 0.0
@@ -394,8 +390,10 @@ def readmissions(db: Session, hospital_id: int, within_days: int = 30) -> dict:
 
 
 def mortality(db: Session, hospital_id: int, d_from: date, d_to: date) -> dict:
+    # Admission and Patient come back with the row (they are already inner
+    # joined), instead of two extra queries per death.
     q = (
-        db.query(DischargeRecord)
+        db.query(DischargeRecord, Admission, Patient)
         .join(Admission, Admission.id == DischargeRecord.admission_id)
         .join(Patient, Patient.id == Admission.patient_id)
         .filter(
@@ -408,9 +406,7 @@ def mortality(db: Session, hospital_id: int, d_from: date, d_to: date) -> dict:
     )
     rows = []
     mlc = 0
-    for d in q.all():
-        adm = db.query(Admission).filter(Admission.id == d.admission_id).first()
-        patient = db.query(Patient).filter(Patient.id == adm.patient_id).first() if adm else None
+    for d, adm, patient in q.all():
         if d.mlc_required:
             mlc += 1
         rows.append({

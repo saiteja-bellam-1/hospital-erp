@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from datetime import datetime
@@ -317,8 +317,20 @@ async def get_prescriptions(
         query = query.filter(Prescription.status == status)
     if current_user.has_role('doctor') and not admission_id:
         query = query.filter(Prescription.doctor_id == current_user.id)
-    prescriptions = query.offset(offset).limit(limit).all()
-    return [build_prescription_response(p, db) for p in prescriptions]
+    prescriptions = query.options(selectinload(Prescription.items)).offset(offset).limit(limit).all()
+    # Bulk-load patients, doctors and medicines once for the whole page
+    # (previously 2 queries per prescription + 1 per item).
+    patient_ids = {p.patient_id for p in prescriptions if p.patient_id is not None}
+    doctor_ids = {p.doctor_id for p in prescriptions if p.doctor_id is not None}
+    medicine_ids = {
+        i.medicine_id for p in prescriptions for i in p.items if i.medicine_id is not None
+    }
+    lookups = {
+        "patients": {x.id: x for x in db.query(Patient).filter(Patient.id.in_(patient_ids)).all()} if patient_ids else {},
+        "doctors": {x.id: x for x in db.query(User).filter(User.id.in_(doctor_ids)).all()} if doctor_ids else {},
+        "medicines": {x.id: x for x in db.query(Medicine).filter(Medicine.id.in_(medicine_ids)).all()} if medicine_ids else {},
+    }
+    return [build_prescription_response(p, db, lookups) for p in prescriptions]
 
 
 @router.get("/medicines-lookup")
@@ -428,12 +440,19 @@ async def dispense_prescription(
     return {"message": "Prescription dispensed successfully"}
 
 
-def build_prescription_response(prescription: Prescription, db: Session) -> dict:
-    patient = db.query(Patient).filter(Patient.id == prescription.patient_id).first()
-    doctor = db.query(User).filter(User.id == prescription.doctor_id).first()
+def build_prescription_response(prescription: Prescription, db: Session, lookups: Optional[dict] = None) -> dict:
+    if lookups is not None:
+        patient = lookups["patients"].get(prescription.patient_id)
+        doctor = lookups["doctors"].get(prescription.doctor_id)
+    else:
+        patient = db.query(Patient).filter(Patient.id == prescription.patient_id).first()
+        doctor = db.query(User).filter(User.id == prescription.doctor_id).first()
     items = []
     for item in prescription.items:
-        medicine = db.query(Medicine).filter(Medicine.id == item.medicine_id).first()
+        if lookups is not None:
+            medicine = lookups["medicines"].get(item.medicine_id)
+        else:
+            medicine = db.query(Medicine).filter(Medicine.id == item.medicine_id).first()
         items.append(PrescriptionItemResponse(
             id=item.id,
             medicine_id=item.medicine_id,

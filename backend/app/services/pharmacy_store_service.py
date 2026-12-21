@@ -199,3 +199,29 @@ def sum_store_stock(db: Session, *, medicine_id: int, hospital_id: int, store_id
         PharmacyInventory.quantity_in_stock > 0,
     ).scalar()
     return float(total or 0)
+
+
+def sum_store_stock_bulk(
+    db: Session, *, medicine_ids, hospital_id: int, store_id: Optional[int],
+) -> dict:
+    """Bulk variant of :func:`sum_store_stock` — one grouped query for many medicines.
+
+    Returns ``{medicine_id: float_total}``; medicines with no stock are absent (treat as 0.0).
+    """
+    from app.models.pharmacy import PharmacyInventory
+    from sqlalchemy import func as sa_func
+
+    ids = [m for m in set(medicine_ids or []) if m is not None]
+    if store_id is None or not ids:
+        return {}
+    rows = db.query(
+        PharmacyInventory.medicine_id,
+        sa_func.coalesce(sa_func.sum(PharmacyInventory.quantity_in_stock), 0),
+    ).filter(
+        PharmacyInventory.medicine_id.in_(ids),
+        PharmacyInventory.hospital_id == hospital_id,
+        PharmacyInventory.store_id == store_id,
+        PharmacyInventory.is_active == True,  # noqa: E712
+        PharmacyInventory.quantity_in_stock > 0,
+    ).group_by(PharmacyInventory.medicine_id).all()
+    return {mid: float(total or 0) for mid, total in rows}

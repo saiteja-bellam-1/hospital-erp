@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
+import { getEnabledModules } from '../../../utils/enabledModules';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../components/ui/card';
 import { Button } from '../../../components/ui/button';
 import { Label } from '../../../components/ui/label';
@@ -29,7 +30,7 @@ export default function SalesSummaryPage() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await axios.get('/api/system/enabled-modules');
+        const res = await getEnabledModules();
         const map = {};
         (res.data || []).forEach((m) => { map[m.module_name] = !!m.is_enabled; });
         if (!cancelled) setEnabledModules(map);

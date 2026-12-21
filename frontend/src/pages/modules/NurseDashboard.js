@@ -22,6 +22,7 @@ import {
   Pill,
 } from 'lucide-react';
 import axios from 'axios';
+import { getEnabledModules } from '../../utils/enabledModules';
 import { localDateString } from '../../utils/localDate';
 import VitalsForm from '../../components/vitals/VitalsForm';
 import NurseAdministrationNote from '../../components/inpatient/NurseAdministrationNote';
@@ -56,7 +57,7 @@ const NurseDashboard = () => {
     fetchPatients();
     fetchTodayAppointments();
     // Check if inpatient module is enabled
-    axios.get('/api/system/enabled-modules').then(res => {
+    getEnabledModules().then(res => {
       const mod = (res.data || []).find(m => m.module_name === 'inpatient');
       if (mod?.is_enabled) {
         setInpatientEnabled(true);

@@ -51,6 +51,7 @@ import {
   CalendarRange, Printer, Wrench, Eye, Maximize2, Minimize2
 } from 'lucide-react';
 import axios from 'axios';
+import { getMyPermissions } from '../../utils/myPermissions';
 import { localDateString, localDateTimeString, localDateTimeToApi } from '../../utils/localDate';
 import ActionKpiCard from '../../components/dashboard/ActionKpiCard';
 import DashboardDrillDialog from '../../components/dashboard/DashboardDrillDialog';
@@ -154,7 +155,7 @@ const InpatientModule = () => {
   const [myPerms, setMyPerms] = useState({ is_admin: false, modules: {} });
   useEffect(() => {
     let cancelled = false;
-    axios.get('/api/admin/me/permissions').then(res => {
+    getMyPermissions().then(res => {
       if (cancelled) return;
       setMyPerms(res.data || { is_admin: false, modules: {} });
       setPermsLoaded(true);
@@ -1276,8 +1277,12 @@ const InpatientModule = () => {
   }, []);
 
   useEffect(() => {
-    fetchDashboard();
+    // The tab effect below already loads the dashboard when the dashboard
+    // tab is active; only prefetch it here for deep links to other tabs so
+    // /api/inpatient/dashboard isn't requested twice on every visit.
+    if (activeTab !== 'dashboard') fetchDashboard();
     fetchDoctors();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchDashboard, fetchDoctors]);
 
   useEffect(() => {

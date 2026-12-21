@@ -39,18 +39,38 @@ def _patient_aadhaar(patient) -> str:
         return ""
     return (getattr(patient, "aadhaar_number", None) or "").strip()
 
+
+_LOOKUP_KEY = "_admission_clinical_summary_lookup"
+
+
+def _lookup(db: Session, model, pk):
+    """Row by primary key, memoised for the duration of one
+    build_admission_clinical_summary call (the same doctor / nurse / medicine /
+    lab parameter repeats across hundreds of rows). Outside a build call it is
+    a plain query."""
+    if pk is None:
+        return None
+    cache = db.info.get(_LOOKUP_KEY)
+    if cache is None:
+        return db.query(model).filter(model.id == pk).first()
+    key = (model, pk)
+    if key not in cache:
+        cache[key] = db.query(model).filter(model.id == pk).first()
+    return cache[key]
+
+
 def _mar_row(m: MedicationAdministration, db: Session) -> dict:
     pi = m.prescription_item
     medicine = None
     dosage = None
     if pi:
-        medicine = db.query(Medicine).filter(Medicine.id == pi.medicine_id).first()
+        medicine = _lookup(db, Medicine, pi.medicine_id)
         dosage = pi.dosage
     elif m.medicine_id:
-        medicine = db.query(Medicine).filter(Medicine.id == m.medicine_id).first()
+        medicine = _lookup(db, Medicine, m.medicine_id)
     administrator = None
     if m.administered_by_id:
-        administrator = db.query(User).filter(User.id == m.administered_by_id).first()
+        administrator = _lookup(db, User, m.administered_by_id)
     sort_key = m.scheduled_time or m.administered_at or m.created_at
     return {
         "medicine_name": medicine.name if medicine else "—",
@@ -77,9 +97,7 @@ def _lab_results_for_order(report: LabReport, db: Session, patient: Optional[Pat
     age = patient_age_years_int(patient) if patient else None
 
     for rv in report.result_values or []:
-        param = db.query(LabTestParameter).filter(
-            LabTestParameter.id == rv.get("parameter_id")
-        ).first()
+        param = _lookup(db, LabTestParameter, rv.get("parameter_id"))
         if not param:
             continue
 
@@ -118,6 +136,22 @@ def build_admission_clinical_summary(
     include_mar: bool = True,
 ) -> dict[str, Any]:
     """Build normalized payload for Detailed Admission Summary PDF."""
+    owner = _LOOKUP_KEY not in db.info
+    if owner:
+        db.info[_LOOKUP_KEY] = {}
+    try:
+        return _build_admission_clinical_summary(db, admission_id, include_mar=include_mar)
+    finally:
+        if owner:
+            db.info.pop(_LOOKUP_KEY, None)
+
+
+def _build_admission_clinical_summary(
+    db: Session,
+    admission_id: int,
+    *,
+    include_mar: bool = True,
+) -> dict[str, Any]:
     admission = (
         db.query(Admission)
         .options(
@@ -200,7 +234,7 @@ def build_admission_clinical_summary(
     )
     vitals = []
     for v in vitals_raw:
-        rec = db.query(User).filter(User.id == v.recorded_by_id).first()
+        rec = _lookup(db, User, v.recorded_by_id)
         bp = ""
         if v.bp_systolic is not None or v.bp_diastolic is not None:
             bp = f"{v.bp_systolic or '—'}/{v.bp_diastolic or '—'}"
@@ -231,7 +265,10 @@ def build_admission_clinical_summary(
         )
         mar_sorted = sorted(
             mar_rows,
-            key=lambda m: _as_naive_local(_mar_row(m, db).get("_sort") or datetime.min),
+            # Same key _mar_row puts in "_sort", without its per-row lookups.
+            key=lambda m: _as_naive_local(
+                (m.scheduled_time or m.administered_at or m.created_at) or datetime.min
+            ),
         )
         for m in mar_sorted:
             row = _mar_row(m, db)
@@ -246,10 +283,10 @@ def build_admission_clinical_summary(
         .all()
     )
     for rx in full_prescriptions:
-        prescriber = db.query(User).filter(User.id == rx.doctor_id).first()
+        prescriber = _lookup(db, User, rx.doctor_id)
         items = db.query(PrescriptionItem).filter(PrescriptionItem.prescription_id == rx.id).all()
         for item in items:
-            medicine = db.query(Medicine).filter(Medicine.id == item.medicine_id).first()
+            medicine = _lookup(db, Medicine, item.medicine_id)
             inpatient_medications.append({
                 "prescription_date": _fmt_dt(rx.prescription_date),
                 "prescriber": f"Dr. {prescriber.first_name} {prescriber.last_name}" if prescriber else "",
@@ -270,7 +307,7 @@ def build_admission_clinical_summary(
         .all()
     )
     for rx in simple_prescriptions:
-        prescriber = db.query(User).filter(User.id == rx.doctor_id).first()
+        prescriber = _lookup(db, User, rx.doctor_id)
         for med in rx.medicines or []:
             if not isinstance(med, dict):
                 continue
@@ -295,7 +332,7 @@ def build_admission_clinical_summary(
     )
     ot_procedures = []
     for ot in ot_rows:
-        surgeon = db.query(User).filter(User.id == ot.surgeon_id).first()
+        surgeon = _lookup(db, User, ot.surgeon_id)
         ot_procedures.append({
             "kind": "ot",
             "procedure_name": ot.procedure_name,
@@ -315,8 +352,8 @@ def build_admission_clinical_summary(
     )
     ancillary_procedures = []
     for c in ancillary_rows:
-        svc = db.query(AncillaryServiceCatalog).filter(AncillaryServiceCatalog.id == c.service_id).first()
-        perf = db.query(User).filter(User.id == c.performed_by_id).first() if c.performed_by_id else None
+        svc = _lookup(db, AncillaryServiceCatalog, c.service_id)
+        perf = _lookup(db, User, c.performed_by_id) if c.performed_by_id else None
         ancillary_procedures.append({
             "kind": "ancillary",
             "procedure_name": svc.service_name if svc else "Service",
@@ -335,7 +372,7 @@ def build_admission_clinical_summary(
         .all()
     )
     for order in lab_orders:
-        test = db.query(LabTest).filter(LabTest.id == order.test_id).first()
+        test = _lookup(db, LabTest, order.test_id)
         report = db.query(LabReport).filter(LabReport.order_id == order.id).first()
         entry = {
             "test_name": test.name if test else "Unknown test",
@@ -357,7 +394,7 @@ def build_admission_clinical_summary(
     )
     nursing_notes = []
     for n in nursing_notes_raw:
-        nurse = db.query(User).filter(User.id == n.nurse_id).first()
+        nurse = _lookup(db, User, n.nurse_id)
         nursing_notes.append({
             "created_at": _fmt_dt(n.created_at),
             "shift": n.shift or "",

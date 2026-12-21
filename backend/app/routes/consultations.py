@@ -66,9 +66,21 @@ class ConsultationResponse(BaseModel):
     class Config:
         from_attributes = True
 
-def _build_consultation_response(consultation: Consultation, db: Session) -> dict:
-    patient = db.query(Patient).filter(Patient.id == consultation.patient_id).first()
-    doctor = db.query(User).filter(User.id == consultation.doctor_id).first()
+def _build_consultation_response(
+    consultation: Consultation,
+    db: Session,
+    patients_by_id: Optional[dict] = None,
+    doctors_by_id: Optional[dict] = None,
+) -> dict:
+    # List endpoints pass pre-fetched lookups so we don't run 2 queries per row.
+    if patients_by_id is not None:
+        patient = patients_by_id.get(consultation.patient_id)
+    else:
+        patient = db.query(Patient).filter(Patient.id == consultation.patient_id).first()
+    if doctors_by_id is not None:
+        doctor = doctors_by_id.get(consultation.doctor_id)
+    else:
+        doctor = db.query(User).filter(User.id == consultation.doctor_id).first()
     return {
         "id": consultation.id,
         "consultation_number": consultation.consultation_number,
@@ -146,7 +158,20 @@ async def get_my_consultations(
         query = query.filter(Consultation.consultation_date <= date_to + " 23:59:59")
 
     consultations = query.order_by(Consultation.consultation_date.desc()).limit(50).all()
-    return [_build_consultation_response(c, db) for c in consultations]
+    patient_ids = {c.patient_id for c in consultations if c.patient_id is not None}
+    doctor_ids = {c.doctor_id for c in consultations if c.doctor_id is not None}
+    patients_by_id = (
+        {p.id: p for p in db.query(Patient).filter(Patient.id.in_(patient_ids)).all()}
+        if patient_ids else {}
+    )
+    doctors_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(doctor_ids)).all()}
+        if doctor_ids else {}
+    )
+    return [
+        _build_consultation_response(c, db, patients_by_id, doctors_by_id)
+        for c in consultations
+    ]
 
 @router.get("/patient/{patient_id}/history")
 async def get_patient_consultation_history(
@@ -160,13 +185,25 @@ async def get_patient_consultation_history(
         Consultation.consultation_type != "vitals_recording"
     ).order_by(Consultation.consultation_date.desc()).limit(50).all()
 
+    # Bulk-load doctors and linked prescriptions (was 2 queries per consultation).
+    doctor_ids = {c.doctor_id for c in consultations if c.doctor_id is not None}
+    doctors_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(doctor_ids)).all()}
+        if doctor_ids else {}
+    )
+    consultation_ids = [c.id for c in consultations]
+    rx_by_consultation = {}
+    if consultation_ids:
+        for rx in db.query(SimplePrescription).filter(
+            SimplePrescription.consultation_id.in_(consultation_ids)
+        ).order_by(SimplePrescription.id).all():
+            rx_by_consultation.setdefault(rx.consultation_id, []).append(rx)
+
     result = []
     for c in consultations:
-        doctor = db.query(User).filter(User.id == c.doctor_id).first()
+        doctor = doctors_by_id.get(c.doctor_id)
         # Get prescriptions linked to this consultation
-        rx_list = db.query(SimplePrescription).filter(
-            SimplePrescription.consultation_id == c.id
-        ).all()
+        rx_list = rx_by_consultation.get(c.id, [])
         prescriptions = []
         for rx in rx_list:
             prescriptions.append({
@@ -814,9 +851,17 @@ async def get_available_lab_tests(
     lab_tests = query.order_by(LabTest.name).all()
     from app.services.lab_rates import ensure_rate_cards, rates_for_test, persist_new_rate_cards
     cards = ensure_rate_cards(db, current_user.hospital_id)
+    # One query for every test's rate rows instead of one per test.
+    from app.models.lab import LabTestRate
+    rate_rows_by_test = {t.id: {} for t in lab_tests}
+    if rate_rows_by_test:
+        for r in db.query(LabTestRate).filter(
+            LabTestRate.test_id.in_(list(rate_rows_by_test.keys()))
+        ).all():
+            rate_rows_by_test[r.test_id][r.rate_card_id] = float(r.amount or 0)
     payload = []
     for test in lab_tests:
-        rates = rates_for_test(db, test, cards)
+        rates = rates_for_test(db, test, cards, rate_rows=rate_rows_by_test.get(test.id, {}))
         rate_a = next((r for r in rates if r["code"] == "A"), None)
         payload.append({
             "id": test.id,

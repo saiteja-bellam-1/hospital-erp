@@ -69,6 +69,10 @@ def build_gst_audit_workbook(db, hospital, d_from: date, d_to: date, module=None
     hid = hospital.id
     selected = normalize_module(module)
     sales = reports.sales_summary(db, hid, d_from, d_to)
+    # sales_summary with no module/patient filter returns the unfiltered
+    # collect_sales_invoices() rows; reuse them below instead of re-running
+    # the whole cross-module union a second time.
+    all_invoices = list(sales.get("invoices") or [])
     if selected:
         by_mod = [
             row for row in (sales.get("by_module") or [])
@@ -90,7 +94,7 @@ def build_gst_audit_workbook(db, hospital, d_from: date, d_to: date, module=None
     cdnr = reports.gst_cdnr(db, hid, d_from, d_to)
     legacy = reports.gst_legacy_tax(db, hid, d_from, d_to)
     gstr3b = reports.gstr3b_summary(db, hid, d_from, d_to, module=selected)
-    invoices = reports.collect_sales_invoices(db, hid, d_from, d_to)
+    invoices = all_invoices
     if selected:
         invoices = [r for r in invoices if module_in_gst_scope(selected, r.get("module"))]
         cdnr_rows = cdnr.get("rows") or []

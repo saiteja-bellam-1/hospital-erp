@@ -14,6 +14,7 @@ import {
 import { useToast } from '../../../hooks/use-toast';
 import PatientSearchPicker from '../../../components/PatientSearchPicker';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
+import { printPdfFromUrl } from '../../../utils/printPdf';
 import {
   resolveIncludeHeaderForReport,
   usePdfPrintSettings,
@@ -105,6 +106,8 @@ const EMPTY_DRAFT = {
   admission_id: '',
   admission_number: '',
   activated: false,
+  // Reception clicked "Hand off to doctor / nurse": admitted without case sheet.
+  case_sheet_handoff: false,
   face_sheet_signed: false,
   case_sheet_signed: false,
   case_sheet_printed: false,
@@ -226,6 +229,7 @@ const admissionToDraft = (adm) => ({
   admission_id: String(adm.id),
   admission_number: adm.admission_number || '',
   activated: !!(adm.bed_id || adm.bed_number || adm.bed_label),
+  case_sheet_handoff: false,
   face_sheet_signed: false,
   case_sheet_signed: false,
   case_sheet_printed: false,
@@ -573,10 +577,6 @@ const AdmitPatientWizard = ({
   };
 
   const handleSaveDraft = async () => {
-    if (draft.admission_id && draft.activated) {
-      await handOffDraft();
-      return;
-    }
     const err1 = validateStep1();
     if (err1) {
       toast({ variant: 'destructive', title: 'Check fields', description: err1 });
@@ -734,30 +734,38 @@ const AdmitPatientWizard = ({
     return missing.length ? `Fill in: ${missing.join(', ')}.` : null;
   };
 
-  // Reception's exit point after the bed is assigned: keep whatever case-sheet
-  // text was entered and leave the admission as a draft. A doctor / nurse
-  // resumes it from Inpatient → Admissions → Drafts and completes it.
+  // Reception's exit after the bed is assigned: keep whatever case-sheet text
+  // was entered and make the admission active (status "admitted") right away,
+  // skipping the case sheet and declarations. The doctor / nurse fills the
+  // case sheet from the admission's Discharge Summary; consents can be
+  // recorded from the admission afterwards.
   const handOffDraft = async () => {
+    if (!draft.admission_id || !draft.activated) return;
     setSaving(true);
     try {
+      const admissionId = parseInt(draft.admission_id, 10);
       if (hasAnyCaseSheetContent()) {
         await axios.put(
-          `/api/inpatient/admissions/${draft.admission_id}/admission-case-sheet`,
+          `/api/inpatient/admissions/${admissionId}/admission-case-sheet`,
           caseSheetPayload(),
         );
       }
-      try { localStorage.removeItem(DRAFT_KEY); } catch {}
-      toast({
-        title: 'Handed off for case sheet',
-        description: `${draft.admission_number || 'Admission'} — a doctor or nurse can fill the case sheet and complete the admission from the Drafts tab.`,
+      await axios.post(`/api/inpatient/admissions/${admissionId}/complete-admission`, {
+        case_sheet_handoff: true,
       });
-      onDraftSaved?.();
-      onClose?.();
+      try { localStorage.removeItem(DRAFT_KEY); } catch {}
+      update({ case_sheet_handoff: true });
+      toast({
+        title: 'Patient admitted',
+        description: `${draft.admission_number || 'Admission'} is active. Case sheet handed off — a doctor or nurse completes it from the admission's Discharge Summary.`,
+      });
+      onCreated?.({ id: admissionId, admission_number: draft.admission_number });
+      setStep(6);
     } catch (err) {
       const detail = err.response?.data?.detail;
       const msg = typeof detail === 'string'
         ? detail
-        : (detail?.message || 'Failed to save case sheet');
+        : (detail?.message || 'Failed to hand off the admission');
       toast({ variant: 'destructive', title: 'Error', description: msg });
     } finally {
       setSaving(false);
@@ -1324,9 +1332,9 @@ const AdmitPatientWizard = ({
               required to complete the admission.
             </p>
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              Not filled at the desk? Use <b>Hand off to doctor / nurse</b> — the bed stays held and the
-              admission waits in <b>Admissions → Drafts</b> until a doctor or nurse fills the case sheet
-              and completes it.
+              Not filled at the desk? Use <b>Hand off to doctor / nurse</b> — the admission becomes
+              active right away (case sheet and declarations skipped), and a doctor or nurse fills the
+              case sheet afterwards from the admission&apos;s Discharge Summary.
             </div>
             <CaseSheetClinicalFields
               values={draft}
@@ -1411,9 +1419,14 @@ const AdmitPatientWizard = ({
             )}
           </div>
           <div className="flex gap-2">
-            {step < 6 && (
+            {step < 4 && !(step === 3 && draft.activated) && (
               <Button variant="ghost" onClick={handleSaveDraft} disabled={saving}>
-                {step >= 4 && draft.activated ? 'Hand off to doctor / nurse' : 'Save draft'}
+                Save draft
+              </Button>
+            )}
+            {step === 4 && draft.activated && (
+              <Button variant="outline" onClick={handOffDraft} disabled={saving}>
+                Hand off to doctor / nurse
               </Button>
             )}
             <Button variant="ghost" onClick={closeAndClear}>{step === 6 ? 'Done' : 'Cancel'}</Button>
@@ -1451,10 +1464,30 @@ const AdmitPatientWizard = ({
 };
 
 
-const admissionDocumentList = (draft) => {
+const formatInr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+
+// `deposits`: the admission's deposits loaded from the server (null while
+// loading / on error — then fall back to the id captured when the bed was
+// assigned). Admissions resumed from Drafts never have that id, so loading
+// is what makes the receipt show for hand-offs.
+const admissionDocumentList = (draft, deposits = null) => {
   const number = draft.admission_number || draft.admission_id || 'admission';
   const docs = [];
-  if (draft.deposit_id) {
+  if (Array.isArray(deposits)) {
+    deposits
+      .filter((d) => d.deposit_type !== 'refund')
+      .sort((a, b) => new Date(a.received_at) - new Date(b.received_at) || a.id - b.id)
+      .forEach((d) => {
+        const kind = d.deposit_type === 'initial' ? 'Deposit receipt' : 'Top-up deposit receipt';
+        docs.push({
+          key: `deposit-${d.id}`,
+          title: `${kind} — ${d.deposit_number} (${formatInr(d.amount)})`,
+          path: `/api/inpatient/deposits/${d.id}/receipt/pdf`,
+          filename: `deposit-receipt-${d.deposit_number || number}.pdf`,
+          reportType: 'deposit_receipt',
+        });
+      });
+  } else if (draft.deposit_id) {
     docs.push({
       key: 'deposit',
       title: 'Deposit receipt',
@@ -1500,7 +1533,17 @@ const AdmissionDocumentsStep = ({ draft }) => {
   const [headerReady, setHeaderReady] = useState(false);
   const [preview, setPreview] = useState(null);
   const [downloading, setDownloading] = useState(false);
-  const docs = admissionDocumentList(draft);
+  const [deposits, setDeposits] = useState(null);
+  const docs = admissionDocumentList(draft, deposits);
+
+  useEffect(() => {
+    if (!draft.admission_id) return undefined;
+    let cancelled = false;
+    axios.get(`/api/inpatient/admissions/${draft.admission_id}/deposits`)
+      .then((res) => { if (!cancelled) setDeposits(Array.isArray(res.data) ? res.data : []); })
+      .catch(() => { /* keep the fallback (deposit id captured at bed assignment) */ });
+    return () => { cancelled = true; };
+  }, [draft.admission_id]);
 
   useEffect(() => {
     if (headerReady) return;
@@ -1523,6 +1566,17 @@ const AdmissionDocumentsStep = ({ draft }) => {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+
+  const printOne = async (doc) => {
+    await printPdfFromUrl(doc.path, {
+      params: { include_header: includeHeader ? 'true' : 'false' },
+      onError: (message) => toast({
+        variant: 'destructive',
+        title: 'Print failed',
+        description: typeof message === 'string' && message ? message : doc.title,
+      }),
+    });
   };
 
   const downloadAll = async () => {
@@ -1561,7 +1615,7 @@ const AdmissionDocumentsStep = ({ draft }) => {
           checked={includeHeader}
           onChange={(e) => setIncludeHeader(e.target.checked)}
         />
-        Include letterhead on downloaded documents
+        Include letterhead on printed / downloaded documents
       </label>
       <div className="space-y-2">
         {docs.map((doc) => (
@@ -1572,7 +1626,10 @@ const AdmissionDocumentsStep = ({ draft }) => {
             </div>
             <div className="flex gap-2">
               <Button size="sm" variant="outline" onClick={() => setPreview(doc)}>
-                <Printer className="h-4 w-4 mr-1" /> Preview
+                <FileText className="h-4 w-4 mr-1" /> Preview
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => printOne(doc)}>
+                <Printer className="h-4 w-4 mr-1" /> Print
               </Button>
               <Button size="sm" variant="outline" onClick={() => downloadOne(doc).catch(() => {
                 toast({ variant: 'destructive', title: 'Download failed', description: doc.title });

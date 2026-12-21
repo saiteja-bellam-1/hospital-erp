@@ -19,6 +19,7 @@ from app.models.outpatient import Appointment
 from app.models.patient import Patient
 from app.models.pharmacy import PharmacySale, PharmacySaleReturn, Prescription
 from app.models.user import User
+from app.services.collection_by_method import day_range
 
 OTHER_BILL_TYPES = ("day_care", "procedure", "physiotherapy", "canteen", "catch_up", "art")
 
@@ -215,8 +216,7 @@ def load_period_activity(db: Session, hospital_id: int, d_from, d_to, patient_id
     labs = []
     lab_q = db.query(PatientLabOrder).join(Patient).filter(
         Patient.hospital_id == hospital_id,
-        sql_func.date(PatientLabOrder.order_date) >= d_from,
-        sql_func.date(PatientLabOrder.order_date) <= d_to,
+        day_range(PatientLabOrder.order_date, d_from, d_to),
         PatientLabOrder.cancelled_at.is_(None),
         PatientLabOrder.bill_cancelled_at.is_(None),
         or_(PatientLabOrder.status.is_(None), PatientLabOrder.status != "cancelled"),
@@ -244,8 +244,7 @@ def load_period_activity(db: Session, hospital_id: int, d_from, d_to, patient_id
     sale_q = db.query(PharmacySale).filter(
         PharmacySale.hospital_id == hospital_id,
         PharmacySale.status == "completed",
-        sql_func.date(PharmacySale.sale_date) >= d_from,
-        sql_func.date(PharmacySale.sale_date) <= d_to,
+        day_range(PharmacySale.sale_date, d_from, d_to),
     )
     if patient_id:
         sale_q = sale_q.filter(PharmacySale.patient_ip_id == patient_uuid)
@@ -285,8 +284,7 @@ def load_period_activity(db: Session, hospital_id: int, d_from, d_to, patient_id
     adm_q = db.query(Bill).join(Patient).filter(
         Patient.hospital_id == hospital_id,
         Bill.bill_type == "admission",
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
         Bill.status != "cancelled",
         or_(Bill.bill_subtype.is_(None), Bill.bill_subtype != "advance_receipt"),
     )
@@ -320,8 +318,7 @@ def load_period_activity(db: Session, hospital_id: int, d_from, d_to, patient_id
     other_q = db.query(Bill).join(Patient).filter(
         Patient.hospital_id == hospital_id,
         Bill.bill_type.in_(OTHER_BILL_TYPES),
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
         Bill.status != "cancelled",
         or_(Bill.bill_subtype.is_(None), Bill.bill_subtype != "advance_receipt"),
     )

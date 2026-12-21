@@ -198,9 +198,23 @@ def revenue_by_referral(db: Session, hospital_id: int, d_from=None, d_to=None):
     referrals = _referral_query(db).filter(
         Referral.hospital_id == hospital_id
     ).order_by(Referral.name).all()
+    # Load referred patients once and bucket them by referrer name, instead of
+    # a full patients-table scan (TRIM(referred_by) = name) per referrer.
+    # SQLite TRIM() strips spaces only, hence strip(" ").
+    patients_by_ref = {}
+    if referrals:
+        for patient in db.query(Patient).filter(
+            Patient.hospital_id == hospital_id,
+            Patient.referred_by.isnot(None),
+        ).all():
+            patients_by_ref.setdefault(patient.referred_by.strip(" "), []).append(patient)
     rows = []
     for referral in referrals:
-        details = _assemble_referral_details(db, referral, d_from, d_to)
+        ref_name = (referral.name or "").strip()
+        details = _assemble_referral_details(
+            db, referral, d_from, d_to,
+            patients=patients_by_ref.get(ref_name, []) if ref_name else [],
+        )
         summary = details["summary"]
         patients = set()
         for key in ("consultations", "lab_orders", "inpatient_bills", "pharmacy_sales"):
@@ -521,12 +535,13 @@ def _pharmacy_ip_split(db, hospital_id, patient_uuids, ip_bills, d_from, d_to) -
     }
 
 
-def _assemble_referral_details(db: Session, referral: Referral, d_from=None, d_to=None):
+def _assemble_referral_details(db: Session, referral: Referral, d_from=None, d_to=None, patients=None):
     ref_name = (referral.name or "").strip()
     hospital_id = referral.hospital_id
 
-    patients = []
-    if ref_name:
+    prefetched = patients is not None
+    patients = list(patients) if prefetched else []
+    if ref_name and not prefetched:
         patients = db.query(Patient).filter(
             Patient.hospital_id == hospital_id,
             sql_func.trim(Patient.referred_by) == ref_name,

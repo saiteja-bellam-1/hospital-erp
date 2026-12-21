@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import axios from 'axios';
+import { getMyPermissions } from '../utils/myPermissions';
 
 /** Effective physiotherapy permissions from GET /api/admin/me/permissions. */
 export function usePhysioPermissions() {
@@ -7,7 +7,7 @@ export function usePhysioPermissions() {
 
   useEffect(() => {
     let cancelled = false;
-    axios.get('/api/admin/me/permissions')
+    getMyPermissions()
       .then((res) => {
         if (cancelled) return;
         setState({

@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func as sa_func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from config.database import get_db
 from app.models.hospital import Hospital
@@ -144,6 +144,50 @@ def _purchase_allocated_total(db: Session, purchase_id: int) -> float:
         or 0
     )
     return float(pay) + float(dn)
+
+
+def _purchase_allocated_totals(db: Session, purchase_ids) -> dict:
+    """Bulk variant of :func:`_purchase_allocated_total`.
+
+    Two grouped queries for any number of purchases instead of two per purchase.
+    Returns ``{purchase_id: float}`` with an entry (possibly 0.0) for every id.
+    """
+    ids = list({i for i in purchase_ids if i is not None})
+    if not ids:
+        return {}
+    pay = dict(
+        db.query(
+            PharmacySupplierPaymentAllocation.purchase_id,
+            sa_func.coalesce(sa_func.sum(PharmacySupplierPaymentAllocation.amount), 0),
+        )
+        .join(
+            PharmacySupplierPayment,
+            PharmacySupplierPayment.id == PharmacySupplierPaymentAllocation.payment_id,
+        )
+        .filter(
+            PharmacySupplierPaymentAllocation.purchase_id.in_(ids),
+            PharmacySupplierPayment.status == "recorded",
+        )
+        .group_by(PharmacySupplierPaymentAllocation.purchase_id)
+        .all()
+    )
+    dn = dict(
+        db.query(
+            PharmacyDebitNoteAllocation.purchase_id,
+            sa_func.coalesce(sa_func.sum(PharmacyDebitNoteAllocation.amount), 0),
+        )
+        .join(
+            PharmacyDebitNote,
+            PharmacyDebitNote.id == PharmacyDebitNoteAllocation.debit_note_id,
+        )
+        .filter(
+            PharmacyDebitNoteAllocation.purchase_id.in_(ids),
+            PharmacyDebitNote.status == "issued",
+        )
+        .group_by(PharmacyDebitNoteAllocation.purchase_id)
+        .all()
+    )
+    return {i: float(pay.get(i) or 0) + float(dn.get(i) or 0) for i in ids}
 
 
 def _purchase_outstanding(db: Session, purchase: PharmacyPurchase) -> float:
@@ -312,11 +356,35 @@ def _compute_sale_return_line(it: SaleReturnItemIn, tax_mode: str):
     return tax_pct, round_money(tax_amt), round_money(line_total)
 
 
-def _sale_return_out(db: Session, r: PharmacySaleReturn) -> SaleReturnOut:
+def _prefetch_line_refs(db: Session, items) -> tuple:
+    """Bulk-load Medicine + PharmacyInventory rows referenced by return lines.
+
+    Returns ``(meds_by_id, batches_by_id)`` so per-line shaping does no queries.
+    """
+    items = list(items)
+    med_ids = {it.medicine_id for it in items if it.medicine_id is not None}
+    batch_ids = {it.batch_id for it in items if it.batch_id is not None}
+    meds = (
+        {m.id: m for m in db.query(Medicine).filter(Medicine.id.in_(med_ids)).all()}
+        if med_ids else {}
+    )
+    batches = (
+        {b.id: b for b in db.query(PharmacyInventory).filter(PharmacyInventory.id.in_(batch_ids)).all()}
+        if batch_ids else {}
+    )
+    return meds, batches
+
+
+def _sale_return_out(db: Session, r: PharmacySaleReturn, refs: Optional[dict] = None) -> SaleReturnOut:
+    if refs is None:
+        meds, batches = _prefetch_line_refs(db, r.items)
+        sale_numbers = None
+    else:
+        meds, batches, sale_numbers = refs["meds"], refs["batches"], refs["sale_numbers"]
     items_out = []
     for it in r.items:
-        med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
-        batch = db.query(PharmacyInventory).filter(PharmacyInventory.id == it.batch_id).first()
+        med = meds.get(it.medicine_id)
+        batch = batches.get(it.batch_id)
         items_out.append(SaleReturnItemOut(
             id=it.id,
             sale_item_id=it.sale_item_id,
@@ -336,8 +404,11 @@ def _sale_return_out(db: Session, r: PharmacySaleReturn) -> SaleReturnOut:
         ))
     sale_number = None
     if r.sale_id:
-        sale = db.query(PharmacySale).filter(PharmacySale.id == r.sale_id).first()
-        sale_number = sale.sale_number if sale else None
+        if sale_numbers is not None:
+            sale_number = sale_numbers.get(r.sale_id)
+        else:
+            sale = db.query(PharmacySale).filter(PharmacySale.id == r.sale_id).first()
+            sale_number = sale.sale_number if sale else None
     return SaleReturnOut(
         id=r.id,
         return_number=r.return_number,
@@ -532,8 +603,18 @@ def list_sale_returns(
             (PharmacySaleReturn.return_number.ilike(like))
             | (PharmacySaleReturn.patient_name.ilike(like))
         )
-    rows = q.order_by(PharmacySaleReturn.id.desc()).limit(500).all()
-    return [_sale_return_out(db, r) for r in rows]
+    rows = (
+        q.options(selectinload(PharmacySaleReturn.items))
+        .order_by(PharmacySaleReturn.id.desc()).limit(500).all()
+    )
+    meds, batches = _prefetch_line_refs(db, (it for r in rows for it in r.items))
+    sale_ids = {r.sale_id for r in rows if r.sale_id}
+    sale_numbers = (
+        dict(db.query(PharmacySale.id, PharmacySale.sale_number).filter(PharmacySale.id.in_(sale_ids)).all())
+        if sale_ids else {}
+    )
+    refs = {"meds": meds, "batches": batches, "sale_numbers": sale_numbers}
+    return [_sale_return_out(db, r, refs) for r in rows]
 
 
 @router.get("/sale-returns/{rid}", response_model=SaleReturnOut)
@@ -994,9 +1075,10 @@ def _credit_note_out(cn: PharmacySupplierCreditNote) -> SupplierCreditNoteOut:
 def _purchase_return_out(db: Session, r: PharmacyPurchaseReturn) -> PurchaseReturnOut:
     items_out = []
     goods_remaining = 0.0
+    meds, batches = _prefetch_line_refs(db, r.items)
     for it in r.items:
-        med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
-        batch = db.query(PharmacyInventory).filter(PharmacyInventory.id == it.batch_id).first()
+        med = meds.get(it.medicine_id)
+        batch = batches.get(it.batch_id)
         rem = remaining_challan_qty(db, it)
         challaned = max(0.0, float(it.quantity or 0) - rem)
         goods_remaining += rem
@@ -1709,13 +1791,28 @@ class SupplierPayableOut(BaseModel):
     purchases: List[SupplierPayablePurchaseOut] = []
 
 
-def _payment_out(db: Session, p: PharmacySupplierPayment) -> SupplierPaymentOut:
+def _purchase_number_map(db: Session, purchase_ids) -> dict:
+    """{purchase_id: purchase_number} in one query."""
+    ids = {i for i in purchase_ids if i is not None}
+    if not ids:
+        return {}
+    return dict(
+        db.query(PharmacyPurchase.id, PharmacyPurchase.purchase_number)
+        .filter(PharmacyPurchase.id.in_(ids)).all()
+    )
+
+
+def _payment_out(
+    db: Session, p: PharmacySupplierPayment, purchase_numbers: Optional[dict] = None,
+) -> SupplierPaymentOut:
     allocs = []
-    for a in p.allocations:
-        pur = db.query(PharmacyPurchase).filter(PharmacyPurchase.id == a.purchase_id).first()
+    allocations = list(p.allocations)
+    if purchase_numbers is None:
+        purchase_numbers = _purchase_number_map(db, (a.purchase_id for a in allocations))
+    for a in allocations:
         allocs.append(SupplierPaymentAllocationOut(
             id=a.id, purchase_id=a.purchase_id,
-            purchase_number=pur.purchase_number if pur else None,
+            purchase_number=purchase_numbers.get(a.purchase_id),
             amount=a.amount,
         ))
     return SupplierPaymentOut(
@@ -1793,8 +1890,15 @@ def list_supplier_payments(
     )
     if supplier_id:
         q = q.filter(PharmacySupplierPayment.supplier_id == supplier_id)
-    rows = q.order_by(PharmacySupplierPayment.id.desc()).limit(500).all()
-    return [_payment_out(db, p) for p in rows]
+    rows = (
+        q.options(
+            selectinload(PharmacySupplierPayment.allocations),
+            joinedload(PharmacySupplierPayment.supplier),
+        )
+        .order_by(PharmacySupplierPayment.id.desc()).limit(500).all()
+    )
+    purchase_numbers = _purchase_number_map(db, (a.purchase_id for p in rows for a in p.allocations))
+    return [_payment_out(db, p, purchase_numbers) for p in rows]
 
 
 @router.get("/supplier-payments/{pid}", response_model=SupplierPaymentOut)
@@ -1864,8 +1968,9 @@ def supplier_payables(
 
     purch_rows = []
     purchase_total = 0.0
+    allocated_map = _purchase_allocated_totals(db, [p.id for p in purchases])
     for p in purchases:
-        allocated = _purchase_allocated_total(db, p.id)
+        allocated = allocated_map.get(p.id, 0.0)
         outstanding = max(0.0, round_money(float(p.grand_total or 0) - allocated))
         purchase_total += float(p.grand_total or 0)
         purch_rows.append(SupplierPayablePurchaseOut(

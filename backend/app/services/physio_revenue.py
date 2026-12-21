@@ -8,7 +8,7 @@ from datetime import date
 from typing import Dict, Iterable, Optional, Set
 
 from sqlalchemy import func
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.billing import Bill
 from app.models.physiotherapy import PhysioPatientPackage
@@ -94,9 +94,11 @@ def physio_revenue_split(
     d_to: date,
 ) -> dict:
     """Query physio bills in range and return collections + revenue_by_type + outstanding."""
+    # selectinload: two joined collections (items x payments) would multiply
+    # the joined row count; selectin issues one IN-query per collection.
     bills = db.query(Bill).options(
-        joinedload(Bill.items),
-        joinedload(Bill.payments),
+        selectinload(Bill.items),
+        selectinload(Bill.payments),
     ).filter(
         Bill.hospital_id == hospital_id,
         Bill.bill_type == "physiotherapy",

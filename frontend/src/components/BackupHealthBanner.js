@@ -32,7 +32,7 @@ const BackupHealthBanner = () => {
       }
     };
     fetchHealth();
-    const id = setInterval(fetchHealth, POLL_MS);
+    const id = setInterval(() => { if (!document.hidden) fetchHealth(); }, POLL_MS);
     return () => {
       alive = false;
       clearInterval(id);

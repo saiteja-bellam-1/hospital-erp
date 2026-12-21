@@ -16,6 +16,7 @@ import {
   History, Stethoscope, AlertCircle, ChevronRight, ChevronDown, Bed, Plus, ClipboardList
 } from 'lucide-react';
 import axios from 'axios';
+import { getEnabledModules } from '../../utils/enabledModules';
 import { format } from 'date-fns';
 import VitalsForm from '../../components/vitals/VitalsForm';
 import MedicineLookupInput from '../../components/inpatient/MedicineLookupInput';
@@ -179,6 +180,7 @@ const DoctorDashboard = () => {
   // Auto-refresh every 30 seconds
   useEffect(() => {
     const interval = setInterval(() => {
+      if (document.hidden) return;
       if (user) {
         fetchTodayAppointments(user.id);
         fetchQueueData(user.id);
@@ -212,7 +214,7 @@ const DoctorDashboard = () => {
         fetchAvailableLabTests();
         fetchLabOrders();
         // Check inpatient module
-        axios.get('/api/system/enabled-modules').then(res => {
+        getEnabledModules().then(res => {
           const mod = (res.data || []).find(m => m.module_name === 'inpatient');
           if (mod?.is_enabled) {
             setInpatientEnabled(true);

@@ -404,8 +404,13 @@ async def catch_up_lab(
     )
     db.commit()
     order_summaries = []
+    # One query for all created orders instead of one per order id.
+    orders_by_id = (
+        {o.id: o for o in db.query(PatientLabOrder).filter(PatientLabOrder.id.in_(order_ids)).all()}
+        if order_ids else {}
+    )
     for oid in order_ids:
-        o = db.query(PatientLabOrder).filter(PatientLabOrder.id == oid).first()
+        o = orders_by_id.get(oid)
         t = by_id.get(o.test_id) if o else None
         order_summaries.append({
             "id": oid,

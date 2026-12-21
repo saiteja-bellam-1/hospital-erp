@@ -19,6 +19,58 @@ def _get_config_path():
     return os.path.join(get_base_dir(), CONFIG_FILENAME)
 
 
+def copy_sqlite_db(src_path: str, dest_path: str) -> None:
+    """Consistent online copy via SQLite's backup API.
+
+    The live DB runs in WAL mode, and the backup API copies that setting into
+    the destination. Backup files go to USB / network drives and are opened
+    read-only by verification and the installer, so switch the copy back to a
+    plain rollback journal: one self-contained file, no -wal / -shm sidecars.
+    """
+    import sqlite3
+    source_conn = sqlite3.connect(src_path)
+    try:
+        dest_conn = sqlite3.connect(dest_path)
+        try:
+            source_conn.backup(dest_conn)
+            dest_conn.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            dest_conn.close()
+    finally:
+        source_conn.close()
+
+
+def _copy_if_changed(src, dst, *, follow_symlinks=True):
+    """copy_function for shutil.copytree: skip files whose size and mtime
+    already match the destination (copy2 preserves mtime), so re-syncing an
+    unchanged uploads folder costs a stat per file instead of a full copy."""
+    try:
+        s = os.stat(src)
+        d = os.stat(dst)
+        if s.st_size == d.st_size and int(s.st_mtime) == int(d.st_mtime):
+            return dst
+    except OSError:
+        pass
+    return shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+
+
+def sync_tree(src_dir: str, dest_dir: str) -> None:
+    """Incremental mirror of a folder (adds/updates only, like before)."""
+    shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True, copy_function=_copy_if_changed)
+
+
+def _db_change_signature(db_path: str):
+    """(mtime_ns, size) of the DB and its WAL — changes on every commit."""
+    sig = []
+    for p in (db_path, db_path + "-wal"):
+        try:
+            st = os.stat(p)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
 def load_config():
     """Load config from disk. Returns empty dict if not found."""
     path = _get_config_path()
@@ -127,11 +179,7 @@ def run_backup():
             os.makedirs(backup_dir, exist_ok=True)
 
             dest_db = os.path.join(backup_dir, backup_db_name)
-            source_conn = sqlite3.connect(db_path)
-            dest_conn = sqlite3.connect(dest_db)
-            source_conn.backup(dest_conn)
-            dest_conn.close()
-            source_conn.close()
+            copy_sqlite_db(db_path, dest_db)
 
             if os.path.isdir(uploads_dir):
                 dest_uploads = os.path.join(backup_dir, "uploads")
@@ -204,6 +252,8 @@ def run_mirror_sync():
     from app.utils.backup_verify import verify_backup_artifact
     from app.services.backup_audit import record_location_transition
 
+    db_sig = _db_change_signature(db_path)
+
     for location in backup_locations:
         loc_status = _per_location_mirror_status.setdefault(location, {
             "last_success": None, "last_error": None, "last_attempt": None,
@@ -216,15 +266,27 @@ def run_mirror_sync():
             os.makedirs(mirror_dir, exist_ok=True)
 
             dest_db = os.path.join(mirror_dir, mirror_db_name)
-            source_conn = sqlite3.connect(db_path)
-            dest_conn = sqlite3.connect(dest_db)
-            source_conn.backup(dest_conn)
-            dest_conn.close()
-            source_conn.close()
+
+            # Nothing committed since this location's last verified sync:
+            # skip the full DB copy + quick_check + two SHA-256 passes.
+            # Uploads are still synced (cheap: stat-only when unchanged).
+            if (
+                prev_state == "ok"
+                and loc_status.get("_db_sig") == db_sig
+                and os.path.isfile(dest_db)
+            ):
+                if os.path.isdir(uploads_dir):
+                    sync_tree(uploads_dir, os.path.join(mirror_dir, "uploads"))
+                now = datetime.datetime.now().isoformat()
+                _last_mirror_sync = now
+                loc_status["last_success"] = now
+                continue
+
+            copy_sqlite_db(db_path, dest_db)
 
             if os.path.isdir(uploads_dir):
                 dest_uploads = os.path.join(mirror_dir, "uploads")
-                shutil.copytree(uploads_dir, dest_uploads, dirs_exist_ok=True)
+                sync_tree(uploads_dir, dest_uploads)
 
             # Mirror runs every 60s — quick_check (header+structure) instead
             # of full table scan keeps the per-tick cost bounded.
@@ -239,15 +301,41 @@ def run_mirror_sync():
             loc_status["last_error"] = None
             loc_status["last_verified"] = verify["written_at"]
             loc_status["verified_sha256"] = verify["sha256"]
+            loc_status["_db_sig"] = db_sig
             if prev_state == "error":
                 record_location_transition("mirror", location, "recovered", message="Mirror recovered after failures")
         except Exception as e:
             _last_mirror_error = str(e)
             loc_status["last_error"] = str(e)
+            loc_status.pop("_db_sig", None)
             if prev_state == "ok" or prev_state == "new":
                 record_location_transition("mirror", location, "failed", message=str(e))
                 from app.utils.backup_log import log_backup_error
                 log_backup_error("mirror", f"{location}: {e}")
+
+
+_writable_probe_cache: dict = {}
+_WRITABLE_PROBE_TTL = 30.0
+
+
+def _probe_writable_cached(loc: str) -> bool:
+    import time
+    now = time.monotonic()
+    hit = _writable_probe_cache.get(loc)
+    if hit and now - hit[1] < _WRITABLE_PROBE_TTL:
+        return hit[0]
+    writable = False
+    try:
+        os.makedirs(loc, exist_ok=True)
+        test = os.path.join(loc, ".write_test")
+        with open(test, "w") as f:
+            f.write("t")
+        os.remove(test)
+        writable = True
+    except Exception:
+        writable = False
+    _writable_probe_cache[loc] = (writable, now)
+    return writable
 
 
 def get_per_location_status() -> dict:
@@ -258,18 +346,12 @@ def get_per_location_status() -> dict:
         snap = _per_location_mirror_status.get(loc, {
             "last_success": None, "last_error": None, "last_attempt": None,
         })
-        # Also probe writability so the operator knows the destination is alive
-        writable = False
-        try:
-            os.makedirs(loc, exist_ok=True)
-            test = os.path.join(loc, ".write_test")
-            with open(test, "w") as f:
-                f.write("t")
-            os.remove(test)
-            writable = True
-        except Exception:
-            writable = False
-        out[loc] = {**snap, "writable": writable}
+        # Also probe writability so the operator knows the destination is alive.
+        # Cached ~30s: the dashboard polls this every 15s and a test write to a
+        # slow USB / network drive is the costliest part of the call.
+        writable = _probe_writable_cached(loc)
+        public = {k: v for k, v in snap.items() if not k.startswith("_")}
+        out[loc] = {**public, "writable": writable}
     return out
 
 
@@ -354,11 +436,7 @@ def run_snapshot():
             os.makedirs(snap_dir, exist_ok=True)
 
             dest_db = os.path.join(snap_dir, "kthealth_erp.db")
-            source_conn = sqlite3.connect(db_path)
-            dest_conn = sqlite3.connect(dest_db)
-            source_conn.backup(dest_conn)
-            dest_conn.close()
-            source_conn.close()
+            copy_sqlite_db(db_path, dest_db)
 
             if os.path.isdir(uploads_dir):
                 shutil.copytree(uploads_dir, os.path.join(snap_dir, "uploads"), dirs_exist_ok=True)
@@ -577,11 +655,7 @@ def run_gdrive_backup():
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
             tmp_path = tmp.name
 
-        source_conn = sqlite3.connect(db_path)
-        dest_conn = sqlite3.connect(tmp_path)
-        source_conn.backup(dest_conn)
-        dest_conn.close()
-        source_conn.close()
+        copy_sqlite_db(db_path, tmp_path)
 
         # Verify the temp copy before uploading — never ship a corrupt backup
         # to off-site storage.

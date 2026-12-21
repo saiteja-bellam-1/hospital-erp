@@ -12,7 +12,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.utils.dependencies import get_current_user
 from app.models.user import User
@@ -331,10 +331,13 @@ async def list_procedure_bills(
     rows = db.query(Bill).join(Patient, Bill.patient_id == Patient.id).filter(
         Bill.bill_type == "day_care",
         Patient.hospital_id == current_user.hospital_id,
+    ).options(
+        # Batch-load patient + payments for the page instead of 2 queries per bill.
+        selectinload(Bill.patient), selectinload(Bill.payments)
     ).order_by(Bill.bill_date.desc()).limit(limit).all()
     out = []
     for b in rows:
-        p = db.query(Patient).filter(Patient.id == b.patient_id).first()
+        p = b.patient
         paid = sum(float(pay.amount_paid or 0) for pay in (b.payments or []))
         out.append({
             "bill_id": b.id,

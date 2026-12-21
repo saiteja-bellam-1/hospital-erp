@@ -1700,9 +1700,29 @@ def outcome_report(db: Session, hospital_id: int) -> dict:
             if cycle.live_birth:
                 row["live_births"] += 1
 
+    # Bulk-load cases and women (2 queries) instead of 2 queries per cycle.
+    case_ids = {c.case_id for c in cycles if c.case_id is not None}
+    cases_by_id = (
+        {c.id: c for c in db.query(ArtCase).filter(ArtCase.id.in_(case_ids)).all()}
+        if case_ids else {}
+    )
+    woman_ids = {c.woman_patient_id for c in cases_by_id.values() if c.woman_patient_id is not None}
+    women_by_id = (
+        {p.id: p for p in db.query(Patient).filter(Patient.id.in_(woman_ids)).all()}
+        if woman_ids else {}
+    )
+    clinician_ids = {c.clinician_id for c in cycles if c.clinician_id}
+    if clinician_ids:
+        for user in db.query(User).filter(User.id.in_(clinician_ids)).all():
+            names[user.id] = f"{user.first_name} {user.last_name}".strip()
+
     for cycle in cycles:
-        case = db.query(ArtCase).filter(ArtCase.id == cycle.case_id).one()
-        woman = db.query(Patient).filter(Patient.id == case.woman_patient_id).one()
+        case = cases_by_id.get(cycle.case_id)
+        if case is None:  # preserve original .one() behaviour (raises)
+            case = db.query(ArtCase).filter(ArtCase.id == cycle.case_id).one()
+        woman = women_by_id.get(case.woman_patient_id)
+        if woman is None:
+            woman = db.query(Patient).filter(Patient.id == case.woman_patient_id).one()
         on = cycle.started_at.date() if cycle.started_at else date.today()
         bump(groups["by_age"], age_band(woman.date_of_birth, on), cycle)
         bump(groups["by_protocol"], cycle.protocol or "unspecified", cycle)

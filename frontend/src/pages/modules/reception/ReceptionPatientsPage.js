@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { getEnabledModules } from '../../../utils/enabledModules';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../components/ui/card';
 import { Button } from '../../../components/ui/button';
@@ -103,14 +104,10 @@ const ReceptionPatientsPage = () => {
   useEffect(() => {
     const fetchMods = async () => {
       try {
-        const token = localStorage.getItem('token');
-        const res = await fetch('/api/system/enabled-modules', { headers: { Authorization: `Bearer ${token}` } });
-        if (res.ok) {
-          const mods = await res.json();
-          const map = {};
-          mods.forEach(m => { map[m.module_name] = m.is_enabled; });
-          setEnabledModules(map);
-        }
+        const res = await getEnabledModules();
+        const map = {};
+        res.data.forEach(m => { map[m.module_name] = m.is_enabled; });
+        setEnabledModules(map);
       } catch {}
     };
     fetchMods();

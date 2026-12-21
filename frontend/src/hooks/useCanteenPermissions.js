@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import axios from 'axios';
+import { getMyPermissions } from '../utils/myPermissions';
 
 /** Effective canteen permissions (module gated by inpatient enablement on the backend). */
 export function useCanteenPermissions() {
@@ -7,7 +7,7 @@ export function useCanteenPermissions() {
 
   useEffect(() => {
     let cancelled = false;
-    axios.get('/api/admin/me/permissions')
+    getMyPermissions()
       .then((res) => {
         if (cancelled) return;
         setState({

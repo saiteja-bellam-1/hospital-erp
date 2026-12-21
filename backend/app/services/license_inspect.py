@@ -11,8 +11,21 @@ continues to import from `license_service` as before.
 from __future__ import annotations
 
 from datetime import datetime
+from functools import lru_cache
 
 from app.licensing.crypto import verify_license_file
+
+
+@lru_cache(maxsize=8)
+def _signed_machine_id(raw: str):
+    """Signed ``machine_id`` of a stored .lic, or ``None`` if the signature is
+    broken. Memoised: the permission dependency re-checks the binding on every
+    non-admin API request, and the result is a pure function of the raw
+    signed text (Ed25519 verify + PEM load are the costly part)."""
+    try:
+        return verify_license_file(raw).get("machine_id") or ""
+    except Exception:
+        return None
 
 
 # License status constants
@@ -59,14 +72,12 @@ def verify_license_machine_binding(license_record) -> tuple[bool, str, str]:
     if not license_record or not raw:
         return True, "", current_machine_id
 
-    try:
-        license_data = verify_license_file(raw)
-    except Exception:
+    license_machine_id = _signed_machine_id(raw)
+    if license_machine_id is None:
         # Signature broken / tampered — treat as mismatch so non-admin users
         # are blocked, and admins are forced to re-upload.
         return False, "", current_machine_id
 
-    license_machine_id = license_data.get("machine_id") or ""
     if not license_machine_id:
         return True, "", current_machine_id
     return (license_machine_id == current_machine_id), license_machine_id, current_machine_id

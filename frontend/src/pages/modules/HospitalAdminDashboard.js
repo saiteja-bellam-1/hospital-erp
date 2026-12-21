@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Badge } from '../../components/ui/badge';
@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import axios from 'axios';
+import { getEnabledModules } from '../../utils/enabledModules';
 import { useAuth } from '../../contexts/AuthContext';
 import ActionKpiCard from '../../components/dashboard/ActionKpiCard';
 import DashboardDrillDialog from '../../components/dashboard/DashboardDrillDialog';
@@ -77,13 +78,19 @@ const HospitalAdminDashboard = () => {
 
   const [enabledModules, setEnabledModules] = useState({});
   const [inpatientCensus, setInpatientCensus] = useState(null);
+  // Read through a ref so fetchDashboard stays stable: previously it depended
+  // on enabledModules.inpatient, so loading the module map recreated it and
+  // re-ran the mount effect — fetching dashboard-overview (and the inpatient
+  // census) twice on every visit and resetting the 60s timer.
+  const inpatientEnabledRef = useRef(false);
   useEffect(() => {
     const fetchMods = async () => {
       try {
-        const res = await axios.get('/api/system/enabled-modules');
+        const res = await getEnabledModules();
         const map = {};
         res.data.forEach(m => { map[m.module_name] = m.is_enabled; });
         setEnabledModules(map);
+        inpatientEnabledRef.current = !!map.inpatient;
         if (map.inpatient) {
           try {
             const ipRes = await axios.get('/api/inpatient/dashboard');
@@ -103,7 +110,7 @@ const HospitalAdminDashboard = () => {
       setData(res.data);
       setLastRefresh(new Date());
       // Refresh inpatient census if enabled
-      if (enabledModules.inpatient) {
+      if (inpatientEnabledRef.current) {
         try {
           const ipRes = await axios.get('/api/inpatient/dashboard');
           setInpatientCensus(ipRes.data);
@@ -115,11 +122,12 @@ const HospitalAdminDashboard = () => {
     } finally {
       setLoading(false);
     }
-  }, [enabledModules.inpatient]);
+  }, []);
 
   useEffect(() => {
     fetchDashboard();
-    const interval = setInterval(fetchDashboard, 60000); // refresh every 60s
+    // refresh every 60s, but not while the browser tab is hidden
+    const interval = setInterval(() => { if (!document.hidden) fetchDashboard(); }, 60000);
     return () => clearInterval(interval);
   }, [fetchDashboard]);
 

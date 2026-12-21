@@ -19,7 +19,7 @@ router = APIRouter()
 
 
 @router.get("/machine-id")
-async def get_machine_id_info():
+def get_machine_id_info():
     """Get this machine's unique ID for license binding. No auth required (needed before license upload)."""
     from app.utils.machine_id import get_machine_id_full
     return get_machine_id_full()
@@ -32,7 +32,7 @@ def _require_admin(current_user: User):
 
 
 @router.get("/status")
-async def license_status(
+def license_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -41,7 +41,7 @@ async def license_status(
 
 
 @router.get("/status/public")
-async def license_status_public(db: Session = Depends(get_db)):
+def license_status_public(db: Session = Depends(get_db)):
     """Minimal license status + hospital info for login page — no auth required."""
     status_info = get_license_status(db)
 
@@ -67,7 +67,7 @@ async def license_status_public(db: Session = Depends(get_db)):
 
 
 @router.get("/rebind-request")
-async def generate_rebind_request(
+def generate_rebind_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):

@@ -309,12 +309,15 @@ def _doctor_ip_rates_ready(db: Session, hospital_id: int | None) -> bool:
                 with_fee += 1
         except (TypeError, ValueError):
             continue
-    overrides = (
+    if with_fee == len(doctors):
+        return True
+    # Existence check instead of COUNT(*) over the whole table.
+    return (
         db.query(DoctorRoomTypeRate)
         .filter(DoctorRoomTypeRate.hospital_id == hospital_id)
-        .count()
+        .first()
+        is not None
     )
-    return with_fee == len(doctors) or overrides > 0
 
 
 def _derived_completion(db: Session, hospital: Hospital | None) -> dict[str, bool]:
@@ -347,59 +350,59 @@ def _derived_completion(db: Session, hospital: Hospital | None) -> dict[str, boo
             db.query(OutpatientProcedure)
             .filter(OutpatientProcedure.hospital_id == hospital_id)
             .filter(OutpatientProcedure.is_active.is_(True))
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "rooms_and_beds": (
             db.query(RoomManagement)
             .filter(RoomManagement.hospital_id == hospital_id)
             .filter(RoomManagement.is_active.is_(True))
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "room_type_nursing_rates": (
             db.query(RoomTypeRateConfig)
             .filter(RoomTypeRateConfig.hospital_id == hospital_id)
             .filter(RoomTypeRateConfig.nursing_charge_per_visit.isnot(None))
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "doctor_ip_rates": _doctor_ip_rates_ready(db, hospital_id),
         "ancillary_catalog": (
             db.query(AncillaryServiceCatalog)
             .filter(AncillaryServiceCatalog.hospital_id == hospital_id)
             .filter(AncillaryServiceCatalog.is_active.is_(True))
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "payer_schemes": False,
         "lab_catalogue": (
             db.query(LabTest)
             .filter(LabTest.hospital_id == hospital_id)
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "pharmacy_medicines": (
             db.query(Medicine)
             .filter(Medicine.hospital_id == hospital_id)
             .filter(Medicine.is_active.is_(True))
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "pharmacy_suppliers": (
             db.query(PharmacySupplier)
             .filter(PharmacySupplier.hospital_id == hospital_id)
             .filter(PharmacySupplier.is_active.is_(True))
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "pharmacy_opening_stock": (
             db.query(PharmacyInventory)
             .filter(PharmacyInventory.hospital_id == hospital_id)
             .filter(PharmacyInventory.is_active.is_(True))
             .filter(PharmacyInventory.quantity_in_stock > 0)
-            .count()
-            > 0
+            .first()
+            is not None
         ),
         "backup": bool(get_backup_locations()),
     }
@@ -409,14 +412,23 @@ def get_onboarding_status(db: Session) -> dict[str, Any]:
     hospital = db.query(Hospital).filter(Hospital.is_active.is_(True)).first()
     enabled_modules = get_enabled_module_names(db)
     derived = _derived_completion(db, hospital)
-    dismissed = bool(_json_value(_setting(db, "dismissed"), False))
+
+    # One query for every onboarding setting instead of one per step.
+    # setdefault keeps the first row per key, matching _setting()'s .first().
+    onboarding_rows: dict[str, HospitalSettings] = {}
+    for row in db.query(HospitalSettings).filter(
+        HospitalSettings.setting_category == SETUP_CATEGORY
+    ).all():
+        onboarding_rows.setdefault(row.setting_key, row)
+
+    dismissed = bool(_json_value(onboarding_rows.get("dismissed"), False))
 
     steps = []
     for definition in STEP_DEFINITIONS:
         module = definition.get("module")
         if module and module not in enabled_modules:
             continue
-        manual = _json_value(_setting(db, f"step:{definition['key']}"), {}) or {}
+        manual = _json_value(onboarding_rows.get(f"step:{definition['key']}"), {}) or {}
         completed = bool(derived.get(definition["key"]) or manual.get("completed"))
         skipped = bool(manual.get("skipped")) and not completed
         steps.append({
@@ -437,7 +449,7 @@ def get_onboarding_status(db: Session) -> dict[str, Any]:
         "required_completed_count": sum(1 for step in required if step["completed"]),
         "required_total_count": len(required),
         "steps": steps,
-        "departments": _json_value(_setting(db, "departments"), []),
+        "departments": _json_value(onboarding_rows.get("departments"), []),
     }
 
 

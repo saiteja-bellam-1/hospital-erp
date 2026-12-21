@@ -4,7 +4,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func as sql_func, desc
 from typing import Optional
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from io import StringIO
 import csv
 
@@ -23,6 +23,28 @@ ADMIN_ROLES = ['super_admin', 'hospital_admin']
 def _require_admin(user):
     if not any(r in user.role_names for r in ADMIN_ROLES):
         raise HTTPException(status_code=403, detail="Admin access required")
+
+
+def _apply_date_range(query, date_from: Optional[str], date_to: Optional[str]):
+    """Filter AuditLog.timestamp by calendar day.
+
+    Uses a plain range on the indexed timestamp column (index-friendly) instead
+    of date(timestamp), which forced a full scan of audit_logs. Falls back to the
+    old expression if a value isn't an ISO date.
+    """
+    if date_from:
+        try:
+            start = datetime.combine(date.fromisoformat(date_from), datetime.min.time())
+            query = query.filter(AuditLog.timestamp >= start)
+        except (TypeError, ValueError):
+            query = query.filter(sql_func.date(AuditLog.timestamp) >= date_from)
+    if date_to:
+        try:
+            end = datetime.combine(date.fromisoformat(date_to), datetime.min.time()) + timedelta(days=1)
+            query = query.filter(AuditLog.timestamp < end)
+        except (TypeError, ValueError):
+            query = query.filter(sql_func.date(AuditLog.timestamp) <= date_to)
+    return query
 
 
 @router.get("/logs")
@@ -44,10 +66,7 @@ async def get_audit_logs(
 
     query = db.query(AuditLog)
 
-    if date_from:
-        query = query.filter(sql_func.date(AuditLog.timestamp) >= date_from)
-    if date_to:
-        query = query.filter(sql_func.date(AuditLog.timestamp) <= date_to)
+    query = _apply_date_range(query, date_from, date_to)
     if user_id:
         query = query.filter(AuditLog.user_id == user_id)
     if category and category != 'all':
@@ -110,10 +129,7 @@ async def export_audit_logs(
     _require_admin(current_user)
 
     query = db.query(AuditLog)
-    if date_from:
-        query = query.filter(sql_func.date(AuditLog.timestamp) >= date_from)
-    if date_to:
-        query = query.filter(sql_func.date(AuditLog.timestamp) <= date_to)
+    query = _apply_date_range(query, date_from, date_to)
     if category and category != 'all':
         query = query.filter(AuditLog.category == category)
     if user_id:
@@ -160,10 +176,13 @@ async def get_audit_stats(
 ):
     _require_admin(current_user)
 
-    today = date.today().isoformat()
+    today = date.today()
+    today_start = datetime.combine(today, datetime.min.time())
+    tomorrow_start = today_start + timedelta(days=1)
     total = db.query(sql_func.count(AuditLog.id)).scalar()
+    # Range on the indexed timestamp column instead of date(timestamp) (full scan).
     today_count = db.query(sql_func.count(AuditLog.id)).filter(
-        sql_func.date(AuditLog.timestamp) == today
+        AuditLog.timestamp >= today_start, AuditLog.timestamp < tomorrow_start
     ).scalar()
 
     # Category breakdown
@@ -173,7 +192,7 @@ async def get_audit_stats(
 
     # Active users today
     active_users = db.query(sql_func.count(sql_func.distinct(AuditLog.user_id))).filter(
-        sql_func.date(AuditLog.timestamp) == today
+        AuditLog.timestamp >= today_start, AuditLog.timestamp < tomorrow_start
     ).scalar()
 
     retention = get_retention_days(db)

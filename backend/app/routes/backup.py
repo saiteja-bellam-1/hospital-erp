@@ -26,8 +26,40 @@ def _require_admin(user):
         raise HTTPException(status_code=403, detail="Admin access required")
 
 
+# PRAGMA integrity_check reads every page of the DB (seconds to minutes on a
+# large file). The Backup page asks for it on every load, so keep the last
+# answer for a few minutes per (path, inode, size). A restore / migration
+# swaps the file, which changes the key and forces a fresh check.
+_INTEGRITY_TTL_SECONDS = 300
+_integrity_cache: dict = {}
+
+
+def _cached_integrity(db_path: str, stat) -> str:
+    import sqlite3
+    import time as _time
+
+    key = (os.path.abspath(db_path), getattr(stat, "st_ino", 0), stat.st_size)
+    hit = _integrity_cache.get(key)
+    now = _time.monotonic()
+    if hit is not None and now - hit[0] < _INTEGRITY_TTL_SECONDS:
+        return hit[1]
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            check = conn.execute("PRAGMA integrity_check").fetchone()
+        finally:
+            conn.close()
+        value = check[0] if check else "unknown"
+    except Exception as e:
+        # Errors are not cached so a transient lock is retried next time.
+        return f"error: {e}"
+    _integrity_cache.clear()
+    _integrity_cache[key] = (now, value)
+    return value
+
+
 @router.get("/db-info")
-async def get_db_info(current_user: User = Depends(get_current_user)):
+def get_db_info(current_user: User = Depends(get_current_user)):
     """Get current database file info: path, size, last modified, integrity."""
     _require_admin(current_user)
     import sqlite3
@@ -42,13 +74,7 @@ async def get_db_info(current_user: User = Depends(get_current_user)):
         from datetime import datetime
         result["last_modified"] = datetime.fromtimestamp(stat.st_mtime).isoformat()
 
-        try:
-            conn = sqlite3.connect(db_path)
-            check = conn.execute("PRAGMA integrity_check").fetchone()
-            result["integrity"] = check[0] if check else "unknown"
-            conn.close()
-        except Exception as e:
-            result["integrity"] = f"error: {e}"
+        result["integrity"] = _cached_integrity(db_path, stat)
 
     else:
         result["integrity"] = "file not found"
@@ -63,6 +89,7 @@ async def migrate_database_location(
 ):
     """Move the whole data folder (database, uploads, logs, state files)."""
     _require_admin(current_user)
+    _integrity_cache.clear()
     import asyncio
     from app.services.data_folder import DataFolderError, relocate_data_folder
     from app.utils.paths import get_data_dir
@@ -135,7 +162,7 @@ async def migrate_database_location(
 
 
 @router.get("/storage")
-async def get_data_storage(current_user: User = Depends(get_current_user)):
+def get_data_storage(current_user: User = Depends(get_current_user)):
     """File and folder sizes plus analytics for the data directory. Admin only."""
     _require_admin(current_user)
     from app.services.data_folder import describe_storage
@@ -143,7 +170,7 @@ async def get_data_storage(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/system-info")
-async def get_system_info(current_user: User = Depends(get_current_user)):
+def get_system_info(current_user: User = Depends(get_current_user)):
     """Get full system info: config, DB, uploads."""
     _require_admin(current_user)
     import sqlite3
@@ -161,13 +188,7 @@ async def get_system_info(current_user: User = Depends(get_current_user)):
         db_info["size_mb"] = round(stat.st_size / (1024 * 1024), 2)
         from datetime import datetime
         db_info["last_modified"] = datetime.fromtimestamp(stat.st_mtime).isoformat()
-        try:
-            conn = sqlite3.connect(db_path)
-            check = conn.execute("PRAGMA integrity_check").fetchone()
-            db_info["integrity"] = check[0] if check else "unknown"
-            conn.close()
-        except Exception as e:
-            db_info["integrity"] = f"error: {e}"
+        db_info["integrity"] = _cached_integrity(db_path, stat)
 
     # Uploads info — also check which modules reference each file
     from sqlalchemy.orm import Session as _Sess
@@ -245,7 +266,7 @@ async def get_system_info(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/locations")
-async def get_backup_locations(current_user: User = Depends(get_current_user)):
+def get_backup_locations(current_user: User = Depends(get_current_user)):
     """Get configured backup locations."""
     if not any(r in current_user.role_names for r in ("super_admin", "hospital_admin")):
         raise HTTPException(status_code=403, detail="Admin access required")
@@ -287,7 +308,7 @@ async def update_backup_locations(
 
 
 @router.post("/run")
-async def run_backup_now(current_user: User = Depends(get_current_user)):
+def run_backup_now(current_user: User = Depends(get_current_user)):
     """Run backup immediately to all configured locations."""
     if not any(r in current_user.role_names for r in ("super_admin", "hospital_admin")):
         raise HTTPException(status_code=403, detail="Admin access required")
@@ -318,7 +339,7 @@ async def run_backup_now(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/mirror-status")
-async def get_mirror_backup_status(current_user: User = Depends(get_current_user)):
+def get_mirror_backup_status(current_user: User = Depends(get_current_user)):
     """Get real-time mirror backup status, including per-location detail so the
     admin dashboard can show a green/red row per destination instead of a
     single global flag.
@@ -362,7 +383,7 @@ class SnapshotConfigUpdate(BaseModel):
 
 
 @router.get("/snapshot-status")
-async def get_snapshot_status(current_user: User = Depends(get_current_user)):
+def get_snapshot_status(current_user: User = Depends(get_current_user)):
     _require_admin(current_user)
     from app.utils.config import get_snapshot_status, get_snapshot_info, get_backup_locations
     status = get_snapshot_status()
@@ -416,7 +437,7 @@ async def update_snapshot_config(
 # ============================================================
 
 @router.get("/gdrive-status")
-async def get_gdrive_backup_status(current_user: User = Depends(get_current_user)):
+def get_gdrive_backup_status(current_user: User = Depends(get_current_user)):
     _require_admin(current_user)
     from app.utils.config import get_gdrive_status
     from app.services.backup_health import classify_gdrive
@@ -429,7 +450,7 @@ async def get_gdrive_backup_status(current_user: User = Depends(get_current_user
 
 
 @router.get("/gdrive-health")
-async def check_gdrive_connection(current_user: User = Depends(get_current_user)):
+def check_gdrive_connection(current_user: User = Depends(get_current_user)):
     """Live ping: refresh the OAuth token and confirm the Drive folder exists."""
     _require_admin(current_user)
     from app.utils.config import get_gdrive_status
@@ -465,7 +486,7 @@ async def check_gdrive_connection(current_user: User = Depends(get_current_user)
 
 
 @router.get("/log-errors")
-async def get_backup_log_errors(
+def get_backup_log_errors(
     lines: int = 100,
     current_user: User = Depends(get_current_user),
 ):
@@ -488,7 +509,7 @@ async def get_backup_log_errors(
 
 
 @router.post("/gdrive-backup-now")
-async def trigger_gdrive_backup(current_user: User = Depends(get_current_user)):
+def trigger_gdrive_backup(current_user: User = Depends(get_current_user)):
     _require_admin(current_user)
     from app.utils.config import run_gdrive_backup
     try:
@@ -525,7 +546,7 @@ class RebindFromBackupRequest(BaseModel):
 
 
 @router.get("/restore/list")
-async def list_restore_points(current_user: User = Depends(get_current_user)):
+def list_restore_points(current_user: User = Depends(get_current_user)):
     """List all available backup files that can be restored."""
     _require_admin(current_user)
     import datetime as dt
@@ -698,6 +719,7 @@ def _run_restore_from_path(backup_path: str, backup_type: str, current_user: Use
     writes don't race the swap; verifies the restored DB before declaring
     success; reverts from the pre-restore safety copy on failure.
     """
+    _integrity_cache.clear()
     import sqlite3
     import shutil
     import time
@@ -739,6 +761,8 @@ def _run_restore_from_path(backup_path: str, backup_type: str, current_user: Use
             src = sqlite3.connect(current_db)
             dst = sqlite3.connect(pre_restore_path)
             src.backup(dst)
+            # Live DB is WAL; keep the safety copy one self-contained file.
+            dst.execute("PRAGMA journal_mode=DELETE")
             dst.close()
             src.close()
             # Verify the safety copy before we touch anything.
@@ -1075,7 +1099,7 @@ async def rebind_request_from_upload(
 # ============================================================
 
 @router.get("/health")
-async def backup_health(current_user: User = Depends(get_current_user)):
+def backup_health(current_user: User = Depends(get_current_user)):
     """Aggregate backup health for the dashboard banner."""
     _require_admin(current_user)
     from app.services.backup_health import compute_backup_health
@@ -1083,7 +1107,7 @@ async def backup_health(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/health/public")
-async def backup_health_public():
+def backup_health_public():
     """Same payload as /health but without auth. Returns minimal info so the
     pre-login banner / health checks have something to read. Sensitive fields
     are stripped."""
@@ -1134,7 +1158,7 @@ class LocationCheckRequest(BaseModel):
 
 
 @router.post("/locations/check")
-async def check_backup_location(
+def check_backup_location(
     data: LocationCheckRequest,
     current_user: User = Depends(get_current_user),
 ):
@@ -1269,7 +1293,7 @@ async def update_retention_config(
 # ============================================================
 
 @router.post("/test-restore")
-async def run_test_restore(current_user: User = Depends(get_current_user)):
+def run_test_restore(current_user: User = Depends(get_current_user)):
     """Run an on-demand test-restore: copy the most recent verified backup
     into a tempfile, run a full integrity check, and verify the users table
     is populated. Does NOT touch the live DB."""
@@ -1366,7 +1390,7 @@ async def run_test_restore(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/test-restore/last")
-async def get_last_test_restore(current_user: User = Depends(get_current_user)):
+def get_last_test_restore(current_user: User = Depends(get_current_user)):
     """Read the most recent stored test-restore results."""
     _require_admin(current_user)
     try:
@@ -1386,7 +1410,7 @@ async def get_last_test_restore(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/maintenance")
-async def get_maintenance_state_endpoint(current_user: User = Depends(get_current_user)):
+def get_maintenance_state_endpoint(current_user: User = Depends(get_current_user)):
     """Surface the current maintenance flag — used by the frontend
     503-handler to know whether the modal should auto-dismiss."""
     _require_admin(current_user)
@@ -1399,7 +1423,7 @@ async def get_maintenance_state_endpoint(current_user: User = Depends(get_curren
 # ============================================================
 
 @router.get("/browse-folder")
-async def browse_folder():
+def browse_folder():
     """Open a native OS folder picker dialog and return the selected path.
     No auth: this is used by the BackupManagement page; doesn't touch any data."""
     import subprocess
@@ -1469,7 +1493,7 @@ async def browse_folder():
 
 
 @router.post("/validate-path")
-async def validate_path(data: dict):
+def validate_path(data: dict):
     """Validate that a directory path exists and is writable."""
     path = (data.get("path") or "").strip()
     if not path:

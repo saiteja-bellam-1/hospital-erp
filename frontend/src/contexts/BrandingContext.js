@@ -31,6 +31,10 @@ function applyBrandingToDocument(name, faviconUrl, cacheBust = '') {
 
 export function BrandingProvider({ children }) {
   const { user } = useAuth();
+  // Only the logged-in/out transition matters for which endpoint we hit; keying
+  // on the user object itself refetched branding whenever the user object was
+  // replaced (profile refresh, password-change flag, etc.).
+  const isAuthed = !!user;
   const [hospitalName, setHospitalName] = useState(DEFAULT_APP_NAME);
   const [logoUrl, setLogoUrl] = useState(null);
   const [faviconUrl, setFaviconUrl] = useState(null);
@@ -39,7 +43,7 @@ export function BrandingProvider({ children }) {
 
   const refreshBranding = useCallback(async () => {
     try {
-      const endpoint = user ? '/api/hospital/branding' : '/api/hospital/branding/public';
+      const endpoint = isAuthed ? '/api/hospital/branding' : '/api/hospital/branding/public';
       const res = await axios.get(endpoint);
       const name = res.data?.name || DEFAULT_APP_NAME;
       const hospitalLogo = res.data?.logo_url || null;
@@ -62,7 +66,7 @@ export function BrandingProvider({ children }) {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [isAuthed]);
 
   useEffect(() => {
     refreshBranding();

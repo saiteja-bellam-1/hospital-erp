@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '../../../components/ui
 import { Button } from '../../../components/ui/button';
 import { useToast } from '../../../hooks/use-toast';
 import axios from 'axios';
+import { invalidateMyPermissions } from '../../../utils/myPermissions';
 import { ShieldCheck, Save, Loader2 } from 'lucide-react';
 
 /**
@@ -78,6 +79,7 @@ const RolePermissionsEditor = () => {
         module_name: selectedPermModule,
         permissions: roleGrants[selectedPermModule] || [],
       });
+      invalidateMyPermissions();
       toast({ title: 'Permissions saved', description: `Updated for module: ${selectedPermModule}` });
       setPermDirty(false);
     } catch (err) {

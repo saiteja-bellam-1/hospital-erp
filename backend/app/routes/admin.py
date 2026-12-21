@@ -186,6 +186,11 @@ async def get_super_admin_dashboard(
     today = date.today()
     now = datetime.now()
     week_ago = today - timedelta(days=7)
+    # Index-friendly timestamp ranges (audit_logs.timestamp is indexed; wrapping
+    # it in date() forces a full scan of the whole audit table on every call).
+    today_start = datetime.combine(today, datetime.min.time())
+    tomorrow_start = today_start + timedelta(days=1)
+    week_ago_start = datetime.combine(week_ago, datetime.min.time())
 
     # --- Users ---
     total_users = db.query(sql_func.count(User.id)).scalar() or 0
@@ -204,13 +209,15 @@ async def get_super_admin_dashboard(
     recent_logins = []
     try:
         logged_in_today = db.query(sql_func.count(distinct(AuditLog.user_id))).filter(
-            sql_func.date(AuditLog.timestamp) == today,
+            AuditLog.timestamp >= today_start,
+            AuditLog.timestamp < tomorrow_start,
             AuditLog.action == "login"
         ).scalar() or 0
 
         logins = db.query(AuditLog).filter(
             AuditLog.action == "login",
-            sql_func.date(AuditLog.timestamp) == today
+            AuditLog.timestamp >= today_start,
+            AuditLog.timestamp < tomorrow_start,
         ).order_by(AuditLog.timestamp.desc()).limit(10).all()
         recent_logins = [
             {"user_name": l.user_name, "user_role": l.user_role or "", "time": l.timestamp.isoformat() if l.timestamp else "", "ip": l.ip_address or ""}
@@ -226,10 +233,11 @@ async def get_super_admin_dashboard(
     try:
         total_audit_logs = db.query(sql_func.count(AuditLog.id)).scalar() or 0
         today_audit_logs = db.query(sql_func.count(AuditLog.id)).filter(
-            sql_func.date(AuditLog.timestamp) == today
+            AuditLog.timestamp >= today_start,
+            AuditLog.timestamp < tomorrow_start,
         ).scalar() or 0
         cats = db.query(AuditLog.category, sql_func.count(AuditLog.id)).filter(
-            sql_func.date(AuditLog.timestamp) >= week_ago
+            AuditLog.timestamp >= week_ago_start
         ).group_by(AuditLog.category).all()
         audit_categories = {c: n for c, n in cats if c}
     except Exception:
@@ -262,11 +270,19 @@ async def get_super_admin_dashboard(
     # --- Activity trend (last 7 days) ---
     daily_activity = []
     try:
+        # One grouped query over the 7-day window instead of 7 full-table scans.
+        trend_start = datetime.combine(today - timedelta(days=6), datetime.min.time())
+        day_col = sql_func.date(AuditLog.timestamp)
+        per_day = {
+            str(day): int(n or 0)
+            for day, n in db.query(day_col, sql_func.count(AuditLog.id))
+            .filter(AuditLog.timestamp >= trend_start, AuditLog.timestamp < tomorrow_start)
+            .group_by(day_col)
+            .all()
+        }
         for i in range(6, -1, -1):
             d = today - timedelta(days=i)
-            count = db.query(sql_func.count(AuditLog.id)).filter(
-                sql_func.date(AuditLog.timestamp) == d
-            ).scalar() or 0
+            count = per_day.get(d.isoformat(), 0)
             daily_activity.append({"date": d.isoformat(), "day": d.strftime("%a"), "count": count})
     except Exception:
         pass

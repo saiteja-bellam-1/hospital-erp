@@ -1,6 +1,6 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from typing import Optional
 from config.database import get_db
 from app.models.user import User, UserRole, UserPermission
@@ -30,7 +30,12 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user = db.query(User).filter(User.username == username).first()
+    user = (
+        db.query(User)
+        .options(joinedload(User.role))
+        .filter(User.username == username)
+        .first()
+    )
     if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -39,6 +44,37 @@ def get_current_user(
         )
 
     return user
+
+
+def _role_ids(user: User) -> list:
+    """Multi-role ids plus the legacy primary role_id, de-duplicated, in order."""
+    ids = [r.id for r in (user.roles or [])]
+    if user.role_id and user.role_id not in ids:
+        ids.append(user.role_id)
+    return ids
+
+
+def _role_module_permissions(db: Session, role_ids, module: str) -> dict:
+    """{role_id: permissions list} for one module, fetched in a single query
+    (previously one query per role). Keeps the first row per role, matching
+    the old per-role ``.first()``."""
+    from app.models.permissions import RoleModulePermission
+    ids = [rid for rid in role_ids if rid]
+    if not ids:
+        return {}
+    rows = (
+        db.query(RoleModulePermission.role_id, RoleModulePermission.permissions)
+        .filter(
+            RoleModulePermission.role_id.in_(ids),
+            RoleModulePermission.module_name == module,
+        )
+        .order_by(RoleModulePermission.id)
+        .all()
+    )
+    out: dict = {}
+    for rid, perms in rows:
+        out.setdefault(rid, perms)
+    return out
 
 
 def _user_has_any_role(user: User, role_names: list) -> bool:
@@ -83,17 +119,15 @@ def require_permission(module: str, action: str):
                 detail=f"Module '{module}' is not included in your license"
             )
 
-        # Import here to avoid circular imports
-        from app.models.permissions import RoleModulePermission
+        perm_map = _role_module_permissions(
+            db, [r.id for r in (current_user.roles or [])] + [current_user.role_id], module
+        )
 
         # Check role-based permissions for ALL of the user's roles
         for r in (current_user.roles or []):
-            role_permissions = db.query(RoleModulePermission).filter(
-                RoleModulePermission.role_id == r.id,
-                RoleModulePermission.module_name == module
-            ).first()
+            role_permissions = perm_map.get(r.id)
 
-            if role_permissions and role_permissions.permissions:
+            if role_permissions:
                 action_mapping = {
                     'read': ['view_appointments', 'view_patients', 'view_schedules', 'read',
                              'view_reports', 'view_records', 'view_history', 'view_prescriptions',
@@ -115,16 +149,12 @@ def require_permission(module: str, action: str):
 
                 required_perms = action_mapping.get(action, [action])
                 for perm in required_perms:
-                    if perm in role_permissions.permissions:
+                    if perm in role_permissions:
                         return current_user
 
         # Also check primary role_id permissions (backward compat)
-        from app.models.permissions import RoleModulePermission
-        role_permissions = db.query(RoleModulePermission).filter(
-            RoleModulePermission.role_id == current_user.role_id,
-            RoleModulePermission.module_name == module
-        ).first()
-        if role_permissions and role_permissions.permissions:
+        role_permissions = perm_map.get(current_user.role_id)
+        if role_permissions:
             action_mapping = {
                 'read': ['view_appointments', 'view_patients', 'view_schedules', 'read',
                          'view_reports', 'view_records', 'view_history', 'view_prescriptions',
@@ -142,7 +172,7 @@ def require_permission(module: str, action: str):
             }
             required_perms = action_mapping.get(action, [action])
             for perm in required_perms:
-                if perm in role_permissions.permissions:
+                if perm in role_permissions:
                     return current_user
 
         # Fallback to user-specific permissions
@@ -199,16 +229,9 @@ def require_feature_permission(module: str, permission_name: str):
         from app.models.permissions import RoleModulePermission
 
         # Collect all role ids the user has (multi-role + legacy primary role_id)
-        role_ids = [r.id for r in (current_user.roles or [])]
-        if current_user.role_id and current_user.role_id not in role_ids:
-            role_ids.append(current_user.role_id)
-
-        for rid in role_ids:
-            rp = db.query(RoleModulePermission).filter(
-                RoleModulePermission.role_id == rid,
-                RoleModulePermission.module_name == module,
-            ).first()
-            if rp and rp.permissions and permission_name in rp.permissions:
+        perms_by_role = _role_module_permissions(db, _role_ids(current_user), module)
+        for perms in perms_by_role.values():
+            if perms and permission_name in perms:
                 return current_user
 
         raise HTTPException(
@@ -242,16 +265,9 @@ def user_has_feature_permission(
 
     from app.models.permissions import RoleModulePermission
 
-    role_ids = [r.id for r in (current_user.roles or [])]
-    if current_user.role_id and current_user.role_id not in role_ids:
-        role_ids.append(current_user.role_id)
-
-    for rid in role_ids:
-        rp = db.query(RoleModulePermission).filter(
-            RoleModulePermission.role_id == rid,
-            RoleModulePermission.module_name == module,
-        ).first()
-        if rp and rp.permissions and permission_name in rp.permissions:
+    perms_by_role = _role_module_permissions(db, _role_ids(current_user), module)
+    for perms in perms_by_role.values():
+        if perms and permission_name in perms:
             return True
     return False
 
@@ -287,8 +303,11 @@ def require_feature_permission_any(module: str, *permission_names: str):
                 detail=f"Module '{module}' is not included in your license",
             )
 
-        for permission_name in names:
-            if user_has_feature_permission(db, current_user, module, permission_name):
+        # Module + license gates were checked above; fetch role grants once
+        # instead of re-running every gate per permission name.
+        perms_by_role = _role_module_permissions(db, _role_ids(current_user), module)
+        for perms in perms_by_role.values():
+            if perms and any(name in perms for name in names):
                 return current_user
 
         joined = "', '".join(names)
@@ -338,16 +357,9 @@ def require_canteen_permission(permission_name: str):
 
         from app.models.permissions import RoleModulePermission
 
-        role_ids = [r.id for r in (current_user.roles or [])]
-        if current_user.role_id and current_user.role_id not in role_ids:
-            role_ids.append(current_user.role_id)
-
-        for rid in role_ids:
-            rp = db.query(RoleModulePermission).filter(
-                RoleModulePermission.role_id == rid,
-                RoleModulePermission.module_name == Modules.CANTEEN,
-            ).first()
-            if rp and rp.permissions and permission_name in rp.permissions:
+        perms_by_role = _role_module_permissions(db, _role_ids(current_user), Modules.CANTEEN)
+        for perms in perms_by_role.values():
+            if perms and permission_name in perms:
                 return current_user
 
         raise HTTPException(

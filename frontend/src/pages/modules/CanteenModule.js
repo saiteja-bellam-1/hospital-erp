@@ -326,7 +326,8 @@ function KitchenPage({ hasPerm }) {
   // Auto-refresh open queue so kitchen staff see new IP orders
   useEffect(() => {
     if (statusFilter !== 'open') return undefined;
-    const id = setInterval(load, 20000);
+    // 30s is plenty for a kitchen queue; skip ticks while the tab is hidden.
+    const id = setInterval(() => { if (!document.hidden) load(); }, 30000);
     return () => clearInterval(id);
   }, [statusFilter, load]);
 

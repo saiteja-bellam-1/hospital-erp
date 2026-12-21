@@ -70,12 +70,20 @@ def save_test_rates(db: Session, test: LabTest, rate_a: float, rate_b: Optional[
         _upsert_rate(db, test.id, card_b.id, amount_b)
 
 
-def rates_for_test(db: Session, test: LabTest, cards=None) -> list:
+def rates_for_test(db: Session, test: LabTest, cards=None, rate_rows=None) -> list:
+    """Rate A / Rate B for one test.
+
+    ``rate_rows`` ({rate_card_id: amount}) lets list callers pass rows they
+    bulk-loaded for many tests, skipping the per-test query.
+    """
     card_a, card_b = cards or ensure_rate_cards(db, test.hospital_id)
-    rows = {
-        r.rate_card_id: float(r.amount or 0)
-        for r in db.query(LabTestRate).filter(LabTestRate.test_id == test.id).all()
-    }
+    if rate_rows is not None:
+        rows = rate_rows
+    else:
+        rows = {
+            r.rate_card_id: float(r.amount or 0)
+            for r in db.query(LabTestRate).filter(LabTestRate.test_id == test.id).all()
+        }
     fallback = float(test.cost or 0)
     payload = []
     for card in (card_a, card_b):

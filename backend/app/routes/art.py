@@ -5,13 +5,13 @@ import csv
 import io
 import os
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.art import (
     ArtAppointment, ArtBankUnit, ArtCase, ArtCharge, ArtConsent, ArtCounsellorNote,
@@ -63,6 +63,21 @@ def _case_name(db: Session, case_id: int, cache: dict) -> Optional[str]:
             n for n in (_patient_name(case.woman), _patient_name(case.partner)) if n
         )
     return cache[case_id]
+
+
+def _prefill_case_names(db: Session, case_ids, cache: dict) -> None:
+    """Bulk-load case names into the _case_name cache (one query, not one per case)."""
+    wanted = {cid for cid in case_ids if cid is not None and cid not in cache}
+    if not wanted:
+        return
+    cases = db.query(ArtCase).options(
+        selectinload(ArtCase.woman), selectinload(ArtCase.partner),
+    ).filter(ArtCase.id.in_(wanted)).all()
+    for case in cases:
+        cache[case.id] = " and ".join(
+            n for n in (_patient_name(case.woman), _patient_name(case.partner)) if n
+        )
+    # Ids with no case fall through to _case_name, which caches None as before.
 
 
 def _case_or_404(db: Session, case_id: int, hospital_id: int) -> ArtCase:
@@ -493,7 +508,9 @@ def list_cases(
     db: Session = Depends(get_db),
     user: User = Depends(require_feature_permission(Modules.ART, "view_art")),
 ):
-    rows = db.query(ArtCase).filter(ArtCase.hospital_id == user.hospital_id).order_by(ArtCase.id.desc()).all()
+    rows = db.query(ArtCase).options(
+        selectinload(ArtCase.woman), selectinload(ArtCase.partner),
+    ).filter(ArtCase.hospital_id == user.hospital_id).order_by(ArtCase.id.desc()).all()
     return [_case_dict(r) for r in rows]
 
 
@@ -1318,7 +1335,12 @@ def board(
     ).count()
     soon = day.toordinal()
     renewals = []
-    for specimen in db.query(ArtSpecimen).filter(ArtSpecimen.hospital_id == user.hospital_id, ArtSpecimen.disposition == "frozen").all():
+    # Only specimens due within 30 days can qualify; filter in SQL instead of
+    # loading every frozen specimen.
+    for specimen in db.query(ArtSpecimen).filter(
+        ArtSpecimen.hospital_id == user.hospital_id, ArtSpecimen.disposition == "frozen",
+        ArtSpecimen.renewal_due.isnot(None), ArtSpecimen.renewal_due <= day + timedelta(days=30),
+    ).all():
         if specimen.renewal_due and (specimen.renewal_due.toordinal() - soon) <= 30:
             renewals.append({
                 "code": specimen.code,
@@ -1326,6 +1348,7 @@ def board(
                 "overdue": specimen.renewal_due < day,
             })
     renewals.sort(key=lambda row: row["renewal_due"])
+    _prefill_case_names(db, [t.case_id for t in tokens] + [a.case_id for a in appointments], names)
     return {
         "date": day.isoformat(),
         "queue": [
@@ -1542,6 +1565,11 @@ def cryo_inventory(
     specimens = db.query(ArtSpecimen).filter(
         ArtSpecimen.hospital_id == user.hospital_id, ArtSpecimen.disposition == "frozen",
     ).all()
+    # Bulk-load owning cases (+ woman) once instead of one query per case.
+    owner_ids = {s.owner_case_id for s in specimens if s.owner_case_id is not None}
+    if owner_ids:
+        for case in db.query(ArtCase).options(selectinload(ArtCase.woman)).filter(ArtCase.id.in_(owner_ids)).all():
+            cases[case.id] = {"case_number": case.case_number, "name": _patient_name(case.woman)}
     rows = [
         {
             "kind": "patient", "id": s.id, "code": s.code, "sample_type": s.sample_type,
@@ -1554,7 +1582,9 @@ def cryo_inventory(
         }
         for s in specimens
     ]
-    units = db.query(ArtBankUnit).filter(ArtBankUnit.hospital_id == user.hospital_id, ArtBankUnit.status == "stored").all()
+    units = db.query(ArtBankUnit).options(selectinload(ArtBankUnit.donor)).filter(
+        ArtBankUnit.hospital_id == user.hospital_id, ArtBankUnit.status == "stored",
+    ).all()
     for u in units:
         rows.append({
             "kind": "bank", "id": u.id, "code": u.sample_code, "sample_type": u.sample_type,
@@ -1573,10 +1603,18 @@ def bank_units(
     )),
 ):
     partners = {p.id: p.name for p in db.query(ArtPartnerBank).filter(ArtPartnerBank.hospital_id == user.hospital_id)}
-    rows = db.query(ArtBankUnit).filter(ArtBankUnit.hospital_id == user.hospital_id).order_by(ArtBankUnit.id.desc()).all()
+    rows = db.query(ArtBankUnit).options(selectinload(ArtBankUnit.donor)).filter(
+        ArtBankUnit.hospital_id == user.hospital_id,
+    ).order_by(ArtBankUnit.id.desc()).all()
+    # One query for all linked cases instead of one per unit.
+    unit_case_ids = {u.case_id for u in rows if u.case_id}
+    cases_by_id = (
+        {c.id: c for c in db.query(ArtCase).filter(ArtCase.id.in_(unit_case_ids)).all()}
+        if unit_case_ids else {}
+    )
     out = []
     for u in rows:
-        case = db.query(ArtCase).filter(ArtCase.id == u.case_id).first() if u.case_id else None
+        case = cases_by_id.get(u.case_id) if u.case_id else None
         out.append({
             "id": u.id, "sample_code": u.sample_code, "sample_type": u.sample_type, "status": u.status,
             "donor_code": u.donor.donor_code if u.donor else u.external_donor_code,

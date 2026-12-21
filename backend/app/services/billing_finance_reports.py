@@ -35,7 +35,7 @@ from app.models.pharmacy import (
 from app.models.referral import Referral, ReferralCommission
 from app.models.settlement import Settlement
 from app.models.user import User
-from app.services.collection_by_method import collection_by_method, normalize_method
+from app.services.collection_by_method import collection_by_method, day_range, normalize_method
 from app.services.gst_classification import ALL_MODULES, MODULE_LABELS, module_for_bill_type
 
 EPS = 0.005
@@ -355,10 +355,20 @@ def deposit_register(db: Session, hospital_id: int, d_from: date, d_to: date) ->
         })
         admissions[adm.id] = (adm, patient)
 
+    # All deposits of the listed admissions in one query (was one per admission).
+    deps_by_adm = defaultdict(list)
+    if admissions:
+        for d in (
+            db.query(AdmissionDeposit)
+            .filter(AdmissionDeposit.admission_id.in_(list(admissions.keys())))
+            .order_by(AdmissionDeposit.id)
+            .all()
+        ):
+            deps_by_adm[d.admission_id].append(d)
     rows = []
     for adm, patient in admissions.values():
         all_deps = [
-            d for d in db.query(AdmissionDeposit).filter(AdmissionDeposit.admission_id == adm.id).all()
+            d for d in deps_by_adm.get(adm.id, [])
             if (d.payment_method or "") != "scheme_approval"
         ]
         received_total = sum(float(d.amount or 0) for d in all_deps if d.deposit_type != "refund")
@@ -831,8 +841,7 @@ def _sales_returns_by_module(db: Session, hospital_id: int, d_from: date, d_to: 
         Bill.hospital_id == hospital_id,
         Bill.bill_type == "credit_note",
         Bill.status != "cancelled",
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
     ).all()
     parent_ids = {b.parent_bill_id for b in notes if b.parent_bill_id}
     parents = {}
@@ -1206,11 +1215,15 @@ def tally_export(
             Bill.hospital_id == hospital_id,
             Bill.bill_type == "credit_note",
             Bill.status != "cancelled",
-            sql_func.date(Bill.bill_date) >= d_from,
-            sql_func.date(Bill.bill_date) <= d_to,
+            day_range(Bill.bill_date, d_from, d_to),
         ).order_by(Bill.bill_date, Bill.id).all()
+        cn_parent_ids = {cn.parent_bill_id for cn in notes if cn.parent_bill_id}
+        cn_parents = (
+            {b.id: b for b in db.query(Bill).filter(Bill.id.in_(cn_parent_ids)).all()}
+            if cn_parent_ids else {}
+        )
         for cn in notes:
-            parent = db.query(Bill).filter(Bill.id == cn.parent_bill_id).first() if cn.parent_bill_id else None
+            parent = cn_parents.get(cn.parent_bill_id) if cn.parent_bill_id else None
             module = module_for_bill_type(parent.bill_type) if parent else "catch_up"
             total = abs(_paise(cn.total_amount))
             tax = abs(_paise(cn.tax_amount))

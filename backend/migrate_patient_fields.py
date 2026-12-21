@@ -466,6 +466,151 @@ def _ensure_inpatient_integrity_indexes(conn):
             print(f"  Note (index {name}): {e}")
 
 
+# Read-path indexes found by the 2026-12 query-performance review. Each entry
+# is (table, index_name, columns). Idempotent (IF NOT EXISTS); skipped when the
+# table or any column is missing (older DBs). Creating them is a one-time cost
+# on the first startup after upgrade.
+PERFORMANCE_INDEXES = [
+    # Lab
+    ("lab_reports", "ix_perf_lab_reports_order", "order_id"),
+    ("patient_lab_orders", "ix_perf_plo_patient_date", "patient_id, order_date"),
+    ("patient_lab_orders", "ix_perf_plo_order_date", "order_date"),
+    ("patient_lab_orders", "ix_perf_plo_status_priority", "status, priority"),
+    ("patient_lab_orders", "ix_perf_plo_admission", "admission_id"),
+    ("patient_lab_orders", "ix_perf_plo_test", "test_id"),
+    ("lab_test_parameters", "ix_perf_ltp_test_active", "test_id, is_active"),
+    ("lab_tests", "ix_perf_lab_tests_hosp_active", "hospital_id, is_active"),
+    ("lab_test_package_items", "ix_perf_ltpi_package", "package_id"),
+    # Billing (shared by every module's bill lookup)
+    ("bills", "ix_perf_bills_type_ref", "bill_type, reference_id"),
+    ("bills", "ix_perf_bills_patient_date", "patient_id, bill_date"),
+    ("bill_items", "ix_perf_bill_items_bill", "bill_id"),
+    ("payments", "ix_perf_payments_bill", "bill_id"),
+    ("bill_splits", "ix_perf_bill_splits_payment", "payment_id"),
+    # Outpatient / patients
+    ("appointments", "ix_perf_appt_created", "created_at"),
+    ("appointments", "ix_perf_appt_doctor_date", "doctor_id, appointment_date"),
+    ("patients", "ix_perf_patients_hosp_created", "hospital_id, created_at"),
+    # Inpatient
+    ("admissions", "ix_perf_adm_room_status", "room_id, status"),
+    ("admissions", "ix_perf_adm_date", "admission_date"),
+    ("admission_deposits", "ix_perf_adm_deposits_adm", "admission_id"),
+    ("admission_ancillary_charges", "ix_perf_anc_charges_adm", "admission_id"),
+    ("beds", "ix_perf_beds_room", "room_id"),
+    ("beds", "ix_perf_beds_status", "status"),
+    ("bed_turnover_log", "ix_perf_bed_turnover_bed_time", "bed_id, changed_at"),
+    ("bed_transfer_history", "ix_perf_bed_transfer_adm", "admission_id"),
+    ("bed_transfer_history", "ix_perf_bed_transfer_status", "status"),
+    ("leave_of_absences", "ix_perf_loa_adm_status", "admission_id, status"),
+    ("ot_schedules", "ix_perf_ot_adm_status", "admission_id, status"),
+    ("nurse_assignments", "ix_perf_nurse_assign_nurse_date", "nurse_id, assignment_date"),
+    # Prescriptions / pharmacy
+    ("prescriptions", "ix_perf_rx_admission_dispensed", "admission_id, dispensed_date"),
+    ("prescriptions", "ix_perf_rx_pharmacy_sale", "pharmacy_sale_id"),
+    ("prescriptions", "ix_perf_rx_status_date", "status, prescription_date"),
+    ("prescription_items", "ix_perf_rx_items_rx", "prescription_id"),
+    ("pharmacy_inventory", "ix_perf_inv_hosp_store_med", "hospital_id, store_id, medicine_id, is_active"),
+    ("pharmacy_inventory", "ix_perf_inv_hosp_store_expiry", "hospital_id, store_id, expiry_date"),
+    ("pharmacy_inventory", "ix_perf_inv_medicine", "medicine_id"),
+    ("pharmacy_sale_items", "ix_perf_sale_items_sale", "sale_id"),
+    ("pharmacy_sale_items", "ix_perf_sale_items_medicine", "medicine_id"),
+    ("pharmacy_sales", "ix_perf_sales_hosp_date", "hospital_id, sale_date"),
+    ("pharmacy_purchase_items", "ix_perf_purchase_items_purchase", "purchase_id"),
+    ("pharmacy_purchases", "ix_perf_purchases_hosp_entry", "hospital_id, entry_date"),
+    ("pharmacy_stock_ledger", "ix_perf_ledger_hosp_created", "hospital_id, created_at"),
+    ("medicines", "ix_perf_medicines_catalog", "hospital_id, is_active, is_hidden, name"),
+    ("pharmacy_sales", "ix_perf_sales_hosp_ip", "hospital_id, patient_ip_id"),
+    ("pharmacy_sales", "ix_perf_sales_hosp_phone", "hospital_id, patient_phone"),
+    ("pharmacy_sales", "ix_perf_sales_inpatient_bill", "inpatient_bill_id"),
+    # Permission check — runs on every non-admin API request
+    ("role_module_permissions", "ix_perf_rmp_role_module", "role_id, module_name"),
+    ("audit_logs", "ix_perf_audit_user_time", "user_id, timestamp"),
+    # Outpatient / EHR chart
+    ("appointments", "ix_perf_appt_patient_date", "patient_id, appointment_date"),
+    ("appointments", "ix_perf_appt_date", "appointment_date"),
+    ("consultations", "ix_perf_consult_patient", "patient_id, consultation_type, consultation_date"),
+    ("consultations", "ix_perf_consult_doctor_date", "doctor_id, consultation_date"),
+    ("consultations", "ix_perf_consult_appt", "appointment_id"),
+    ("prescriptions_simple", "ix_perf_rxs_hosp_date", "hospital_id, prescription_date"),
+    ("prescriptions_simple", "ix_perf_rxs_consult", "consultation_id"),
+    ("prescriptions_simple", "ix_perf_rxs_patient", "patient_id"),
+    ("prescriptions", "ix_perf_rx_patient", "patient_id"),
+    ("patient_lab_orders", "ix_perf_plo_consult", "consultation_id"),
+    ("bills", "ix_perf_bills_hosp_type_date", "hospital_id, bill_type, bill_date"),
+    ("patients", "ix_perf_patients_hosp_active_name", "hospital_id, is_active, first_name"),
+    ("patients", "ix_perf_patients_phone", "primary_phone"),
+    ("patients", "ix_perf_patients_hosp_referred", "hospital_id, referred_by"),
+    ("patient_allergies", "ix_perf_allergies_patient", "patient_id, is_active"),
+    # Physio / ART / canteen
+    ("physio_appointments", "ix_perf_physio_appt_hosp_date", "hospital_id, appointment_date"),
+    ("physio_patient_packages", "ix_perf_physio_pkg_hosp_status", "hospital_id, status"),
+    ("physio_patient_packages", "ix_perf_physio_pkg_bill", "bill_id"),
+    ("art_specimens", "ix_perf_art_spec_hosp_disp", "hospital_id, disposition"),
+    ("art_bank_units", "ix_perf_art_bank_case", "case_id"),
+    ("canteen_sales", "ix_perf_canteen_sales_hosp_date", "hospital_id, sale_date"),
+    ("canteen_orders", "ix_perf_canteen_orders_hosp_time", "hospital_id, ordered_at"),
+    # Doctor slot generation / referrals
+    ("doctor_availability", "ix_perf_doc_avail_doctor", "doctor_id"),
+    ("doctor_special_schedules", "ix_perf_doc_special_doctor_date", "doctor_id, date"),
+    ("doctor_availability_status", "ix_perf_doc_avail_status_doctor", "doctor_id"),
+    ("referral_commissions", "ix_perf_ref_comm_referral", "referral_id"),
+    # Billing hub / GST / collections reports (date-range scans)
+    ("bills", "ix_perf_bills_hosp_date", "hospital_id, bill_date"),
+    ("bills", "ix_perf_bills_hosp_type_subtype", "hospital_id, bill_type, bill_subtype"),
+    ("payments", "ix_perf_payments_date", "payment_date"),
+    ("service_payments", "ix_perf_svc_pay_source", "source_type, source_id"),
+    ("appointments", "ix_perf_appt_payment_date", "payment_date"),
+    ("patient_lab_orders", "ix_perf_plo_created", "created_at"),
+    ("pharmacy_sale_returns", "ix_perf_sale_returns_hosp_date", "hospital_id, return_date"),
+    ("pharmacy_sale_return_items", "ix_perf_sale_return_items_ret", "sale_return_id"),
+    ("admission_deposits", "ix_perf_adm_deposits_hosp_recv", "hospital_id, received_at"),
+    ("discharge_records", "ix_perf_discharge_type_date", "discharge_type, discharge_date"),
+    ("audit_logs", "ix_perf_audit_resource", "resource_type, resource_id"),
+    ("patient_visits", "ix_perf_visits_hosp_time", "hospital_id, visit_datetime"),
+    ("ot_schedules", "ix_perf_ot_hosp_date", "hospital_id, scheduled_date"),
+    ("front_desk_expenses", "ix_perf_fd_exp_hosp_date", "hospital_id, expense_date"),
+    ("pharmacy_supplier_payments", "ix_perf_supp_pay_hosp_paid", "hospital_id, paid_on"),
+    ("referral_commissions", "ix_perf_ref_comm_hosp_paid", "hospital_id, payment_date"),
+    ("admission_scheme_approvals", "ix_perf_scheme_appr_adm_status", "admission_id, status"),
+]
+
+
+def _ensure_performance_indexes(conn):
+    """Create PERFORMANCE_INDEXES, then refresh planner statistics."""
+    from sqlalchemy import text
+    cols_cache = {}
+
+    def table_cols(t):
+        if t not in cols_cache:
+            rows = conn.execute(text(f"PRAGMA table_info({t})")).fetchall()
+            cols_cache[t] = {r[1] for r in rows}
+        return cols_cache[t]
+
+    created = 0
+    for tbl, name, cols in PERFORMANCE_INDEXES:
+        try:
+            have = table_cols(tbl)
+            if not have or any(c.strip() not in have for c in cols.split(",")):
+                continue
+            exists = conn.execute(
+                text("SELECT 1 FROM sqlite_master WHERE type='index' AND name=:n"), {"n": name}
+            ).first()
+            if exists:
+                continue
+            conn.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {tbl} ({cols})"))
+            created += 1
+        except Exception as e:
+            print(f"  Note (index {name}): {e}")
+    if created:
+        print(f"  Created {created} performance index(es)")
+    try:
+        # Lets the query planner pick the new indexes; cheap and bounded.
+        conn.execute(text("PRAGMA analysis_limit=1000"))
+        conn.execute(text("PRAGMA optimize"))
+    except Exception as e:
+        print(f"  Note (optimize): {e}")
+
+
 def _backfill_supplier_gst_registration(conn):
     """One-time: mark existing suppliers as GST-registered.
 
@@ -631,6 +776,7 @@ def migrate():
             print(f"  Note (sample_id index): {e}")
 
         _ensure_inpatient_integrity_indexes(conn)
+        _ensure_performance_indexes(conn)
 
         conn.commit()
 

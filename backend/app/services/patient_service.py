@@ -241,13 +241,24 @@ class PatientService:
         self.db.refresh(patient)
         return patient
     
-    def search_patients(self, search_term: str, hospital_id: int) -> List[Patient]:
+    def search_patients(
+        self,
+        search_term: str,
+        hospital_id: int,
+        skip: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[Patient]:
         query = self.db.query(Patient).filter(
             Patient.hospital_id == hospital_id,
             Patient.is_active == True,
         )
         if (search_term or "").strip():
             query = query.filter(patient_search_match_clause(search_term))
+        # Paginate in SQL rather than loading every patient and slicing.
+        if skip is not None and skip > 0:
+            query = query.offset(skip)
+        if limit is not None:
+            query = query.limit(limit)
         return query.all()
 
     def _attach_admission_matches(self, patient_data: List[Dict], search_term: str) -> None:

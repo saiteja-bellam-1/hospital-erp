@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
@@ -23,6 +23,8 @@ import ActionKpiCard from '../../components/dashboard/ActionKpiCard';
 import { matchesLabOrderSearch } from '../../utils/barcodeSearch';
 import { AdminRowActions } from '../../components/admin/AdminOverride';
 import { useLabAdminOverride, LabOrderAdminActions } from './lab/LabAdminOverrides';
+
+const PENDING_STATUSES = ['ordered', 'collected', 'processing'];
 
 const LabTechDashboard = () => {
   const { user } = useAuth();
@@ -102,8 +104,17 @@ const LabTechDashboard = () => {
       const params = {};
       const q = (search || '').trim();
       if (q) params.search = q;
-      const pendingRes = await axios.get('/api/lab/orders', { params });
-      const pending = (pendingRes.data || []).filter(
+      // Ask the backend for each pending status separately instead of pulling
+      // the latest 200 orders of *every* status (mostly completed) and
+      // filtering here. Smaller payloads, and pending orders older than the
+      // newest 200 rows no longer drop off the worklist.
+      const results = await Promise.all(
+        PENDING_STATUSES.map((status) => axios.get('/api/lab/orders', { params: { ...params, status } })),
+      );
+      const merged = results
+        .flatMap((r) => (Array.isArray(r.data) ? r.data : []))
+        .sort((a, b) => String(b.order_date || '').localeCompare(String(a.order_date || '')));
+      const pending = merged.filter(
         (o) => ['ordered', 'collected', 'processing'].includes(o.status)
           && !(o.lab_bill_number || '').startsWith('LB-CU-')
       );
@@ -144,11 +155,12 @@ const LabTechDashboard = () => {
     }
   }, []);
 
+  // Initial load: stats only. Pending + completed lists are loaded by the
+  // search effects below (immediately on their first run), so we don't fire
+  // each list request twice on mount.
   useEffect(() => {
-    fetchOrders(searchQuery);
     fetchStats();
-    fetchCompletedOrders(completedSearchQuery);
-  }, [fetchOrders, fetchStats, fetchCompletedOrders]);
+  }, [fetchStats]);
 
   useEffect(() => {
     const tab = searchParams.get('tab');
@@ -164,19 +176,28 @@ const LabTechDashboard = () => {
   }, [searchParams]);
 
   // Debounced barcode / text search refetch so scans hit the API (not only the loaded page).
+  const pendingSearchFirstRun = useRef(true);
   useEffect(() => {
-    const t = setTimeout(() => fetchOrders(searchQuery), 300);
+    const delay = pendingSearchFirstRun.current ? 0 : 300;
+    pendingSearchFirstRun.current = false;
+    const t = setTimeout(() => fetchOrders(searchQuery), delay);
     return () => clearTimeout(t);
   }, [searchQuery, fetchOrders]);
 
+  const completedSearchFirstRun = useRef(true);
   useEffect(() => {
-    const t = setTimeout(() => fetchCompletedOrders(completedSearchQuery), 300);
+    const delay = completedSearchFirstRun.current ? 0 : 300;
+    completedSearchFirstRun.current = false;
+    const t = setTimeout(() => fetchCompletedOrders(completedSearchQuery), delay);
     return () => clearTimeout(t);
   }, [completedSearchQuery, fetchCompletedOrders]);
 
   // Auto-refresh every 30 seconds
   useEffect(() => {
     const interval = setInterval(() => {
+      // Skip background refreshes while the tab is hidden; the next tick
+      // after the user returns picks the data up again.
+      if (document.hidden) return;
       fetchOrders(searchQuery);
       fetchStats();
       if (activeTab === 'completed') {
@@ -186,13 +207,21 @@ const LabTechDashboard = () => {
     return () => clearInterval(interval);
   }, [fetchOrders, fetchStats, fetchCompletedOrders, activeTab, searchQuery, completedSearchQuery]);
 
+  // Refresh the completed list when the user switches to that tab. Date and
+  // search changes are already handled (debounced) by the effect above, so
+  // they are intentionally not dependencies here — previously every keystroke
+  // in the completed search fired an extra undebounced request.
+  const prevActiveTab = useRef(activeTab);
   useEffect(() => {
+    const switched = prevActiveTab.current !== activeTab;
+    prevActiveTab.current = activeTab;
     if (activeTab === 'completed') {
-      fetchCompletedOrders(completedSearchQuery);
+      if (switched) fetchCompletedOrders(completedSearchQuery);
     } else {
       setSelectedReportIds(new Set());
     }
-  }, [activeTab, completedDateFrom, completedDateTo, fetchCompletedOrders, completedSearchQuery]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab]);
 
   // ============ Status update ============
 

@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from config.database import get_db
 from app.models.user import User
@@ -1557,13 +1557,17 @@ async def walk_in_complete(
 # ── Reports ───────────────────────────────────────────────────────────────────
 
 def _package_liability(db: Session, hid: int, d_from: date, d_to: date) -> dict:
-    active_pkgs = db.query(PhysioPatientPackage).filter(
+    # Aggregate in SQL instead of loading every active package row.
+    active_count, sessions_owed = db.query(
+        func.count(PhysioPatientPackage.id),
+        func.coalesce(func.sum(PhysioPatientPackage.sessions_remaining), 0),
+    ).filter(
         PhysioPatientPackage.hospital_id == hid,
         PhysioPatientPackage.status == "active",
-    ).all()
+    ).one()
     return {
-        "active_packages": len(active_pkgs),
-        "sessions_owed": sum(p.sessions_remaining for p in active_pkgs),
+        "active_packages": int(active_count or 0),
+        "sessions_owed": int(sessions_owed or 0),
         "sold_in_range": db.query(func.count(PhysioPatientPackage.id)).filter(
             PhysioPatientPackage.hospital_id == hid,
             func.date(PhysioPatientPackage.purchased_at) >= d_from,
@@ -1583,13 +1587,15 @@ async def physio_dashboard(
     _expire_packages(db, hid)
     db.commit()
 
-    appts = db.query(PhysioAppointment).filter(
+    # Count today's sessions per status in SQL rather than loading full rows.
+    status_rows = db.query(
+        PhysioAppointment.status, func.count(PhysioAppointment.id)
+    ).filter(
         PhysioAppointment.hospital_id == hid,
         PhysioAppointment.appointment_date == today,
-    ).all()
-    by_status: dict = {}
-    for a in appts:
-        by_status[a.status] = by_status.get(a.status, 0) + 1
+    ).group_by(PhysioAppointment.status).all()
+    by_status: dict = {st: int(n) for st, n in status_rows}
+    total_today = sum(by_status.values())
 
     recent = (
         db.query(PhysioAppointment)
@@ -1607,7 +1613,7 @@ async def physio_dashboard(
     payload = {
         "date": today.isoformat(),
         "sessions_by_status": by_status,
-        "total_sessions": len(appts),
+        "total_sessions": total_today,
         "package_liability": _package_liability(db, hid, today, today),
         "recent_appointments": [_serialize_appt(a) for a in recent],
         "collections": None,
@@ -1653,13 +1659,20 @@ async def reports_summary(
         q = q.filter(PhysioAppointment.therapist_id == therapist_id)
     appts = q.all()
 
+    # One query for all therapists in range instead of one per therapist.
+    therapist_ids = {a.therapist_id for a in appts if a.therapist_id is not None}
+    therapists_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(therapist_ids)).all()}
+        if therapist_ids else {}
+    )
+
     by_status = {}
     by_therapist = {}
     for a in appts:
         by_status[a.status] = by_status.get(a.status, 0) + 1
         tid = a.therapist_id
         if tid not in by_therapist:
-            t = db.query(User).filter(User.id == tid).first()
+            t = therapists_by_id.get(tid)
             by_therapist[tid] = {
                 "therapist_id": tid,
                 "therapist_name": f"{t.first_name} {t.last_name}" if t else str(tid),
@@ -1675,8 +1688,8 @@ async def reports_summary(
         bill_ids = {a.bill_id for a in appts if a.bill_id}
         if bill_ids:
             bills = db.query(Bill).options(
-                joinedload(Bill.items),
-                joinedload(Bill.payments),
+                selectinload(Bill.items),
+                selectinload(Bill.payments),
             ).filter(
                 Bill.hospital_id == hid,
                 Bill.id.in_(bill_ids),

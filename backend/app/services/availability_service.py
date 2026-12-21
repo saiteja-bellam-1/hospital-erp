@@ -42,8 +42,18 @@ class AvailabilityService:
         except Exception as e:
             return True, f"Error checking conflict: {str(e)}"
 
+    @staticmethod
+    def _cached(cache: Optional[dict], key: str, loader):
+        """Run ``loader`` once per ``cache`` dict. ``cache=None`` disables caching."""
+        if cache is None:
+            return loader()
+        if key not in cache:
+            cache[key] = loader()
+        return cache[key]
+
     def is_doctor_available(self, doctor_id: int, appointment_date: date,
-                           appointment_time: time, duration_minutes: int = 10) -> Tuple[bool, str]:
+                           appointment_time: time, duration_minutes: int = 10,
+                           _cache: Optional[dict] = None) -> Tuple[bool, str]:
         """
         Check if a doctor is available for an appointment at the specified date and time
         
@@ -52,36 +62,36 @@ class AvailabilityService:
         """
         try:
             # Check if doctor exists and is active
-            doctor = self.db.query(User).filter(
+            doctor = self._cached(_cache, "doctor", lambda: self.db.query(User).filter(
                 User.id == doctor_id,
                 User.role.has(name='doctor'),
                 User.is_active == True
-            ).first()
+            ).first())
             
             if not doctor:
                 return False, "Doctor not found or inactive"
             
             # Get doctor availability settings
-            availability = self.db.query(DoctorAvailability).filter(
+            availability = self._cached(_cache, "availability", lambda: self.db.query(DoctorAvailability).filter(
                 DoctorAvailability.doctor_id == doctor_id
-            ).first()
+            ).first())
             
             if not availability:
                 return False, "Doctor availability settings not configured"
             
             # Check doctor's current status
-            status = self.db.query(DoctorAvailabilityStatus).filter(
+            status = self._cached(_cache, "status", lambda: self.db.query(DoctorAvailabilityStatus).filter(
                 DoctorAvailabilityStatus.doctor_id == doctor_id
-            ).first()
+            ).first())
             
             if status and status.status != 'available':
                 return False, f"Doctor is currently {status.status}"
             
             # Check for special schedules (holidays, leaves, modified hours)
-            special_schedule = self.db.query(DoctorSpecialSchedule).filter(
+            special_schedule = self._cached(_cache, "special", lambda: self.db.query(DoctorSpecialSchedule).filter(
                 DoctorSpecialSchedule.doctor_id == doctor_id,
                 DoctorSpecialSchedule.date == appointment_date
-            ).first()
+            ).first())
             
             if special_schedule:
                 if special_schedule.schedule_type == 'holiday':
@@ -142,11 +152,11 @@ class AvailabilityService:
             check_start = appointment_datetime - timedelta(minutes=buffer_minutes)
             check_end = appointment_end + timedelta(minutes=buffer_minutes)
             
-            existing_appointments = self.db.query(Appointment).filter(
+            existing_appointments = self._cached(_cache, "existing", lambda: self.db.query(Appointment).filter(
                 Appointment.doctor_id == doctor_id,
                 Appointment.appointment_date == appointment_date,
                 Appointment.status.in_(["scheduled", "confirmed", "in_progress"]),
-            ).all()
+            ).all())
             
             for existing_apt in existing_appointments:
                 existing_start = datetime.combine(appointment_date, existing_apt.appointment_time)
@@ -204,10 +214,14 @@ class AvailabilityService:
             current_time = datetime.combine(appointment_date, start_time)
             end_datetime = datetime.combine(appointment_date, end_time)
 
+            # Same doctor + date for every slot: run each lookup once for the
+            # whole day instead of ~5 queries per slot.
+            slot_cache: dict = {}
             while current_time + timedelta(minutes=slot_duration) <= end_datetime:
                 slot_start = current_time.time()
                 is_available, _ = self.is_doctor_available(
-                    doctor_id, appointment_date, slot_start, slot_duration
+                    doctor_id, appointment_date, slot_start, slot_duration,
+                    _cache=slot_cache,
                 )
 
                 if is_available:

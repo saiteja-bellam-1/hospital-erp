@@ -584,19 +584,90 @@ def _sync_parameter_reference_fields(param: LabTestParameter, data: ParameterCre
         setattr(param, field, val)
 
 
-def _build_test_response(test: LabTest, db: Session, cards=None) -> dict:
+_IN_CHUNK = 500  # stay under SQLITE_MAX_VARIABLE_NUMBER (999) on older SQLite builds
+
+
+def _chunked(ids):
+    ids = list(ids)
+    for i in range(0, len(ids), _IN_CHUNK):
+        yield ids[i:i + _IN_CHUNK]
+
+
+def _rows_by_id(db: Session, model, ids) -> dict:
+    """{id: row} for ``ids`` loaded with chunked IN queries."""
+    out = {}
+    for chunk in _chunked({i for i in ids if i}):
+        for row in db.query(model).filter(model.id.in_(chunk)).all():
+            out[row.id] = row
+    return out
+
+
+def _first_report_ids(db: Session, order_ids) -> dict:
+    """{order_id: lowest LabReport.id} — matches per-order ``.first()``."""
+    out = {}
+    for chunk in _chunked(order_ids):
+        for oid, rid in (
+            db.query(LabReport.order_id, sqlfunc.min(LabReport.id))
+            .filter(LabReport.order_id.in_(chunk))
+            .group_by(LabReport.order_id)
+            .all()
+        ):
+            out[oid] = rid
+    return out
+
+
+def _prefetch_test_refs(tests, db: Session) -> dict:
+    """Bulk-load everything _build_test_response needs for a list of tests.
+
+    Replaces 4-5 queries per test (category, sample type, parameters, rates,
+    partner) with 5 queries total for the whole list.
+    """
+    from app.models.lab import LabTestRate
+    test_ids = [t.id for t in tests]
+    cat_ids = {t.category_id for t in tests if t.category_id}
+    st_ids = {t.sample_type_id for t in tests if t.sample_type_id}
+    partner_ids = {t.default_partner_id for t in tests if getattr(t, "default_partner_id", None)}
+    refs = {
+        "categories": _rows_by_id(db, LabTestCategory, cat_ids),
+        "sample_types": _rows_by_id(db, SampleType, st_ids),
+        "partners": _rows_by_id(db, LabPartner, partner_ids),
+        "params": {tid: [] for tid in test_ids},
+        "rates": {tid: {} for tid in test_ids},
+    }
+    for chunk in _chunked(test_ids):
+        params = db.query(LabTestParameter).filter(
+            LabTestParameter.test_id.in_(chunk),
+            LabTestParameter.is_active == True,
+        ).order_by(LabTestParameter.display_order, LabTestParameter.id).all()
+        for p in params:
+            refs["params"][p.test_id].append(p)
+        for r in db.query(LabTestRate).filter(LabTestRate.test_id.in_(chunk)).all():
+            refs["rates"][r.test_id][r.rate_card_id] = float(r.amount or 0)
+    return refs
+
+
+def _build_test_response(test: LabTest, db: Session, cards=None, refs=None) -> dict:
     from app.services.lab_rates import rates_for_test
-    category = db.query(LabTestCategory).filter(LabTestCategory.id == test.category_id).first()
-    sample_type_obj = db.query(SampleType).filter(SampleType.id == test.sample_type_id).first() if test.sample_type_id else None
-    params = db.query(LabTestParameter).filter(
-        LabTestParameter.test_id == test.id,
-        LabTestParameter.is_active == True
-    ).order_by(LabTestParameter.display_order).all()
-    rates = rates_for_test(db, test, cards)
+    if refs is not None:
+        category = refs["categories"].get(test.category_id)
+        sample_type_obj = refs["sample_types"].get(test.sample_type_id) if test.sample_type_id else None
+        params = refs["params"].get(test.id, [])
+        rates = rates_for_test(db, test, cards, rate_rows=refs["rates"].get(test.id, {}))
+    else:
+        category = db.query(LabTestCategory).filter(LabTestCategory.id == test.category_id).first()
+        sample_type_obj = db.query(SampleType).filter(SampleType.id == test.sample_type_id).first() if test.sample_type_id else None
+        params = db.query(LabTestParameter).filter(
+            LabTestParameter.test_id == test.id,
+            LabTestParameter.is_active == True
+        ).order_by(LabTestParameter.display_order).all()
+        rates = rates_for_test(db, test, cards)
     rate_a = next((r for r in rates if r["code"] == "A"), None)
     partner = None
     if getattr(test, "default_partner_id", None):
-        partner = db.query(LabPartner).filter(LabPartner.id == test.default_partner_id).first()
+        if refs is not None:
+            partner = refs["partners"].get(test.default_partner_id)
+        else:
+            partner = db.query(LabPartner).filter(LabPartner.id == test.default_partner_id).first()
     return {
         "id": test.id,
         "test_code": test.test_code,
@@ -643,24 +714,84 @@ def _build_test_response(test: LabTest, db: Session, cards=None) -> dict:
         ]
     }
 
-def _build_order_response(order: PatientLabOrder, db: Session) -> dict:
-    patient = db.query(Patient).filter(Patient.id == order.patient_id).first()
-    test = db.query(LabTest).filter(LabTest.id == order.test_id).first()
-    doctor = db.query(User).filter(User.id == order.doctor_id).first() if order.doctor_id else None
-    report = db.query(LabReport).filter(LabReport.order_id == order.id).first()
-    cancelled_by_id = getattr(order, "cancelled_by", None)
-    cancelled_by_user = (
-        db.query(User).filter(User.id == cancelled_by_id).first()
-        if cancelled_by_id else None
-    )
-    rate_card = (
-        db.query(LabRateCard).filter(LabRateCard.id == order.rate_card_id).first()
-        if getattr(order, "rate_card_id", None) else None
-    )
-    partner = (
-        db.query(LabPartner).filter(LabPartner.id == order.partner_id).first()
-        if getattr(order, "partner_id", None) else None
-    )
+def _prefetch_order_refs(orders, db: Session) -> dict:
+    """Bulk-load the rows _build_order_response looks up per order.
+
+    Turns ~8 queries per order (patient, test, sample type, doctor, report,
+    cancelled-by user, rate card, partner, package) into ~8 queries for the
+    whole list. Worklists render up to 200-300 orders, so this removes
+    1,500+ round trips per page load.
+    """
+    from app.models.lab import LabTestPackage
+
+    def _ids(attr):
+        return {v for v in (getattr(o, attr, None) for o in orders) if v}
+
+    def _load(model, ids):
+        return _rows_by_id(db, model, ids)
+
+    order_ids = [o.id for o in orders if o.id is not None]
+    tests = _load(LabTest, _ids("test_id"))
+    user_ids = _ids("doctor_id") | _ids("cancelled_by")
+    # Match `.first()` semantics of the per-order lookup: lowest report id.
+    reports = _first_report_ids(db, order_ids)
+    return {
+        "patients": _load(Patient, _ids("patient_id")),
+        "tests": tests,
+        "sample_types": _load(SampleType, {t.sample_type_id for t in tests.values() if t.sample_type_id}),
+        "users": _load(User, user_ids),
+        "reports": reports,
+        "rate_cards": _load(LabRateCard, _ids("rate_card_id")),
+        "partners": _load(LabPartner, _ids("partner_id")),
+        "packages": _load(LabTestPackage, _ids("package_id")),
+    }
+
+
+def _build_order_responses(orders, db: Session) -> list:
+    """List variant of _build_order_response with bulk-loaded lookups."""
+    orders = list(orders)
+    if not orders:
+        return []
+    refs = _prefetch_order_refs(orders, db)
+    return [_build_order_response(o, db, refs) for o in orders]
+
+
+def _build_order_response(order: PatientLabOrder, db: Session, refs=None) -> dict:
+    if refs is not None:
+        patient = refs["patients"].get(order.patient_id)
+        test = refs["tests"].get(order.test_id)
+        doctor = refs["users"].get(order.doctor_id) if order.doctor_id else None
+        report_id = refs["reports"].get(order.id)
+        cancelled_by_id = getattr(order, "cancelled_by", None)
+        cancelled_by_user = refs["users"].get(cancelled_by_id) if cancelled_by_id else None
+        rate_card = refs["rate_cards"].get(order.rate_card_id) if getattr(order, "rate_card_id", None) else None
+        partner = refs["partners"].get(order.partner_id) if getattr(order, "partner_id", None) else None
+        package = refs["packages"].get(order.package_id) if order.package_id else None
+        sample_type_ref = (
+            refs["sample_types"].get(test.sample_type_id)
+            if test is not None and test.sample_type_id else None
+        )
+    else:
+        patient = db.query(Patient).filter(Patient.id == order.patient_id).first()
+        test = db.query(LabTest).filter(LabTest.id == order.test_id).first()
+        doctor = db.query(User).filter(User.id == order.doctor_id).first() if order.doctor_id else None
+        report = db.query(LabReport).filter(LabReport.order_id == order.id).first()
+        report_id = report.id if report else None
+        cancelled_by_id = getattr(order, "cancelled_by", None)
+        cancelled_by_user = (
+            db.query(User).filter(User.id == cancelled_by_id).first()
+            if cancelled_by_id else None
+        )
+        rate_card = (
+            db.query(LabRateCard).filter(LabRateCard.id == order.rate_card_id).first()
+            if getattr(order, "rate_card_id", None) else None
+        )
+        partner = (
+            db.query(LabPartner).filter(LabPartner.id == order.partner_id).first()
+            if getattr(order, "partner_id", None) else None
+        )
+        package = order.package if order.package_id else None
+        sample_type_ref = test.sample_type_ref if test is not None and test.sample_type_id else None
     return {
         "id": order.id,
         "order_number": order.order_number,
@@ -682,14 +813,14 @@ def _build_order_response(order: PatientLabOrder, db: Session) -> dict:
         "appointment_id": order.appointment_id,
         "admission_id": getattr(order, 'admission_id', None),
         "order_source": "package" if order.package_id else ("inpatient" if getattr(order, 'admission_id', None) else ("appointment" if order.appointment_id else "direct")),
-        "has_report": report is not None,
-        "report_id": report.id if report else None,
+        "has_report": report_id is not None,
+        "report_id": report_id,
         "amount": order.amount or (test.cost if test else 0.0),
         "payment_status": order.payment_status or "pending",
         "payment_method": order.payment_method,
         "payment_date": order.payment_date,
         "package_id": order.package_id,
-        "package_name": order.package.name if order.package_id and order.package else None,
+        "package_name": package.name if package else None,
         "package_booking_id": order.package_booking_id,
         "sample_id": order.sample_id,
         "sample_ean13": order.sample_ean13,
@@ -701,7 +832,7 @@ def _build_order_response(order: PatientLabOrder, db: Session) -> dict:
         "amount_paid": _sp.effective_paid(_sp.LAB_ORDER, order),
         "balance_due": _sp.balance_due(_sp.LAB_ORDER, order),
         "sample_type_name": (
-            test.sample_type_ref.name if test and test.sample_type_id and test.sample_type_ref
+            sample_type_ref.name if test and test.sample_type_id and sample_type_ref
             else (test.sample_type if test else None)
         ),
         "cancelled_reason": getattr(order, "cancelled_reason", None),
@@ -737,8 +868,16 @@ def _build_report_response(report: LabReport, db: Session) -> dict:
     # Build results with abnormal flags
     result_values = report.result_values or []
     results = []
+    # One query for all parameters instead of one per result row.
+    _param_ids = {rv.get("parameter_id") for rv in result_values if rv.get("parameter_id") is not None}
+    params_by_id = _rows_by_id(db, LabTestParameter, _param_ids)
     for rv in result_values:
-        param = db.query(LabTestParameter).filter(LabTestParameter.id == rv.get("parameter_id")).first()
+        _pid = rv.get("parameter_id")
+        param = params_by_id.get(_pid)
+        if param is None and _pid is not None and not isinstance(_pid, int):
+            # parameter_id stored as a string in some legacy JSON — keep the
+            # old per-row lookup (SQLite coerces types) for exact parity.
+            param = db.query(LabTestParameter).filter(LabTestParameter.id == _pid).first()
         if not param:
             continue
 
@@ -886,9 +1025,18 @@ async def list_sample_types(
         SampleType.hospital_id == current_user.hospital_id,
         SampleType.is_active == True
     ).order_by(SampleType.name).all()
+    # One grouped count instead of a COUNT query per sample type.
+    counts = {}
+    for chunk in _chunked([st.id for st in types]):
+        counts.update(
+            db.query(LabTest.sample_type_id, sqlfunc.count(LabTest.id))
+            .filter(LabTest.sample_type_id.in_(chunk), LabTest.is_active == True)
+            .group_by(LabTest.sample_type_id)
+            .all()
+        )
     result = []
     for st in types:
-        count = db.query(LabTest).filter(LabTest.sample_type_id == st.id, LabTest.is_active == True).count()
+        count = counts.get(st.id, 0)
         result.append({
             "id": st.id, "name": st.name, "description": st.description,
             "is_active": st.is_active, "test_count": count
@@ -970,9 +1118,18 @@ async def list_categories(
         LabTestCategory.is_active == True
     ).order_by(LabTestCategory.name).all()
 
+    # One grouped count instead of a COUNT query per category.
+    counts = {}
+    for chunk in _chunked([c.id for c in cats]):
+        counts.update(
+            db.query(LabTest.category_id, sqlfunc.count(LabTest.id))
+            .filter(LabTest.category_id.in_(chunk), LabTest.is_active == True)
+            .group_by(LabTest.category_id)
+            .all()
+        )
     result = []
     for c in cats:
-        count = db.query(LabTest).filter(LabTest.category_id == c.id, LabTest.is_active == True).count()
+        count = counts.get(c.id, 0)
         result.append({
             "id": c.id, "name": c.name, "description": c.description,
             "is_active": c.is_active, "test_count": count
@@ -1066,7 +1223,8 @@ async def list_tests(
     tests = query.order_by(LabTest.name).all()
     from app.services.lab_rates import ensure_rate_cards, persist_new_rate_cards
     cards = ensure_rate_cards(db, current_user.hospital_id)
-    payload = [_build_test_response(t, db, cards) for t in tests]
+    test_refs = _prefetch_test_refs(tests, db)
+    payload = [_build_test_response(t, db, cards, test_refs) for t in tests]
     persist_new_rate_cards(db)
     return payload
 
@@ -1641,7 +1799,7 @@ async def create_orders(
     except Exception:
         pass
 
-    return [_build_order_response(o, db) for o in orders]
+    return _build_order_responses(orders, db)
 
 class ReceptionLabBooking(BaseModel):
     patient_id: int
@@ -1882,7 +2040,7 @@ async def list_orders(
         query = _patient_billable(query)
 
     orders = query.order_by(PatientLabOrder.order_date.desc()).limit(200).all()
-    return [_build_order_response(o, db) for o in orders]
+    return _build_order_responses(orders, db)
 
 @router.get("/orders/{order_id}", response_model=OrderResponse)
 async def get_order(
@@ -2851,7 +3009,7 @@ async def get_pending_payment_orders(
             PatientLabOrder.status != "cancelled",
         )
     ).order_by(PatientLabOrder.order_date.desc()).all()
-    return [_build_order_response(o, db) for o in orders]
+    return _build_order_responses(orders, db)
 
 @router.get("/orders/patient/{patient_id}", response_model=List[OrderResponse])
 async def get_patient_orders(
@@ -2863,7 +3021,7 @@ async def get_patient_orders(
         PatientLabOrder.patient_id == patient_id,
         Patient.hospital_id == current_user.hospital_id
     ).order_by(PatientLabOrder.order_date.desc()).all()
-    return [_build_order_response(o, db) for o in orders]
+    return _build_order_responses(orders, db)
 
 # ============================================================
 # Lab Result Entry (for technicians)
@@ -3158,8 +3316,11 @@ async def get_patient_reports(
     ).all()
 
     reports = []
+    # One query for the reports of all completed orders (was one per order).
+    first_report_ids = _first_report_ids(db, [o.id for o in orders])
+    reports_by_id = _rows_by_id(db, LabReport, first_report_ids.values())
     for order in orders:
-        report = db.query(LabReport).filter(LabReport.order_id == order.id).first()
+        report = reports_by_id.get(first_report_ids.get(order.id))
         if report:
             reports.append(_build_report_response(report, db))
 
@@ -3585,12 +3746,41 @@ async def generate_sample_report(
 # Package Categories
 # ============================================================
 
-def _build_package_response(pkg: LabTestPackage, db) -> dict:
-    category = db.query(LabTestPackageCategory).filter(LabTestPackageCategory.id == pkg.category_id).first()
-    items = db.query(LabTestPackageItem).filter(LabTestPackageItem.package_id == pkg.id).all()
+def _prefetch_package_refs(packages, db) -> dict:
+    """Bulk-load categories, items and tests for a list of packages."""
+    pkg_ids = [p.id for p in packages]
+    cat_ids = {p.category_id for p in packages if p.category_id}
+    items_by_pkg = {pid: [] for pid in pkg_ids}
+    test_ids = set()
+    for chunk in _chunked(pkg_ids):
+        for item in (
+            db.query(LabTestPackageItem)
+            .filter(LabTestPackageItem.package_id.in_(chunk))
+            .order_by(LabTestPackageItem.id)
+            .all()
+        ):
+            items_by_pkg[item.package_id].append(item)
+            test_ids.add(item.test_id)
+    return {
+        "categories": _rows_by_id(db, LabTestPackageCategory, cat_ids),
+        "items": items_by_pkg,
+        "tests": _rows_by_id(db, LabTest, test_ids),
+    }
+
+
+def _build_package_response(pkg: LabTestPackage, db, refs=None) -> dict:
+    if refs is not None:
+        category = refs["categories"].get(pkg.category_id)
+        items = refs["items"].get(pkg.id, [])
+    else:
+        category = db.query(LabTestPackageCategory).filter(LabTestPackageCategory.id == pkg.category_id).first()
+        items = db.query(LabTestPackageItem).filter(LabTestPackageItem.package_id == pkg.id).all()
     tests = []
     for item in items:
-        test = db.query(LabTest).filter(LabTest.id == item.test_id).first()
+        if refs is not None:
+            test = refs["tests"].get(item.test_id)
+        else:
+            test = db.query(LabTest).filter(LabTest.id == item.test_id).first()
         if test:
             tests.append({
                 "id": test.id,
@@ -3623,11 +3813,17 @@ async def list_package_categories(
     cats = db.query(LabTestPackageCategory).filter(
         LabTestPackageCategory.hospital_id == current_user.hospital_id
     ).order_by(LabTestPackageCategory.name).all()
+    counts = {}
+    for chunk in _chunked([c.id for c in cats]):
+        counts.update(
+            db.query(LabTestPackage.category_id, sqlfunc.count(LabTestPackage.id))
+            .filter(LabTestPackage.category_id.in_(chunk), LabTestPackage.is_active == True)
+            .group_by(LabTestPackage.category_id)
+            .all()
+        )
     result = []
     for c in cats:
-        count = db.query(sqlfunc.count(LabTestPackage.id)).filter(
-            LabTestPackage.category_id == c.id, LabTestPackage.is_active == True
-        ).scalar() or 0
+        count = counts.get(c.id, 0) or 0
         result.append({
             "id": c.id, "name": c.name, "description": c.description,
             "is_active": c.is_active, "package_count": count,
@@ -3715,7 +3911,8 @@ async def list_packages(
     if search:
         q = q.filter(LabTestPackage.name.ilike(f"%{search}%"))
     packages = q.order_by(LabTestPackage.name).all()
-    return [_build_package_response(p, db) for p in packages]
+    pkg_refs = _prefetch_package_refs(packages, db)
+    return [_build_package_response(p, db, pkg_refs) for p in packages]
 
 
 @router.get("/packages/{pkg_id}", response_model=PackageResponse)
@@ -4334,7 +4531,7 @@ async def receive_in_orders(
         )
     except Exception:
         pass
-    return [_build_order_response(o, db) for o in orders]
+    return _build_order_responses(orders, db)
 
 
 @router.put("/orders/{order_id}/partner-status")
@@ -4380,8 +4577,9 @@ async def list_partner_orders(
         query = query.filter(PatientLabOrder.partner_id == partner_id)
     orders = query.order_by(PatientLabOrder.order_date.desc()).limit(300).all()
     rows = []
+    order_refs = _prefetch_order_refs(orders, db)
     for order in orders:
-        built = _build_order_response(order, db)
+        built = _build_order_response(order, db, order_refs)
         amount = float(order.amount or 0)
         partner_cost = float(order.partner_cost or 0) if order.partner_cost is not None else None
         built["margin"] = round(amount - partner_cost, 2) if partner_cost is not None else None

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import func
 from pydantic import BaseModel, Field
 from typing import List, Optional
@@ -318,6 +318,7 @@ async def download_doctor_appointments_pdf(
             func.date(Appointment.appointment_date) <= end,
             Appointment.status.in_(active_statuses),
         )
+        .options(selectinload(Appointment.patient))
         .order_by(
             Appointment.appointment_date,
             Appointment.appointment_time,
@@ -676,7 +677,10 @@ async def get_appointments(
     # Order by appointment date and time
     query = query.order_by(Appointment.appointment_date, Appointment.appointment_time)
     
-    appointments = query.offset(skip).limit(limit).all()
+    # Batch-load patient + doctor (2 queries total) instead of a lazy load per row.
+    appointments = query.options(
+        selectinload(Appointment.patient), selectinload(Appointment.doctor)
+    ).offset(skip).limit(limit).all()
 
     return [_enrich_appointment_dict(apt) for apt in appointments]
 
@@ -797,7 +801,9 @@ async def get_doctor_appointments(
     if status:
         query = query.filter(Appointment.status == status)
     
-    appointments = query.order_by(Appointment.appointment_date, Appointment.appointment_time).all()
+    appointments = query.options(selectinload(Appointment.patient)).order_by(
+        Appointment.appointment_date, Appointment.appointment_time
+    ).all()
     
     # Enhance with patient names
     result = []
@@ -1058,7 +1064,9 @@ async def get_doctor_queue(
         Appointment.appointment_date <= date_end,
         Appointment.token_number.isnot(None),
         Patient.hospital_id == current_user.hospital_id
-    ).order_by(Appointment.priority_boost.desc(), Appointment.token_number).all()
+    ).options(selectinload(Appointment.patient)).order_by(
+        Appointment.priority_boost.desc(), Appointment.token_number
+    ).all()
 
     queue = []
     for apt in appointments:
@@ -1400,9 +1408,16 @@ async def get_patient_appointment_history(
     ).order_by(Appointment.appointment_date.desc(), Appointment.appointment_time.desc()
     ).offset(skip).limit(limit).all()
 
+    # One query for all doctors on this page instead of one per appointment.
+    doctor_ids = {apt.doctor_id for apt in appointments if apt.doctor_id is not None}
+    doctors_by_id = (
+        {d.id: d for d in db.query(User).filter(User.id.in_(doctor_ids)).all()}
+        if doctor_ids else {}
+    )
+
     result = []
     for apt in appointments:
-        doctor = db.query(User).filter(User.id == apt.doctor_id).first()
+        doctor = doctors_by_id.get(apt.doctor_id)
         result.append({
             "id": apt.id,
             "appointment_number": apt.appointment_number,
@@ -1446,7 +1461,7 @@ async def get_daily_summary(
         Appointment.appointment_date >= date_start,
         Appointment.appointment_date <= date_end,
         Patient.hospital_id == current_user.hospital_id
-    ).all()
+    ).options(selectinload(Appointment.doctor)).all()
 
     total = len(appointments)
     by_status = {}

@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import String, cast, func as sa_func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.hospital import Hospital
 from app.utils.pdf_service import pdf_service
@@ -87,6 +87,7 @@ from app.services.pharmacy_store_service import (
     resolve_report_store_filter,
     get_master_store_id,
     sum_store_stock,
+    sum_store_stock_bulk,
 )
 from app.services.pharmacy_stock import (
     net_sold_qty_for_batch,
@@ -1042,13 +1043,34 @@ def lookup_medicine(
         filters.append(Medicine.barcode.ilike(digit_like))
         filters.append(Medicine.id.in_(batch_med_ids))
 
-    meds = query.filter(or_(*filters)).order_by(Medicine.name).limit(limit).all()
+    meds = (
+        query.options(joinedload(Medicine.company))
+        .filter(or_(*filters)).order_by(Medicine.name).limit(limit).all()
+    )
+
+    # Bulk stock lookup: one grouped query per store instead of 1-2 per medicine.
+    med_ids = [m.id for m in meds]
+    store_totals = (
+        sum_store_stock_bulk(db, medicine_ids=med_ids, hospital_id=hospital_id, store_id=lookup_store_id)
+        if lookup_store_id is not None else None
+    )
+    master_totals = None
+    if master_id is not None:
+        if master_id == lookup_store_id and store_totals is not None:
+            master_totals = None  # same store: master qty left unset (matches _lookup_row_stock)
+        else:
+            master_totals = sum_store_stock_bulk(
+                db, medicine_ids=med_ids, hospital_id=hospital_id, store_id=master_id,
+            )
 
     out: List[MedicineLookupOut] = []
     for med in meds:
         base = _medicine_out(med)
         row = MedicineLookupOut(**base.model_dump())
-        _lookup_row_stock(db, row, med.id, hospital_id, lookup_store_id, master_id)
+        if store_totals is not None:
+            row.store_stock_qty = store_totals.get(med.id, 0.0)
+        if master_totals is not None:
+            row.master_stock_qty = master_totals.get(med.id, 0.0)
         out.append(row)
     return out
 
@@ -3282,12 +3304,22 @@ def _apply_purchase_item_to_inventory(
     return inv
 
 
-def _shape_purchase(p: PharmacyPurchase, db: Session) -> PurchaseOut:
+def _medicine_name_map(db: Session, medicine_ids) -> dict:
+    """{medicine_id: name} in one query (avoids per-line Medicine lookups)."""
+    ids = {m for m in medicine_ids if m is not None}
+    if not ids:
+        return {}
+    return dict(db.query(Medicine.id, Medicine.name).filter(Medicine.id.in_(ids)).all())
+
+
+def _shape_purchase(p: PharmacyPurchase, db: Session, med_names: Optional[dict] = None) -> PurchaseOut:
     items_out: List[PurchaseItemOut] = []
-    for it in p.items:
-        med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
+    items = list(p.items)
+    if med_names is None:
+        med_names = _medicine_name_map(db, (it.medicine_id for it in items))
+    for it in items:
         items_out.append(PurchaseItemOut(
-            id=it.id, medicine_id=it.medicine_id, medicine_name=med.name if med else None,
+            id=it.id, medicine_id=it.medicine_id, medicine_name=med_names.get(it.medicine_id),
             batch_number=it.batch_number,
             expiry_date=it.expiry_date if it.expiry_date != _EXPIRY_SENTINEL else None,
             mrp=it.mrp or 0.0, quantity=it.quantity, free_quantity=it.free_quantity or 0.0,
@@ -3868,8 +3900,12 @@ def list_purchases(
             PharmacyPurchase.invoice_number.ilike(like),
             PharmacyPurchase.supplier.has(PharmacySupplier.name.ilike(like)),
         ))
-    rows = q.order_by(PharmacyPurchase.entry_date.desc(), PharmacyPurchase.id.desc()).limit(limit).all()
-    return [_shape_purchase(p, db) for p in rows]
+    rows = (
+        q.options(selectinload(PharmacyPurchase.items), joinedload(PharmacyPurchase.supplier))
+        .order_by(PharmacyPurchase.entry_date.desc(), PharmacyPurchase.id.desc()).limit(limit).all()
+    )
+    med_names = _medicine_name_map(db, (it.medicine_id for p in rows for it in p.items))
+    return [_shape_purchase(p, db, med_names) for p in rows]
 
 
 @router.get("/purchases/{pid}", response_model=PurchaseOut)
@@ -4215,12 +4251,83 @@ def _user_name_cached(db: Session, user_id: Optional[int], cache: dict) -> Optio
     return cache[user_id]
 
 
-def _shape_sale(s: PharmacySale, db: Session) -> SaleOut:
+def _build_sale_shape_ctx(db: Session, sales) -> dict:
+    """Prefetch everything ``_shape_sale`` needs for many sales in a handful of
+    bulk queries (medicines, batches, companies, HSN codes, Rx admission links,
+    admission numbers) instead of 4+ queries per sale line."""
+    sales = list(sales)
+    items = [it for sa in sales for it in sa.items]
+    med_ids = {it.medicine_id for it in items if it.medicine_id is not None}
+    batch_ids = {it.batch_id for it in items if it.batch_id is not None}
+    meds = (
+        {m.id: m for m in db.query(Medicine).filter(Medicine.id.in_(med_ids)).all()}
+        if med_ids else {}
+    )
+    batches = (
+        {b.id: b for b in db.query(PharmacyInventory).filter(PharmacyInventory.id.in_(batch_ids)).all()}
+        if batch_ids else {}
+    )
+    company_ids = {m.company_id for m in meds.values() if getattr(m, "company_id", None)}
+    companies = (
+        {c.id: c for c in db.query(PharmacyCompany).filter(PharmacyCompany.id.in_(company_ids)).all()}
+        if company_ids else {}
+    )
+    hsn_ids = {b.hsn_id for b in batches.values() if getattr(b, "hsn_id", None)}
+    hsn_ids |= {m.hsn_id for m in meds.values() if getattr(m, "hsn_id", None)}
+    hsns = (
+        {h.id: h for h in db.query(PharmacyHSN).filter(PharmacyHSN.id.in_(hsn_ids)).all()}
+        if hsn_ids else {}
+    )
+    # Display admission: sale.admission_id, else the first Rx linked to the sale.
+    display_adm: dict = {}
+    need_rx = [sa.id for sa in sales if not getattr(sa, "admission_id", None)]
+    rx_first: dict = {}
+    if need_rx:
+        for rx_sale_id, rx_adm_id in (
+            db.query(Prescription.pharmacy_sale_id, Prescription.admission_id)
+            .filter(Prescription.pharmacy_sale_id.in_(need_rx))
+            .order_by(Prescription.id.asc())
+            .all()
+        ):
+            rx_first.setdefault(rx_sale_id, rx_adm_id)
+    for sa in sales:
+        display_adm[sa.id] = getattr(sa, "admission_id", None) or rx_first.get(sa.id) or None
+    adm_numbers = _admission_number_map(db, display_adm.values())
+    return {
+        "meds": meds, "batches": batches, "companies": companies, "hsns": hsns,
+        "display_adm": display_adm, "adm_numbers": adm_numbers, "names": {},
+    }
+
+
+def _shape_sale(s: PharmacySale, db: Session, ctx: Optional[dict] = None) -> SaleOut:
+    if ctx is None:
+        ctx = _build_sale_shape_ctx(db, [s])
     items_out: List[SaleItemOut] = []
-    _names: dict = {}
+    _names: dict = ctx["names"]
+    _meds = ctx["meds"]
+    _batches = ctx["batches"]
     for it in s.items:
-        med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
-        batch = db.query(PharmacyInventory).filter(PharmacyInventory.id == it.batch_id).first()
+        med = _meds.get(it.medicine_id)
+        batch = _batches.get(it.batch_id)
+        _co = None
+        if med is not None and getattr(med, "company_id", None):
+            _co = ctx["companies"].get(med.company_id)
+        if med is None:
+            _manufacturer = ""
+        elif _co is not None and _co.name:
+            _manufacturer = _co.name
+        else:
+            _manufacturer = (med.manufacturer or "").strip()
+        _hsn_id = None
+        if batch is not None and getattr(batch, "hsn_id", None):
+            _hsn_id = batch.hsn_id
+        elif med is not None and getattr(med, "hsn_id", None):
+            _hsn_id = med.hsn_id
+        if not _hsn_id:
+            _hsn_code = ""
+        else:
+            _hsn = ctx["hsns"].get(_hsn_id)
+            _hsn_code = (_hsn.code if _hsn else "") or ""
         exp = None
         if batch and batch.expiry_date:
             exp = batch.expiry_date.isoformat() if hasattr(batch.expiry_date, "isoformat") else str(batch.expiry_date)
@@ -4257,10 +4364,10 @@ def _shape_sale(s: PharmacySale, db: Session) -> SaleOut:
                 _user_name_cached(db, getattr(it, "rate_override_requested_by_id", None), _names)
                 if getattr(it, "rate_overridden", False) else None
             ),
-            manufacturer=_medicine_manufacturer_name(db, med),
+            manufacturer=_manufacturer,
             schedule=_medicine_schedule_label(med),
             expiry_date=exp,
-            hsn_code=_resolve_line_hsn_code(db, med, batch),
+            hsn_code=_hsn_code,
         ))
     return SaleOut(
         id=s.id, sale_number=s.sale_number, sale_date=s.sale_date,
@@ -4275,7 +4382,7 @@ def _shape_sale(s: PharmacySale, db: Session) -> SaleOut:
         status=s.status, items=items_out, created_at=s.created_at,
         billing_mode=getattr(s, "billing_mode", None) or "cash_at_pharmacy",
         admission_id=getattr(s, "admission_id", None),
-        admission_number=_admission_number(db, _sale_display_admission_id(db, s)),
+        admission_number=ctx["adm_numbers"].get(ctx["display_adm"].get(s.id)) if ctx["display_adm"].get(s.id) else None,
         inpatient_bill_id=getattr(s, "inpatient_bill_id", None),
         store_id=getattr(s, "store_id", None),
         stock_affected=bool(getattr(s, "stock_affected", True)),
@@ -5226,7 +5333,12 @@ def list_sales(
             PharmacySale.patient_phone.ilike(like),
             PharmacySale.doctor_name.ilike(like),
         ))
-    return [_shape_sale(s, db) for s in q.order_by(PharmacySale.sale_date.desc()).limit(limit).all()]
+    sales = (
+        q.options(selectinload(PharmacySale.items))
+        .order_by(PharmacySale.sale_date.desc()).limit(limit).all()
+    )
+    ctx = _build_sale_shape_ctx(db, sales)
+    return [_shape_sale(s, db, ctx) for s in sales]
 
 
 @router.get("/sales/{sid}", response_model=SaleOut)
@@ -5478,16 +5590,36 @@ def list_pending_prescriptions(
     )
     if patient_id:
         query = query.filter(Patient.patient_id == patient_id)
-    rxs = query.order_by(Prescription.prescription_date.desc()).limit(limit).all()
+    rxs = (
+        query.options(selectinload(Prescription.items))
+        .order_by(Prescription.prescription_date.desc()).limit(limit).all()
+    )
     admission_numbers = _admission_number_map(db, [rx.admission_id for rx in rxs])
+
+    # Bulk-load patients / doctors / medicines once instead of per Rx / per line.
+    _pat_ids = {rx.patient_id for rx in rxs if rx.patient_id is not None}
+    _doc_ids = {rx.doctor_id for rx in rxs if rx.doctor_id is not None}
+    _med_ids = {it.medicine_id for rx in rxs for it in rx.items if it.medicine_id is not None}
+    patients_by_id = (
+        {p.id: p for p in db.query(Patient).filter(Patient.id.in_(_pat_ids)).all()}
+        if _pat_ids else {}
+    )
+    doctors_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(_doc_ids)).all()}
+        if _doc_ids else {}
+    )
+    meds_by_id = (
+        {m.id: m for m in db.query(Medicine).filter(Medicine.id.in_(_med_ids)).all()}
+        if _med_ids else {}
+    )
 
     out = []
     for rx in rxs:
-        patient = db.query(Patient).filter(Patient.id == rx.patient_id).first()
-        doctor = db.query(User).filter(User.id == rx.doctor_id).first()
+        patient = patients_by_id.get(rx.patient_id)
+        doctor = doctors_by_id.get(rx.doctor_id)
         items = []
         for it in rx.items:
-            med = db.query(Medicine).filter(Medicine.id == it.medicine_id).first()
+            med = meds_by_id.get(it.medicine_id)
             rem = float((it.quantity_prescribed or 0) - (it.quantity_dispensed or 0))
             items.append(PendingRxItemOut(
                 item_id=it.id, medicine_id=it.medicine_id,
@@ -6182,10 +6314,27 @@ def dashboard_summary(
         purchases_filter = purchases_filter.filter(PharmacyPurchase.store_id == report_store)
     purchases_q = purchases_filter.one()
 
-    # Reuse the live inventory queries
-    low = sum(1 for r in list_inventory(
-        search=None, low_only=True, store_id=report_store, db=db, current_user=current_user,
-    ))
+    # Low-stock count — same rule as list_inventory(low_only=True) (min_qty > 0 and
+    # store stock <= min_qty) but computed as a single COUNT instead of building
+    # a full per-medicine inventory list (with supplier group_concat) in Python.
+    low_sid = resolve_store_id(db, current_user, report_store)
+    low_agg = db.query(
+        PharmacyInventory.medicine_id.label("medicine_id"),
+        sa_func.sum(PharmacyInventory.quantity_in_stock).label("total"),
+    ).filter(
+        PharmacyInventory.hospital_id == hid,
+        PharmacyInventory.store_id == low_sid,
+        PharmacyInventory.is_active == True,  # noqa: E712
+    ).group_by(PharmacyInventory.medicine_id).subquery()
+    low = db.query(sa_func.count(Medicine.id)).outerjoin(
+        low_agg, low_agg.c.medicine_id == Medicine.id,
+    ).filter(
+        Medicine.hospital_id == hid,
+        Medicine.is_active == True,  # noqa: E712
+        Medicine.is_hidden == False,  # noqa: E712
+        sa_func.coalesce(Medicine.min_qty, 0) > 0,
+        sa_func.coalesce(low_agg.c.total, 0) <= sa_func.coalesce(Medicine.min_qty, 0),
+    ).scalar() or 0
 
     # Hospital-scoped pending Rx (same join as /prescriptions/pending)
     pending = (
@@ -6333,7 +6482,7 @@ def _confirmed_sale_returns(
         q = q.filter(PharmacySaleReturn.return_date >= date_from)
     if date_to:
         q = q.filter(PharmacySaleReturn.return_date <= date_to)
-    return q.all()
+    return q.options(selectinload(PharmacySaleReturn.items)).all()
 
 
 def _sale_return_line_tax(it, tax_mode: Optional[str]) -> float:
@@ -6372,7 +6521,8 @@ def sales_report(
     if end:
         q_sales = q_sales.filter(PharmacySale.sale_date <= end)
 
-    sales = q_sales.all()
+    # Every sale's items are read below (len / explode) — load them in one IN query.
+    sales = q_sales.options(selectinload(PharmacySale.items)).all()
     returns = _confirmed_sale_returns(db, hid, report_store, date_from, date_to)
 
     item_level = group_by in _SALES_ITEM_LEVEL_GROUPS
@@ -6499,7 +6649,9 @@ def purchases_report(
         q = q.filter(PharmacyPurchase.entry_date <= date_to)
     if supplier_id:
         q = q.filter(PharmacyPurchase.supplier_id == supplier_id)
-    rows = q.all()
+    rows = q.options(
+        selectinload(PharmacyPurchase.items), joinedload(PharmacyPurchase.supplier),
+    ).all()
 
     buckets: dict = {}
     for p in rows:
@@ -7037,7 +7189,7 @@ def supplier_aging_report(
     aged here (see supplier payables ledger).
     """
     from datetime import date as _date_cls
-    from app.routes.pharmacy_returns import _purchase_allocated_total
+    from app.routes.pharmacy_returns import _purchase_allocated_totals
 
     today = as_of or _date_cls.today()
 
@@ -7049,9 +7201,10 @@ def supplier_aging_report(
         PharmacyPurchase.payment_type == "credit",
     ).all()
 
+    allocated_map = _purchase_allocated_totals(db, [p.id for p, _ in rows])
     by_sup: dict = {}
     for p, sup in rows:
-        outstanding = max(0.0, float(p.grand_total or 0) - _purchase_allocated_total(db, p.id))
+        outstanding = max(0.0, float(p.grand_total or 0) - allocated_map.get(p.id, 0.0))
         if outstanding <= 0.009:
             continue
         days = (today - p.entry_date).days if p.entry_date else 0

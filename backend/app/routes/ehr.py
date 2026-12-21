@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from typing import Optional
 import json
 
@@ -93,6 +93,25 @@ def _get_patient_or_404(db: Session, patient_id: str, hospital_id: int) -> Patie
 
 def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> dict:
     """Assemble the full patient chart payload used by history + Excel export."""
+    # Memoised lookups: the chart used to run one User query per consultation,
+    # prescription, lab order, appointment, admission and physio session, and
+    # one LabTestParameter query per result value. Cache by id instead.
+    _user_cache: dict = {}
+
+    def _get_user(uid):
+        if uid not in _user_cache:
+            _user_cache[uid] = db.query(User).filter(User.id == uid).first()
+        return _user_cache[uid]
+
+    _param_cache: dict = {}
+
+    def _get_param(pid):
+        if pid not in _param_cache:
+            _param_cache[pid] = db.query(LabTestParameter).filter(
+                LabTestParameter.id == pid
+            ).first()
+        return _param_cache[pid]
+
     # --- Patient info ---
     patient_info = {
         "id": patient.id,
@@ -130,11 +149,15 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
     consultations_db = db.query(Consultation).filter(
         Consultation.patient_id == patient.id,
         Consultation.consultation_type != "vitals_recording"
+    ).options(
+        selectinload(Consultation.diagnoses),
+        selectinload(Consultation.treatment_plans),
+        selectinload(Consultation.medical_notes),
     ).order_by(Consultation.consultation_date.desc()).all()
 
     consultations = []
     for c in consultations_db:
-        doctor = db.query(User).filter(User.id == c.doctor_id).first()
+        doctor = _get_user(c.doctor_id)
 
         # Parse vital_signs JSON
         vitals = None
@@ -207,7 +230,7 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
 
     prescriptions = []
     for rx in prescriptions_db:
-        doctor = db.query(User).filter(User.id == rx.doctor_id).first()
+        doctor = _get_user(rx.doctor_id)
         prescriptions.append({
             "id": rx.id,
             "prescription_id": rx.prescription_id,
@@ -226,14 +249,24 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
         PatientLabOrder.patient_id == patient.id
     ).order_by(PatientLabOrder.order_date.desc()).all()
 
+    # One query for all completed orders' reports (was one per order).
+    completed_ids = [o.id for o, _t in lab_orders_db if o.status == 'completed']
+    reports_by_order = {}
+    if completed_ids:
+        # Newest->oldest so the lowest id (what .first() returned) wins.
+        for rep in db.query(LabReport).filter(
+            LabReport.order_id.in_(completed_ids)
+        ).order_by(LabReport.id.desc()).all():
+            reports_by_order[rep.order_id] = rep
+
     lab_orders = []
     for order, test in lab_orders_db:
-        doctor = db.query(User).filter(User.id == order.doctor_id).first() if order.doctor_id else None
+        doctor = _get_user(order.doctor_id) if order.doctor_id else None
 
         # Get report if completed
         report_data = None
         if order.status == 'completed':
-            report = db.query(LabReport).filter(LabReport.order_id == order.id).first()
+            report = reports_by_order.get(order.id)
             if report:
                 # Parse results with parameter names
                 results = []
@@ -241,9 +274,7 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
                     try:
                         raw_results = json.loads(report.result_values) if isinstance(report.result_values, str) else report.result_values
                         for rv in raw_results:
-                            param = db.query(LabTestParameter).filter(
-                                LabTestParameter.id == rv.get('parameter_id')
-                            ).first()
+                            param = _get_param(rv.get('parameter_id'))
                             results.append({
                                 "parameter_name": param.parameter_name if param else f"Param {rv.get('parameter_id')}",
                                 "value": rv.get('value', ''),
@@ -302,7 +333,7 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
 
     appointments = []
     for ap in appointments_db:
-        doctor = db.query(User).filter(User.id == ap.doctor_id).first()
+        doctor = _get_user(ap.doctor_id)
         appointments.append({
             "id": ap.id,
             "appointment_number": ap.appointment_number,
@@ -320,7 +351,7 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
 
     admissions = []
     for adm in admissions_db:
-        doctor = db.query(User).filter(User.id == adm.admitting_doctor_id).first()
+        doctor = _get_user(adm.admitting_doctor_id)
         discharge = adm.discharge  # DischargeRecord or None
         has_summary = adm.discharge_summary_doc is not None
         admissions.append({
@@ -344,13 +375,22 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
         Bill.hospital_id == hospital_id
     ).order_by(Bill.bill_date.desc()).all()
 
+    # One grouped SUM for every bill's payments (was one query per bill).
+    paid_by_bill = {}
+    bill_ids = [b.id for b in bills_db]
+    if bill_ids:
+        paid_by_bill = {
+            bid: total
+            for bid, total in db.query(
+                Payment.bill_id, func.coalesce(func.sum(Payment.amount_paid), 0.0)
+            ).filter(Payment.bill_id.in_(bill_ids)).group_by(Payment.bill_id).all()
+        }
+
     bills = []
     total_billed = 0.0
     total_paid = 0.0
     for b in bills_db:
-        paid = db.query(func.coalesce(func.sum(Payment.amount_paid), 0.0)).filter(
-            Payment.bill_id == b.id
-        ).scalar() or 0.0
+        paid = paid_by_bill.get(b.id, 0.0) or 0.0
         is_counted = b.status != "cancelled" and b.bill_type != "credit_note"
         if is_counted:
             total_billed += (b.total_amount or 0.0)
@@ -484,7 +524,7 @@ def _build_patient_history(db: Session, patient: Patient, hospital_id: int) -> d
 
     physio_sessions = []
     for a in physio_db:
-        therapist = db.query(User).filter(User.id == a.therapist_id).first()
+        therapist = _get_user(a.therapist_id)
         service_name = a.service.name if a.service else None
         row = {
             "id": a.id,

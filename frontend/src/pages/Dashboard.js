@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
 import { Routes, Route, useLocation, Navigate, Link } from 'react-router-dom';
 import {
   Shield,
@@ -12,6 +12,7 @@ import {
   HardDrive,
 } from 'lucide-react';
 import axios from 'axios';
+import { getEnabledModules } from '../utils/enabledModules';
 
 import { phoneTel } from '../utils/supportContact';
 import { useAuth } from '../contexts/AuthContext';
@@ -25,22 +26,8 @@ import AppHeader from '../components/layout/AppHeader';
 import DashboardHome from './modules/DashboardHome';
 import HospitalAdminDashboard from './modules/HospitalAdminDashboard';
 import SuperAdminDashboard from './modules/SuperAdminDashboard';
-import AuditLogsPage from './modules/AuditLogsPage';
 import SupportContactPage from './modules/SupportContactPage';
 import PatientsModule from './modules/PatientsModule';
-import LabModule from './modules/LabModule';
-import PharmacyModule from './modules/PharmacyModule';
-import CanteenModule from './modules/CanteenModule';
-import PhysiotherapyModule from './modules/PhysiotherapyModule';
-import ArtModule from './modules/ArtModule';
-import BillingHub from './modules/BillingHub';
-import EHRModule from './modules/EHRModule';
-import InpatientModule from './modules/InpatientModule';
-import AdminModule from './modules/AdminModule';
-import HospitalAdminModule from './modules/HospitalAdminModule';
-import CatchUpBills from './modules/admin/CatchUpBills';
-import SettlementsPage from './modules/admin/SettlementsPage';
-import PrintSettingsPage from './modules/PrintSettingsPage';
 import DoctorDashboard from './modules/DoctorDashboard';
 import ReceptionDashboard from './modules/reception/ReceptionDashboard';
 import ReceptionPatientsPage from './modules/reception/ReceptionPatientsPage';
@@ -52,18 +39,43 @@ import ReceptionPackagesPage from './modules/reception/ReceptionPackagesPage';
 import ProceduresBillingPage from './modules/reception/ProceduresBillingPage';
 import ReceptionLabOrdersPage from './modules/reception/ReceptionLabOrdersPage';
 import NurseDashboard from './modules/NurseDashboard';
-import AvailabilityModule from './modules/AvailabilityModule';
 import LabTechDashboard from './modules/LabTechDashboard';
-import ConsultationPage from './modules/ConsultationPage';
-import LicenseManagement from './modules/LicenseManagement';
-import BackupManagement from './modules/BackupManagement';
-import SoftwareUpdate from './modules/SoftwareUpdate';
 import LicenseBanner from '../components/LicenseBanner';
 import BackupHealthBanner from '../components/BackupHealthBanner';
 import SetupProgressBanner from '../components/SetupProgressBanner';
+import lazyWithReload from '../utils/lazyWithReload';
 import { useNavigationSections, normalizeUserRoles, canAccessLabModule } from '../hooks/useNavigationSections';
 import HomeGrid from './modules/HomeGrid';
-import SetupWizard from './setup/SetupWizard';
+
+// Route-level code splitting: the big module pages are only downloaded when
+// the user first opens them, instead of all being parsed up front in one
+// ~800 KB (gzipped) bundle on every login.
+const AuditLogsPage = lazyWithReload(() => import('./modules/AuditLogsPage'));
+const LabModule = lazyWithReload(() => import('./modules/LabModule'));
+const PharmacyModule = lazyWithReload(() => import('./modules/PharmacyModule'));
+const CanteenModule = lazyWithReload(() => import('./modules/CanteenModule'));
+const PhysiotherapyModule = lazyWithReload(() => import('./modules/PhysiotherapyModule'));
+const ArtModule = lazyWithReload(() => import('./modules/ArtModule'));
+const BillingHub = lazyWithReload(() => import('./modules/BillingHub'));
+const EHRModule = lazyWithReload(() => import('./modules/EHRModule'));
+const InpatientModule = lazyWithReload(() => import('./modules/InpatientModule'));
+const AdminModule = lazyWithReload(() => import('./modules/AdminModule'));
+const HospitalAdminModule = lazyWithReload(() => import('./modules/HospitalAdminModule'));
+const PrintSettingsPage = lazyWithReload(() => import('./modules/PrintSettingsPage'));
+const ConsultationPage = lazyWithReload(() => import('./modules/ConsultationPage'));
+const LicenseManagement = lazyWithReload(() => import('./modules/LicenseManagement'));
+const BackupManagement = lazyWithReload(() => import('./modules/BackupManagement'));
+const SoftwareUpdate = lazyWithReload(() => import('./modules/SoftwareUpdate'));
+const AvailabilityModule = lazyWithReload(() => import('./modules/AvailabilityModule'));
+const CatchUpBills = lazyWithReload(() => import('./modules/admin/CatchUpBills'));
+const SettlementsPage = lazyWithReload(() => import('./modules/admin/SettlementsPage'));
+const SetupWizard = lazyWithReload(() => import('./setup/SetupWizard'));
+
+const RouteFallback = () => (
+  <div className="flex items-center justify-center py-16">
+    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+  </div>
+);
 
 const HomeDashboard = ({ hasRole, enabledModules }) => {
   // Priority-based: show the most relevant dashboard for the user
@@ -175,7 +187,7 @@ const DashboardShell = () => {
   useEffect(() => {
     const fetchEnabledModules = async () => {
       try {
-        const response = await axios.get('/api/system/enabled-modules');
+        const response = await getEnabledModules();
         const moduleMap = {};
         response.data.forEach(module => {
           moduleMap[module.module_name] = module.is_enabled;
@@ -405,6 +417,7 @@ const DashboardShell = () => {
               : 'overflow-y-auto'
           } ${(location.pathname.startsWith('/dashboard/inpatient') || location.pathname === '/dashboard/home' || location.pathname.includes('/pharmacy/sales-counter')) ? '' : 'p-4 lg:p-6'}`}>
             <div className={location.pathname.includes('/pharmacy/sales-counter') ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : undefined}>
+            <Suspense fallback={<RouteFallback />}>
             <Routes>
               <Route
                 path="/"
@@ -487,6 +500,7 @@ const DashboardShell = () => {
                 <SupportContactPage contact={licenseStatus?.support_contact} />
               } />
             </Routes>
+            </Suspense>
             </div>
           </main>
 

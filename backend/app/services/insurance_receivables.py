@@ -269,6 +269,13 @@ def build_list(
         query = query.filter(Bill.bill_date >= datetime.combine(d_from, datetime.min.time()))
     if d_to:
         query = query.filter(Bill.bill_date <= datetime.combine(d_to, datetime.max.time()))
+    # Same status rule as the loop below, applied in SQL so receipts /
+    # approvals are only loaded for rows that can appear in the answer.
+    _want = (status or "open").strip().lower()
+    if _want == "open":
+        query = query.filter(InsuranceReceivable.status.in_(tuple(OPEN_STATUSES)))
+    elif _want not in ("all", ""):
+        query = query.filter(InsuranceReceivable.status == _want)
     found = query.order_by(Bill.bill_date.asc(), InsuranceReceivable.id.asc()).all()
 
     rec_ids = [rec.id for rec, *_rest in found]

@@ -12,7 +12,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func as sa_func
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from config.database import get_db
 from app.models.user import User
@@ -539,7 +539,9 @@ async def list_orders(
     q = (
         db.query(CanteenOrder)
         .options(
-            joinedload(CanteenOrder.items),
+            # selectinload for the collection: joinedload + LIMIT forces a
+            # wrapped subquery and multiplies rows per order line.
+            selectinload(CanteenOrder.items),
             joinedload(CanteenOrder.admission).joinedload(Admission.room),
         )
         .filter(CanteenOrder.hospital_id == hospital.id)
@@ -863,7 +865,7 @@ async def list_sales(
     hospital = _get_hospital(db)
     q = (
         db.query(CanteenSale)
-        .options(joinedload(CanteenSale.items))
+        .options(selectinload(CanteenSale.items))
         .filter(CanteenSale.hospital_id == hospital.id)
     )
     if status_filter:

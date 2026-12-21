@@ -21,13 +21,13 @@ from datetime import date, datetime, time
 from typing import Callable, Iterable, Optional
 
 from sqlalchemy import and_, func as sql_func, or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, contains_eager, joinedload
 
 from app.models.audit import AuditLog
 from app.models.billing import Bill, BillItem, Payment, ServicePayment
 from app.models.canteen import CanteenSale
 from app.models.inpatient import Admission, AdmissionDeposit, AdmissionPackage, SurgeryPackage
-from app.models.lab import PatientLabOrder
+from app.models.lab import LabTest, PatientLabOrder
 from app.models.outpatient import Appointment
 from app.models.patient import Patient
 from app.models.pharmacy import PharmacySale, PharmacySaleReturn
@@ -39,6 +39,7 @@ from app.services.collection_by_method import (
     _linked_reference_ids,
     _method_for_payment,
     _receipt_day_filter,
+    day_range,
     normalize_method,
     sources_for,
 )
@@ -84,7 +85,8 @@ def _r(value) -> float:
 
 
 def _in_range(column, d_from: date, d_to: date):
-    return and_(sql_func.date(column) >= d_from, sql_func.date(column) <= d_to)
+    # Index-friendly equivalent of date(column) BETWEEN d_from AND d_to.
+    return day_range(column, d_from, d_to)
 
 
 def _as_date(value) -> Optional[date]:
@@ -551,6 +553,16 @@ def _pharmacy_return_refunds(db: Session, hospital_id: int, d_from: date, d_to: 
         PharmacySaleReturn.status == "confirmed",
         PharmacySaleReturn.settlement_method.in_(("cash", "upi", "card")),
         PharmacySaleReturn.settlement_amount > 0,
+        # Same day as ``settled_at or confirmed_at or return_date`` below;
+        # the Python check stays as the authoritative filter.
+        _in_range(
+            sql_func.coalesce(
+                PharmacySaleReturn.settled_at,
+                PharmacySaleReturn.confirmed_at,
+                PharmacySaleReturn.return_date,
+            ),
+            d_from, d_to,
+        ),
     ).all()
     out = []
     for r in rows:
@@ -728,9 +740,20 @@ def refund_register(
         sp.PHARMACY_SALE: (PharmacySale, "pharmacy"),
         sp.CANTEEN_SALE: (CanteenSale, "canteen"),
     }
-    for pay in sq.all():
+    sp_rows = sq.all()
+    # One query per source table instead of one per refund row.
+    src_objs: dict = {}
+    for st, (model, _m) in src_models.items():
+        ids = {p.source_id for p in sp_rows if p.source_type == st}
+        if not ids:
+            continue
+        mq = db.query(model).filter(model.id.in_(ids))
+        if model in (Appointment, PatientLabOrder):
+            mq = mq.options(joinedload(model.patient))
+        src_objs[st] = {o.id: o for o in mq.all()}
+    for pay in sp_rows:
         model, m = src_models.get(pay.source_type, (None, pay.source_type))
-        obj = db.query(model).filter(model.id == pay.source_id).first() if model else None
+        obj = src_objs.get(pay.source_type, {}).get(pay.source_id) if model else None
         number, pid, pname = None, None, ""
         if obj is not None:
             if model is Appointment:
@@ -774,6 +797,7 @@ def refund_register(
     dq = (
         db.query(AdmissionDeposit, Admission)
         .join(Admission, AdmissionDeposit.admission_id == Admission.id)
+        .options(joinedload(Admission.patient))
         .filter(
             AdmissionDeposit.hospital_id == hospital_id,
             AdmissionDeposit.deposit_type == "refund",
@@ -936,7 +960,9 @@ def discount_register(
             )
 
     if mod in (None, "opd"):
-        aq = db.query(Appointment).join(Patient, Appointment.patient_id == Patient.id).filter(
+        aq = db.query(Appointment).join(Patient, Appointment.patient_id == Patient.id).options(
+            contains_eager(Appointment.patient),
+        ).filter(
             Patient.hospital_id == hospital_id,
             Appointment.discount_amount > 0,
             _in_range(Appointment.appointment_date, d_from, d_to),
@@ -955,7 +981,9 @@ def discount_register(
             )
 
     if mod in (None, "lab"):
-        lq = db.query(PatientLabOrder).join(Patient, PatientLabOrder.patient_id == Patient.id).filter(
+        lq = db.query(PatientLabOrder).join(Patient, PatientLabOrder.patient_id == Patient.id).options(
+            contains_eager(PatientLabOrder.patient),
+        ).filter(
             Patient.hospital_id == hospital_id,
             PatientLabOrder.discount_amount > 0,
             PatientLabOrder.inpatient_bill_id.is_(None),
@@ -1102,7 +1130,9 @@ def bill_change_register(
         rows.append(kw)
 
     # OPD consultation bills cancelled on the appointment row.
-    for a in db.query(Appointment).join(Patient, Appointment.patient_id == Patient.id).filter(
+    for a in db.query(Appointment).join(Patient, Appointment.patient_id == Patient.id).options(
+        contains_eager(Appointment.patient),
+    ).filter(
         Patient.hospital_id == hospital_id,
         Appointment.bill_cancelled_at.isnot(None),
         _in_range(Appointment.bill_cancelled_at, d_from, d_to),
@@ -1114,7 +1144,9 @@ def bill_change_register(
 
     # Lab bills cancelled (one row per bill group).
     lab_groups: dict = {}
-    for o in db.query(PatientLabOrder).join(Patient, PatientLabOrder.patient_id == Patient.id).filter(
+    for o in db.query(PatientLabOrder).join(Patient, PatientLabOrder.patient_id == Patient.id).options(
+        contains_eager(PatientLabOrder.patient),
+    ).filter(
         Patient.hospital_id == hospital_id,
         PatientLabOrder.bill_cancelled_at.isnot(None),
         _in_range(PatientLabOrder.bill_cancelled_at, d_from, d_to),
@@ -1154,9 +1186,13 @@ def bill_change_register(
 
     # Bill-table cancellations: the Bill row has no cancelled_by/at columns,
     # so who/when/why come from the audit log.
+    # Only bills dated in the period can be listed by the no-audit fallback
+    # below, so the bill_date filter is pushed into SQL (was: every
+    # cancelled bill ever, filtered in Python).
     cancelled_bills = {
         b.id: b for b in db.query(Bill).options(joinedload(Bill.patient)).filter(
             Bill.hospital_id == hospital_id, Bill.status == "cancelled",
+            _in_range(Bill.bill_date, d_from, d_to),
         ).all()
     }
     seen_cancel = set()
@@ -1253,17 +1289,23 @@ def bill_change_register(
 
     # Cancelled bills without an audit row (older data): when/who unknown,
     # listed by bill date so they are not lost.
+    pending = []
     for b in cancelled_bills.values():
         if b.id in seen_cancel:
             continue
         bd = _as_date(b.bill_date)
         if not bd or bd < d_from or bd > d_to:
             continue
-        has_any = _hospital_audit(db, hospital_id, ("cancel_bill", "cancel_admission_bill")).filter(
-            AuditLog.resource_id == str(b.id),
-            AuditLog.resource_type.in_((b.bill_type, "Bill")),
-        ).first()
-        if has_any is not None:
+        pending.append(b)
+    # One audit lookup for all candidates instead of one per bill.
+    cancel_audit_keys = set()
+    if pending:
+        for rid, rtype in _hospital_audit(db, hospital_id, ("cancel_bill", "cancel_admission_bill")).filter(
+            AuditLog.resource_id.in_([str(b.id) for b in pending]),
+        ).with_entities(AuditLog.resource_id, AuditLog.resource_type).all():
+            cancel_audit_keys.add((rid, rtype))
+    for b in pending:
+        if any((str(b.id), t) in cancel_audit_keys for t in (b.bill_type, "Bill")):
             continue  # cancelled outside the selected period
         push(event="cancelled", at=None, module=module_for_bill_type(b.bill_type), number=b.bill_number,
              patient_id=b.patient_id, patient_name=_patient_name(b.patient), amount=b.total_amount,
@@ -1429,7 +1471,9 @@ def revenue_by_service(
             add(it.item_name, _humanize(it.item_type), m, dept, it.quantity or 1, gross, share, doc)
 
     # Lab (outpatient, not yet on an admission bill) — same rule as Sales.
-    lab_orders = db.query(PatientLabOrder).options(joinedload(PatientLabOrder.test)).join(
+    lab_orders = db.query(PatientLabOrder).options(
+        joinedload(PatientLabOrder.test).joinedload(LabTest.category),
+    ).join(
         Patient, PatientLabOrder.patient_id == Patient.id,
     ).filter(
         Patient.hospital_id == hospital_id,

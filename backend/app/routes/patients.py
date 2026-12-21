@@ -250,13 +250,15 @@ async def get_patients(
     
     patient_service = PatientService(db)
     
-    if search:
-        patients = patient_service.search_patients(search, current_user.hospital_id)
-    else:
-        # For now, return all patients (in production, implement pagination)
-        patients = patient_service.search_patients("", current_user.hospital_id)
-    
-    # Apply pagination
+    if skip >= 0 and limit >= 0:
+        # Pagination pushed into SQL (OFFSET/LIMIT) instead of loading the
+        # whole patient table and slicing in Python.
+        return patient_service.search_patients(
+            search or "", current_user.hospital_id, skip=skip, limit=limit
+        )
+
+    # Negative skip/limit: keep the legacy Python slice semantics.
+    patients = patient_service.search_patients(search or "", current_user.hospital_id)
     return patients[skip:skip + limit]
 
 @router.post("/search", response_model=PatientSearchResults)
@@ -512,6 +514,9 @@ async def get_patient_vitals(
         query = query.filter(Consultation.appointment_id == appointment_id)
     vitals_consultations = query.order_by(Consultation.created_at.desc()).all()
     
+    # Each recorder (and their role) is looked up once, not once per vitals row.
+    recorder_cache = {}
+
     vitals_list = []
     for consultation in vitals_consultations:
         try:
@@ -520,7 +525,11 @@ async def get_patient_vitals(
             vital_signs_dict = {}
         
         # Get recorder info
-        recorder = db.query(User).filter(User.id == consultation.doctor_id).first()
+        if consultation.doctor_id not in recorder_cache:
+            recorder_cache[consultation.doctor_id] = db.query(User).filter(
+                User.id == consultation.doctor_id
+            ).first()
+        recorder = recorder_cache[consultation.doctor_id]
         recorder_name = f"{recorder.first_name} {recorder.last_name}" if recorder else "Unknown"
         
         vitals_list.append(VitalsResponse(

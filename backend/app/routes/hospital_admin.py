@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import func as sql_func, cast, Date
 from pydantic import BaseModel, Field
 from typing import List, Optional
@@ -1666,18 +1666,20 @@ def _get_dashboard_data(current_user, db):
 
     new_patients_today = db.query(sql_func.count(Patient.id)).filter(
         Patient.hospital_id == hospital_id,
-        cast(Patient.created_at, Date) == today
+        sql_func.date(Patient.created_at) == today
     ).scalar() or 0
 
     new_patients_this_month = db.query(sql_func.count(Patient.id)).filter(
         Patient.hospital_id == hospital_id,
-        cast(Patient.created_at, Date) >= month_start
+        sql_func.date(Patient.created_at) >= month_start
     ).scalar() or 0
 
     # --- Appointment Stats ---
-    today_appointments = db.query(Appointment).filter(
+    today_appointments = db.query(Appointment).options(
+        joinedload(Appointment.doctor)
+    ).filter(
         Appointment.doctor.has(hospital_id=hospital_id),
-        cast(Appointment.appointment_date, Date) == today
+        sql_func.date(Appointment.appointment_date) == today
     ).all()
 
     total_today = len(today_appointments)
@@ -1694,7 +1696,7 @@ def _get_dashboard_data(current_user, db):
     # Monthly revenue
     month_appointments = db.query(Appointment).filter(
         Appointment.doctor.has(hospital_id=hospital_id),
-        cast(Appointment.appointment_date, Date) >= month_start,
+        sql_func.date(Appointment.appointment_date) >= month_start,
         Appointment.payment_status.in_(('paid', 'partial'))
     ).all()
     revenue_this_month = sum(_svc_pay.effective_paid(_svc_pay.APPOINTMENT, a) for a in month_appointments)
@@ -1714,7 +1716,7 @@ def _get_dashboard_data(current_user, db):
     # --- Lab Stats ---
     lab_orders_today = db.query(sql_func.count(PatientLabOrder.id)).filter(
         PatientLabOrder.patient.has(hospital_id=hospital_id),
-        cast(PatientLabOrder.order_date, Date) == today
+        sql_func.date(PatientLabOrder.order_date) == today
     ).scalar() or 0
 
     lab_pending = db.query(sql_func.count(PatientLabOrder.id)).filter(
@@ -1725,13 +1727,13 @@ def _get_dashboard_data(current_user, db):
     lab_completed_today = db.query(sql_func.count(PatientLabOrder.id)).filter(
         PatientLabOrder.patient.has(hospital_id=hospital_id),
         PatientLabOrder.status == "completed",
-        cast(PatientLabOrder.completion_date, Date) == today
+        sql_func.date(PatientLabOrder.completion_date) == today
     ).scalar() or 0
 
     _lab_month = db.query(PatientLabOrder).filter(
         PatientLabOrder.patient.has(hospital_id=hospital_id),
         PatientLabOrder.payment_status.in_(("paid", "partial")),
-        cast(PatientLabOrder.payment_date, Date) >= month_start
+        sql_func.date(PatientLabOrder.payment_date) >= month_start
     ).all()
     lab_revenue_month = round(sum(_svc_pay.effective_paid(_svc_pay.LAB_ORDER, o) for o in _lab_month), 2)
     lab_revenue_today = round(sum(
@@ -1744,7 +1746,7 @@ def _get_dashboard_data(current_user, db):
         User, Consultation.doctor_id == User.id
     ).filter(
         User.hospital_id == hospital_id,
-        cast(Consultation.consultation_date, Date) == today
+        sql_func.date(Consultation.consultation_date) == today
     ).scalar() or 0
 
     # --- Staff Stats ---
@@ -1760,6 +1762,8 @@ def _get_dashboard_data(current_user, db):
     recent_appointments = db.query(Appointment).filter(
         Appointment.doctor.has(hospital_id=hospital_id),
         Appointment.status == "completed",
+    ).options(
+        joinedload(Appointment.patient), joinedload(Appointment.doctor)
     ).order_by(Appointment.updated_at.desc()).limit(5).all()
 
     recent_activity = []
@@ -1774,7 +1778,9 @@ def _get_dashboard_data(current_user, db):
         })
 
     # --- Pending lab orders (last 5) ---
-    pending_labs = db.query(PatientLabOrder).filter(
+    pending_labs = db.query(PatientLabOrder).options(
+        joinedload(PatientLabOrder.patient), joinedload(PatientLabOrder.test)
+    ).filter(
         PatientLabOrder.patient.has(hospital_id=hospital_id),
         PatientLabOrder.status.in_(["ordered", "collected", "processing"])
     ).order_by(PatientLabOrder.order_date.desc()).limit(5).all()
@@ -1791,13 +1797,20 @@ def _get_dashboard_data(current_user, db):
         })
 
     # --- Weekly trend (appointments per day for last 7 days) ---
+    # One grouped query for the 7 days instead of one COUNT per day.
+    trend_start = today - timedelta(days=6)
+    _day = sql_func.date(Appointment.appointment_date)
+    trend_counts = {
+        str(day): n for day, n in db.query(_day, sql_func.count(Appointment.id)).filter(
+            Appointment.doctor.has(hospital_id=hospital_id),
+            _day >= trend_start,
+            _day <= today,
+        ).group_by(_day).all()
+    }
     weekly_trend = []
     for i in range(6, -1, -1):
         d = today - timedelta(days=i)
-        count = db.query(sql_func.count(Appointment.id)).filter(
-            Appointment.doctor.has(hospital_id=hospital_id),
-            cast(Appointment.appointment_date, Date) == d
-        ).scalar() or 0
+        count = trend_counts.get(d.isoformat(), 0)
         weekly_trend.append({"date": d.isoformat(), "day": d.strftime("%a"), "count": count})
 
     return {
@@ -2308,6 +2321,40 @@ async def get_all_bills(
 
     bills = []
 
+    # Request-local lookup caches. Rows are bulk-loaded per section with one
+    # IN query instead of one query per bill row (N+1).
+    _row_cache: dict = {User: {}, Patient: {}, LabTest: {}, LabTestPackage: {}, Admission: {}}
+
+    def _prefetch(model, ids):
+        cache = _row_cache[model]
+        missing = list({i for i in ids if i and i not in cache})
+        for i in range(0, len(missing), 500):
+            chunk = missing[i:i + 500]
+            for row in db.query(model).filter(model.id.in_(chunk)).all():
+                cache[row.id] = row
+            for mid in chunk:
+                cache.setdefault(mid, None)
+
+    def _get(model, row_id):
+        if not row_id:
+            return None
+        if row_id not in _row_cache[model]:
+            _prefetch(model, [row_id])
+        return _row_cache[model][row_id]
+
+    def _items_by_bill(bill_ids) -> dict:
+        out: dict = {}
+        ids = list({b for b in bill_ids if b})
+        for i in range(0, len(ids), 500):
+            for it in (
+                db.query(BillItem)
+                .filter(BillItem.bill_id.in_(ids[i:i + 500]))
+                .order_by(BillItem.id)
+                .all()
+            ):
+                out.setdefault(it.bill_id, []).append(it)
+        return out
+
     # --- Appointment bills ---
     # Sources rolled into a consolidated bill stay on the appointment row with
     # payment_status='consolidated'; hide them so the CB-* row is the only
@@ -2333,19 +2380,27 @@ async def get_all_bills(
     if referred_by:
         apt_query = apt_query.filter(Appointment.referred_by.ilike(f"%{referred_by}%"))
 
-    for apt in apt_query.order_by(Appointment.created_at.desc()).all():
-        # Catch-up consultations also create a Bill (CU-CONS-*); show that ledger
-        # row instead so Service Date drives the dashboard date.
-        cu_bill = db.query(Bill).filter(
-            Bill.bill_type == "consultation",
-            Bill.reference_id == apt.id,
-            Bill.bill_number.like("CU-%"),
-        ).first()
-        if cu_bill:
+    apt_rows = apt_query.options(joinedload(Appointment.patient)).order_by(Appointment.created_at.desc()).all()
+    # Catch-up consultations also create a Bill (CU-CONS-*); show that ledger
+    # row instead so Service Date drives the dashboard date. One query for all
+    # appointments instead of one per row.
+    apt_ids = [a.id for a in apt_rows]
+    cu_apt_ids = set()
+    for i in range(0, len(apt_ids), 500):
+        cu_apt_ids.update(
+            r[0] for r in db.query(Bill.reference_id).filter(
+                Bill.bill_type == "consultation",
+                Bill.reference_id.in_(apt_ids[i:i + 500]),
+                Bill.bill_number.like("CU-%"),
+            ).all()
+        )
+    _prefetch(User, [a.doctor_id for a in apt_rows] + [getattr(a, 'bill_cancelled_by', None) for a in apt_rows])
+    for apt in apt_rows:
+        if apt.id in cu_apt_ids:
             continue
         p = apt.patient
-        doctor = db.query(User).filter(User.id == apt.doctor_id).first() if apt.doctor_id else None
-        cancelled_by_user = db.query(User).filter(User.id == apt.bill_cancelled_by).first() if getattr(apt, 'bill_cancelled_by', None) else None
+        doctor = _get(User, apt.doctor_id) if apt.doctor_id else None
+        cancelled_by_user = _get(User, apt.bill_cancelled_by) if getattr(apt, 'bill_cancelled_by', None) else None
         bills.append({
             "id": f"APT-{apt.id}",
             "bill_id": apt.id,
@@ -2405,6 +2460,10 @@ async def get_all_bills(
     # ONE row. Orders with no group (legacy rows from before the grouping
     # columns existed) keep the historical one-row-per-test behavior.
     lab_orders_all = lab_query.order_by(PatientLabOrder.order_date.desc()).all()
+    _prefetch(Patient, [o.patient_id for o in lab_orders_all])
+    _prefetch(User, [o.doctor_id for o in lab_orders_all] + [getattr(o, 'bill_cancelled_by', None) for o in lab_orders_all])
+    _prefetch(LabTest, [o.test_id for o in lab_orders_all])
+    _prefetch(LabTestPackage, [o.package_id for o in lab_orders_all])
     grouped: dict = {}
     ungrouped: list = []
     for lo in lab_orders_all:
@@ -2416,21 +2475,21 @@ async def get_all_bills(
 
     def _row_for_group(group_orders):
         first = group_orders[0]
-        p = db.query(Patient).filter(Patient.id == first.patient_id).first()
-        lab_doctor = db.query(User).filter(User.id == first.doctor_id).first() if first.doctor_id else None
-        lab_cancelled_by = db.query(User).filter(User.id == first.bill_cancelled_by).first() if getattr(first, 'bill_cancelled_by', None) else None
+        p = _get(Patient, first.patient_id)
+        lab_doctor = _get(User, first.doctor_id) if first.doctor_id else None
+        lab_cancelled_by = _get(User, first.bill_cancelled_by) if getattr(first, 'bill_cancelled_by', None) else None
         # Description: package name if all orders share the same package,
         # otherwise a comma-joined list of test names (truncated).
         pkg_ids = {o.package_id for o in group_orders if o.package_id}
         items_text = ""
         if len(pkg_ids) == 1 and None not in pkg_ids:
-            pkg_obj = db.query(LabTestPackage).filter(LabTestPackage.id == first.package_id).first()
+            pkg_obj = _get(LabTestPackage, first.package_id)
             if pkg_obj:
                 items_text = f"{pkg_obj.name} (Package, {len(group_orders)} test{'s' if len(group_orders) > 1 else ''})"
         if not items_text:
             test_names = []
             for o in group_orders[:3]:
-                t = db.query(LabTest).filter(LabTest.id == o.test_id).first()
+                t = _get(LabTest, o.test_id)
                 if t:
                     test_names.append(t.name)
             items_text = ", ".join(test_names)
@@ -2497,10 +2556,10 @@ async def get_all_bills(
     for lo in ungrouped:
         if payment_status and (lo.payment_status or "pending") != payment_status:
             continue
-        p = db.query(Patient).filter(Patient.id == lo.patient_id).first()
-        test = db.query(LabTest).filter(LabTest.id == lo.test_id).first()
-        lab_doctor = db.query(User).filter(User.id == lo.doctor_id).first() if lo.doctor_id else None
-        lab_cancelled_by = db.query(User).filter(User.id == lo.bill_cancelled_by).first() if getattr(lo, 'bill_cancelled_by', None) else None
+        p = _get(Patient, lo.patient_id)
+        test = _get(LabTest, lo.test_id)
+        lab_doctor = _get(User, lo.doctor_id) if lo.doctor_id else None
+        lab_cancelled_by = _get(User, lo.bill_cancelled_by) if getattr(lo, 'bill_cancelled_by', None) else None
         source = "Package" if lo.package_id else "Appointment" if lo.appointment_id else "Direct"
         bills.append({
             "id": f"LAB-{lo.id}",
@@ -2556,7 +2615,10 @@ async def get_all_bills(
             else:
                 pharmacy_query = pharmacy_query.filter(False)
 
-        for sale in pharmacy_query.order_by(PharmacySale.sale_date.desc()).all():
+        from app.models.pharmacy import PharmacySaleItem
+        for sale in pharmacy_query.options(
+            selectinload(PharmacySale.items).joinedload(PharmacySaleItem.medicine)
+        ).order_by(PharmacySale.sale_date.desc()).all():
             medicine_names = [
                 item.medicine.name
                 for item in sale.items[:3]
@@ -2615,7 +2677,9 @@ async def get_all_bills(
             canteen_query = canteen_query.filter(
                 (CanteenSale.customer_name.ilike(q)) | (CanteenSale.customer_phone.ilike(q))
             )
-        for sale in canteen_query.order_by(CanteenSale.sale_date.desc()).all():
+        for sale in canteen_query.options(
+            selectinload(CanteenSale.items)
+        ).order_by(CanteenSale.sale_date.desc()).all():
             if sale.id in linked_canteen:
                 continue
             can_status = _svc_pay.payment_state(_svc_pay.CANTEEN_SALE, sale)
@@ -2684,7 +2748,7 @@ async def get_all_bills(
 
         # Group bills by admission_id.
         adm_bills_by_adm: dict = {}
-        for b in adm_bill_q.all():
+        for b in adm_bill_q.options(selectinload(Bill.payments), selectinload(Bill.splits)).all():
             adm_bills_by_adm.setdefault(b.reference_id, []).append(b)
 
         # Union of admission IDs from bills and from deposits.
@@ -2692,16 +2756,31 @@ async def get_all_bills(
         adm_ids_from_deps = {row[0] for row in dep_adm_ids_q.all()}
         all_adm_ids = adm_ids_from_bills | adm_ids_from_deps
 
+        # Bulk-load admissions, patients, doctors, representative-bill items
+        # and deposits once instead of per admission.
+        _prefetch(Admission, all_adm_ids)
+        _adms = [a for a in (_row_cache[Admission].get(i) for i in all_adm_ids if i is not None) if a]
+        _prefetch(Patient, [a.patient_id for a in _adms])
+        _prefetch(User, [a.admitting_doctor_id for a in _adms])
+        _adm_items = _items_by_bill(b.id for bl in adm_bills_by_adm.values() for b in bl)
+        _deps_by_adm: dict = {}
+        _dep_ids = [i for i in all_adm_ids if i is not None]
+        for i in range(0, len(_dep_ids), 500):
+            for d in db.query(AdmissionDeposit).filter(
+                AdmissionDeposit.admission_id.in_(_dep_ids[i:i + 500]),
+            ).order_by(AdmissionDeposit.received_at, AdmissionDeposit.id).all():
+                _deps_by_adm.setdefault(d.admission_id, []).append(d)
+
         for adm_id in all_adm_ids:
             if adm_id is None:
                 continue
-            admission = db.query(Admission).filter(Admission.id == adm_id).first()
+            admission = _get(Admission, adm_id)
             if not admission:
                 continue
-            p = db.query(Patient).filter(Patient.id == admission.patient_id).first()
+            p = _get(Patient, admission.patient_id)
             admitting_doc = None
             if admission.admitting_doctor_id:
-                admitting_doc = db.query(User).filter(User.id == admission.admitting_doctor_id).first()
+                admitting_doc = _get(User, admission.admitting_doctor_id)
 
             adm_bill_list = adm_bills_by_adm.get(adm_id, [])
             active_bills = [b for b in adm_bill_list if b.status != "cancelled"]
@@ -2721,7 +2800,7 @@ async def get_all_bills(
 
             # Build items description from the representative bill's items.
             if rep_bill:
-                items_list = db.query(BillItem).filter(BillItem.bill_id == rep_bill.id).all()
+                items_list = _adm_items.get(rep_bill.id, [])
                 items_text = ", ".join(it.item_name for it in items_list[:3])
                 if len(items_list) > 3:
                     items_text += f" +{len(items_list) - 3} more"
@@ -2731,9 +2810,7 @@ async def get_all_bills(
                 items_text = "Admission charges"
 
             # Deposits and refunds for this admission.
-            dep_rows = db.query(AdmissionDeposit).filter(
-                AdmissionDeposit.admission_id == adm_id,
-            ).order_by(AdmissionDeposit.received_at).all()
+            dep_rows = _deps_by_adm.get(adm_id, [])
             net_deposits = sum(
                 float(d.amount or 0) if d.deposit_type != "refund" else -abs(float(d.amount or 0))
                 for d in dep_rows
@@ -2839,9 +2916,12 @@ async def get_all_bills(
             proc_query = proc_query.filter(
                 (Patient.first_name.ilike(q)) | (Patient.last_name.ilike(q)) | (Patient.primary_phone.ilike(q))
             )
-        for b in proc_query.order_by(Bill.bill_date.desc()).all():
-            p = db.query(Patient).filter(Patient.id == b.patient_id).first()
-            items_list = db.query(BillItem).filter(BillItem.bill_id == b.id).all()
+        _sec_bills = proc_query.options(selectinload(Bill.payments)).order_by(Bill.bill_date.desc()).all()
+        _prefetch(Patient, [b.patient_id for b in _sec_bills])
+        _sec_items = _items_by_bill(b.id for b in _sec_bills)
+        for b in _sec_bills:
+            p = _get(Patient, b.patient_id)
+            items_list = _sec_items.get(b.id, [])
             items_text = ", ".join(it.item_name for it in items_list[:3])
             if len(items_list) > 3:
                 items_text += f" +{len(items_list) - 3} more"
@@ -2888,9 +2968,12 @@ async def get_all_bills(
             physio_query = physio_query.filter(
                 (Patient.first_name.ilike(q)) | (Patient.last_name.ilike(q)) | (Patient.primary_phone.ilike(q))
             )
-        for b in physio_query.order_by(Bill.bill_date.desc()).all():
-            p = db.query(Patient).filter(Patient.id == b.patient_id).first()
-            items_list = db.query(BillItem).filter(BillItem.bill_id == b.id).all()
+        _sec_bills = physio_query.options(selectinload(Bill.payments)).order_by(Bill.bill_date.desc()).all()
+        _prefetch(Patient, [b.patient_id for b in _sec_bills])
+        _sec_items = _items_by_bill(b.id for b in _sec_bills)
+        for b in _sec_bills:
+            p = _get(Patient, b.patient_id)
+            items_list = _sec_items.get(b.id, [])
             items_text = ", ".join(it.item_name for it in items_list[:3])
             if len(items_list) > 3:
                 items_text += f" +{len(items_list) - 3} more"
@@ -2937,9 +3020,12 @@ async def get_all_bills(
             cons_query = cons_query.filter(
                 (Patient.first_name.ilike(q)) | (Patient.last_name.ilike(q)) | (Patient.primary_phone.ilike(q))
             )
-        for b in cons_query.order_by(Bill.bill_date.desc()).all():
-            p = db.query(Patient).filter(Patient.id == b.patient_id).first()
-            items_list = db.query(BillItem).filter(BillItem.bill_id == b.id).all()
+        _sec_bills = cons_query.options(selectinload(Bill.payments)).order_by(Bill.bill_date.desc()).all()
+        _prefetch(Patient, [b.patient_id for b in _sec_bills])
+        _sec_items = _items_by_bill(b.id for b in _sec_bills)
+        for b in _sec_bills:
+            p = _get(Patient, b.patient_id)
+            items_list = _sec_items.get(b.id, [])
             items_text = ", ".join(it.item_name for it in items_list[:3])
             if len(items_list) > 3:
                 items_text += f" +{len(items_list) - 3} more"
@@ -3006,11 +3092,15 @@ async def get_all_bills(
                 )
                 ledger_q = ledger_q.filter(Bill.status == mapped)
 
-            for b in ledger_q.order_by(Bill.bill_date.desc()).all():
-                if b.bill_type == "consultation" and not (b.bill_number or "").startswith("CU-"):
-                    continue
-                p = db.query(Patient).filter(Patient.id == b.patient_id).first()
-                items_list = db.query(BillItem).filter(BillItem.bill_id == b.id).all()
+            _ledger_bills = [
+                b for b in ledger_q.options(selectinload(Bill.payments)).order_by(Bill.bill_date.desc()).all()
+                if not (b.bill_type == "consultation" and not (b.bill_number or "").startswith("CU-"))
+            ]
+            _prefetch(Patient, [b.patient_id for b in _ledger_bills])
+            _ledger_items = _items_by_bill(b.id for b in _ledger_bills)
+            for b in _ledger_bills:
+                p = _get(Patient, b.patient_id)
+                items_list = _ledger_items.get(b.id, [])
                 items_text = ", ".join(it.item_name for it in items_list[:3])
                 if len(items_list) > 3:
                     items_text += f" +{len(items_list) - 3} more"

@@ -61,7 +61,7 @@ class EHRService:
         self.db.refresh(consultation)
         return consultation
     
-    def get_consultations(self, patient_id: Optional[int] = None, doctor_id: Optional[int] = None, status: Optional[str] = None) -> List[Consultation]:
+    def get_consultations(self, patient_id: Optional[int] = None, doctor_id: Optional[int] = None, status: Optional[str] = None, limit: Optional[int] = None) -> List[Consultation]:
         query = self.db.query(Consultation)
         
         if patient_id:
@@ -73,7 +73,10 @@ class EHRService:
         if status:
             query = query.filter(Consultation.status == status)
         
-        return query.order_by(Consultation.consultation_date.desc()).all()
+        query = query.order_by(Consultation.consultation_date.desc())
+        if limit is not None:
+            query = query.limit(limit)
+        return query.all()
     
     def get_consultation_by_id(self, consultation_id: int) -> Optional[Consultation]:
         return self.db.query(Consultation).filter(Consultation.id == consultation_id).first()
@@ -247,7 +250,7 @@ class EHRService:
             return {}
         
         # Get recent consultations
-        recent_consultations = self.get_consultations(patient_id=patient_id)[:5]
+        recent_consultations = self.get_consultations(patient_id=patient_id, limit=5)
         
         # Get active diagnoses
         active_diagnoses = self.get_patient_diagnoses(patient_id, status="active")

@@ -10,10 +10,11 @@ from collections import defaultdict
 from datetime import date
 from typing import Optional
 
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import func as sql_func
 
 from app.models.billing import Bill
+from app.services.collection_by_method import day_range
 from app.models.hospital import Hospital
 from app.models.pharmacy import (
     PharmacySale, PharmacySaleItem, PharmacyHSN, Medicine,
@@ -323,8 +324,7 @@ def _iter_sale_lines(db: Session, hospital_id: int, d_from: date, d_to: date):
     ).filter(
         PharmacySale.hospital_id == hospital_id,
         PharmacySale.status == "completed",
-        sql_func.date(PharmacySale.sale_date) >= d_from,
-        sql_func.date(PharmacySale.sale_date) <= d_to,
+        day_range(PharmacySale.sale_date, d_from, d_to),
     )
     for it, sale, med, hsn in q.all():
         taxable, sgst, cgst, igst, sa, ca, ia, code = reports._sale_line_tax(it, hsn)
@@ -415,11 +415,10 @@ def _iter_bill_lines(db: Session, hospital_id: int, d_from: date, d_to: date, se
     """
     bills = (
         db.query(Bill)
-        .options(joinedload(Bill.items), joinedload(Bill.patient))
+        .options(selectinload(Bill.items), joinedload(Bill.patient))
         .filter(
             Bill.hospital_id == hospital_id,
-            sql_func.date(Bill.bill_date) >= d_from,
-            sql_func.date(Bill.bill_date) <= d_to,
+            day_range(Bill.bill_date, d_from, d_to),
         )
         .all()
     )
@@ -849,12 +848,11 @@ def gstr1_return(db: Session, hospital: Optional[Hospital], d_from: date, d_to: 
             })
 
     # Hospital credit notes (healthcare — usually exempt; follow parent module)
-    notes = db.query(Bill).options(joinedload(Bill.patient), joinedload(Bill.items)).filter(
+    notes = db.query(Bill).options(joinedload(Bill.patient), selectinload(Bill.items)).filter(
         Bill.hospital_id == hid,
         Bill.bill_type == "credit_note",
         Bill.status != "cancelled",
-        sql_func.date(Bill.bill_date) >= d_from,
-        sql_func.date(Bill.bill_date) <= d_to,
+        day_range(Bill.bill_date, d_from, d_to),
     ).all()
     include_hospital_cdn = scope_includes_hospital_credit_notes(selected)
     parent_ids = [b.parent_bill_id for b in notes if b.parent_bill_id]
@@ -981,8 +979,7 @@ def gstr1_return(db: Session, hospital: Optional[Hospital], d_from: date, d_to: 
     if scope_includes_pharmacy_docs(selected):
         sales_all = db.query(PharmacySale).filter(
             PharmacySale.hospital_id == hid,
-            sql_func.date(PharmacySale.sale_date) >= d_from,
-            sql_func.date(PharmacySale.sale_date) <= d_to,
+            day_range(PharmacySale.sale_date, d_from, d_to),
         ).all()
         for s in sales_all:
             if not module_included(selected, pharmacy_sale_module(s)):

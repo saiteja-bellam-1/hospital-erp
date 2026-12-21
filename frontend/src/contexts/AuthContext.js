@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import axios from 'axios';
+import { invalidateAllCachedGets } from '../utils/cachedGet';
 
 const AuthContext = createContext();
 
@@ -73,6 +74,7 @@ export const AuthProvider = ({ children }) => {
         }
       });
       const { access_token, user: userData, license: licenseInfo } = response.data;
+      invalidateAllCachedGets();
 
       setToken(access_token);
       setUser(userData);
@@ -106,6 +108,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = () => {
+    invalidateAllCachedGets();
     setToken(null);
     setUser(null);
     setLicenseStatus(null);
