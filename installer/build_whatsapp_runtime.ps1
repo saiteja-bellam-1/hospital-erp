@@ -59,7 +59,10 @@ if ($nodeLicense) { Copy-Item $nodeLicense.FullName (Join-Path $nodeOut 'LICENSE
 # ---- stage sidecar with production dependencies ------------------------------
 Remove-Item $scOut -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $scOut | Out-Null
-foreach ($f in 'index.js', 'package.json', 'package-lock.json') {
+# Every top-level module (index.js, lib.js, ...) plus the npm manifests. Tests
+# (test\) and node_modules are not shipped; npm ci rebuilds node_modules below.
+Get-ChildItem $sidecar -File -Filter '*.js' | ForEach-Object { Copy-Item $_.FullName $scOut }
+foreach ($f in 'package.json', 'package-lock.json') {
     Copy-Item (Join-Path $sidecar $f) $scOut
 }
 Push-Location $scOut
@@ -73,6 +76,17 @@ Push-Location $scOut
 try {
     & (Join-Path $nodeOut 'node.exe') --input-type=module -e "import('@whiskeysockets/baileys').then(()=>console.log('baileys ok'))"
     if ($LASTEXITCODE -ne 0) { throw 'staged node.exe cannot load Baileys' }
+    # Every relative import in the staged sidecar must resolve, or node exits
+    # with ERR_MODULE_NOT_FOUND on the hospital's machine.
+    Get-ChildItem $scOut -File -Filter '*.js' | ForEach-Object {
+        $src = Get-Content $_.FullName -Raw
+        foreach ($m in [regex]::Matches($src, "from\s+['""](\.{1,2}/[^'""]+)['""]")) {
+            $target = Join-Path $scOut $m.Groups[1].Value
+            if (-not (Test-Path $target)) { throw "$($_.Name) imports $($m.Groups[1].Value), which is not staged" }
+        }
+    }
+    & (Join-Path $nodeOut 'node.exe') --input-type=module -e "import('./lib.js').then(()=>console.log('sidecar modules ok'))"
+    if ($LASTEXITCODE -ne 0) { throw 'staged sidecar modules failed to load' }
 } finally { Pop-Location }
 
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
