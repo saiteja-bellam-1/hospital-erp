@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import HospitalLogo from '../../components/HospitalLogo';
+import brand from '../../brand';
 import UniversalSearch from './UniversalSearch';
 
 /**
@@ -209,7 +210,7 @@ export default function AppSidebar({
             } else {
               const link = document.createElement('a');
               link.href = '/api/system/desktop-shortcut';
-              link.download = 'KT HEALTH ERP.url';
+              link.download = `${brand.displayName}.url`;
               link.click();
             }
           }}

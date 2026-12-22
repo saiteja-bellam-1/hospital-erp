@@ -104,7 +104,7 @@ const AdmissionDraftsList = ({ onResume, onChanged, canAdmit = true, canFillCase
                       <span className="font-semibold text-sm">{adm.patient_name || '—'}</span>
                       <Badge className="bg-slate-100 text-slate-800 text-xs">Draft</Badge>
                       {bedHeld && (
-                        <Badge className="bg-blue-100 text-blue-800 text-xs">Bed held</Badge>
+                        <Badge className="bg-accent text-primary text-xs">Bed held</Badge>
                       )}
                       {bedHeld && (
                         <Badge className="bg-amber-100 text-amber-800 text-xs">
@@ -142,7 +142,7 @@ const AdmissionDraftsList = ({ onResume, onChanged, canAdmit = true, canFillCase
                     {canResume && (
                       <Button
                         size="sm"
-                        className="bg-blue-600 hover:bg-blue-700"
+                        className="bg-primary hover:bg-primary/90"
                         onClick={() => onResume?.(adm)}
                       >
                         <PlayCircle className="h-4 w-4 mr-1" />

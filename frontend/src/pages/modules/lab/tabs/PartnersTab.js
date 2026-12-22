@@ -345,7 +345,7 @@ export default function PartnersTab() {
               {filteredTests.slice(0, 40).map((test) => {
                 const selected = receiveTests.some((t) => t.id === test.id);
                 return (
-                  <button type="button" key={test.id} className={`w-full text-left px-3 py-2 text-sm ${selected ? 'bg-blue-50' : ''}`} onClick={() => toggleReceiveTest(test)}>
+                  <button type="button" key={test.id} className={`w-full text-left px-3 py-2 text-sm ${selected ? 'bg-accent' : ''}`} onClick={() => toggleReceiveTest(test)}>
                     {test.name} — ₹{testPrice(test, receiveRateId)}
                   </button>
                 );

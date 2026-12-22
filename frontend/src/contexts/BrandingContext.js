@@ -1,8 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
 import { useAuth } from './AuthContext';
+import brand from '../brand';
 
-export const DEFAULT_APP_NAME = 'KT HEALTH ERP';
+export const DEFAULT_APP_NAME = brand.displayName;
 
 const BrandingContext = createContext({
   hospitalName: DEFAULT_APP_NAME,

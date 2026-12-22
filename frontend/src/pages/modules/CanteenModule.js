@@ -25,7 +25,7 @@ function errMsg(e) {
 
 const STATUS_FLOW = ['pending', 'preparing', 'ready', 'delivered'];
 const STATUS_BADGE = {
-  pending: 'bg-blue-100 text-blue-800',
+  pending: 'bg-accent text-primary',
   preparing: 'bg-amber-100 text-amber-800',
   ready: 'bg-purple-100 text-purple-800',
   delivered: 'bg-green-100 text-green-800',
@@ -460,7 +460,7 @@ function PlaceOrderPage({ hasPerm }) {
                   type="button"
                   onClick={() => setAdmissionId(String(a.id))}
                   className={`w-full text-left text-xs border rounded px-2 py-1.5 ${
-                    String(admissionId) === String(a.id) ? 'border-blue-500 bg-blue-50' : 'hover:bg-gray-50'
+                    String(admissionId) === String(a.id) ? 'border-primary bg-accent' : 'hover:bg-gray-50'
                   }`}
                 >
                   <div className="font-medium">{a.patient_name}</div>
@@ -518,7 +518,7 @@ function CanteenNav({ hasPerm }) {
             to={l.to}
             className={`px-4 py-2 text-sm whitespace-nowrap ${
               active
-                ? 'border-b-2 border-blue-600 font-semibold text-blue-700'
+                ? 'border-b-2 border-blue-600 font-semibold text-primary'
                 : 'text-gray-500 hover:text-gray-700'
             }`}
           >

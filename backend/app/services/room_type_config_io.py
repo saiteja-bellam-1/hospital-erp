@@ -25,6 +25,7 @@ from app.services.onboarding_import import (
     read_csv_or_xlsx,
 )
 from app.services.room_type_catalog import ensure_room_type, list_room_types
+from app.brand import display_name
 
 ROOM_TYPE_LABELS = {
     "general": "General Ward",
@@ -139,7 +140,7 @@ def build_room_type_config_xlsx(db: Session, hospital_id: int) -> bytes:
         ])
 
     notes = workbook.create_sheet("Instructions")
-    notes.append(["KT HEALTH ERP — Room type configuration"])
+    notes.append([f"{display_name()} — Room type configuration"])
     notes["A1"].font = Font(bold=True, size=14)
     notes.append([])
     for line in (

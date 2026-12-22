@@ -19,6 +19,11 @@ import datetime
 
 import pytest
 
+from app.brand import db_filename, db_backup_prefix
+
+DB_NAME = db_filename()
+BACKUP_PREFIX = db_backup_prefix()
+
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKEND_DIR = os.path.dirname(THIS_DIR)
 if BACKEND_DIR not in sys.path:
@@ -35,8 +40,8 @@ def _seed_db(path: str) -> None:
 
 @pytest.fixture
 def stub_install(tmp_path, monkeypatch):
-    """Build a fake KT HEALTH ERP install rooted under tmp_path."""
-    db_path = tmp_path / "kthealth_erp.db"
+    """Build a fake hospital ERP install rooted under tmp_path."""
+    db_path = tmp_path / DB_NAME
     uploads_dir = tmp_path / "uploads"
     backup_loc = tmp_path / "backup_target"
     uploads_dir.mkdir()
@@ -72,10 +77,10 @@ def test_manual_backup_writes_sidecar(stub_install):
     assert result["results"][0]["verified"] is True
 
     location = stub_install["backup_loc"]
-    candidates = [n for n in os.listdir(location) if n.startswith("kthealth_erp_backup_")]
+    candidates = [n for n in os.listdir(location) if n.startswith(BACKUP_PREFIX + "_backup_")]
     assert candidates, "manual backup folder missing"
     backup_dir = os.path.join(location, candidates[0])
-    db_copy = os.path.join(backup_dir, "kthealth_erp.db")
+    db_copy = os.path.join(backup_dir, DB_NAME)
     assert os.path.isfile(db_copy)
     sidecar = read_sidecar(db_copy)
     assert sidecar is not None
@@ -90,14 +95,14 @@ def test_mirror_writes_sidecar_and_uses_quick_check(stub_install):
     from app.utils.backup_verify import read_sidecar
 
     run_mirror_sync()
-    mirror_db = os.path.join(stub_install["backup_loc"], "kthealth_erp_mirror", "kthealth_erp.db")
+    mirror_db = os.path.join(stub_install["backup_loc"], BACKUP_PREFIX + "_mirror", DB_NAME)
     assert os.path.isfile(mirror_db)
     sidecar = read_sidecar(mirror_db)
     assert sidecar is not None
     assert sidecar["ok"] is True
     assert sidecar["check_type"] == "quick_check"
     # Uploads mirrored
-    assert os.path.isfile(os.path.join(stub_install["backup_loc"], "kthealth_erp_mirror", "uploads", "logo.png"))
+    assert os.path.isfile(os.path.join(stub_install["backup_loc"], BACKUP_PREFIX + "_mirror", "uploads", "logo.png"))
 
 
 def test_snapshot_includes_uploads(stub_install):
@@ -111,7 +116,7 @@ def test_snapshot_includes_uploads(stub_install):
     assert entries, "snapshot folder not created"
     snap_dir = os.path.join(snap_root, entries[0])
     assert os.path.isdir(snap_dir)
-    db_copy = os.path.join(snap_dir, "kthealth_erp.db")
+    db_copy = os.path.join(snap_dir, DB_NAME)
     assert os.path.isfile(db_copy)
     sidecar = read_sidecar(db_copy)
     assert sidecar and sidecar["ok"] is True

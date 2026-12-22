@@ -272,6 +272,9 @@ def upload_license(db: Session, file_content: str, uploaded_by: int = None) -> d
 
     # Verify signature and parse
     license_data = verify_license_file(file_content)
+    from app.brand import display_name, license_matches_brand
+    if not license_matches_brand(license_data):
+        raise ValueError(f"This license is not valid for {display_name()}.")
 
     # Validate machine_id if present in license
     license_machine_id = license_data.get("machine_id")

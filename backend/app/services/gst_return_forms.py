@@ -31,10 +31,11 @@ from app.services.gst_classification import (
     scope_includes_pharmacy_docs, scope_includes_hospital_credit_notes,
 )
 from app.services import gst_report_service as reports
+from app.brand import display_name
 
 
 DISCLAIMER = (
-    "Working paper from KT HEALTH ERP books of account. "
+    f"Working paper from {display_name()} books of account. "
     "This is not a GSTN JSON or offline-utility upload. "
     "Copy figures into the GST portal."
 )

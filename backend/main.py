@@ -62,7 +62,7 @@ from app.middleware.maintenance import MaintenanceMiddleware
 
 app = FastAPI(
     title=settings.app_name,
-    description="Complete KT HEALTH ERP System",
+    description=f"Complete {settings.app_name} System",
     version=APP_VERSION
 )
 
@@ -503,7 +503,7 @@ async def root():
     frontend_index = os.path.join(get_frontend_dir(), "index.html")
     if os.path.isfile(frontend_index):
         return FileResponse(frontend_index)
-    return {"message": "KT HEALTH ERP API is running"}
+    return {"message": f"{settings.app_name} API is running"}
 
 @app.get("/health")
 async def health_check():

@@ -49,7 +49,7 @@ const formatTime = (isoStr) => {
 };
 
 const statusColors = {
-  scheduled: 'bg-blue-100 text-blue-700',
+  scheduled: 'bg-accent text-primary',
   confirmed: 'bg-cyan-100 text-cyan-700',
   checked_in: 'bg-amber-100 text-amber-700',
   in_progress: 'bg-purple-100 text-purple-700',
@@ -59,7 +59,7 @@ const statusColors = {
 };
 
 const labStatusColors = {
-  ordered: 'bg-blue-100 text-blue-700',
+  ordered: 'bg-accent text-primary',
   collected: 'bg-amber-100 text-amber-700',
   processing: 'bg-purple-100 text-purple-700',
   completed: 'bg-green-100 text-green-700',
@@ -503,14 +503,14 @@ const HospitalAdminDashboard = () => {
             </div>
             <div className="border-t pt-3 mt-2">
               <div
-                className="flex items-center justify-between py-2 px-3 rounded-lg bg-blue-50 cursor-pointer hover:bg-blue-100"
+                className="flex items-center justify-between py-2 px-3 rounded-lg bg-accent cursor-pointer hover:bg-accent"
                 role="button"
                 tabIndex={0}
                 onClick={() => navigate('/dashboard/billing')}
                 onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); navigate('/dashboard/billing'); } }}
               >
                 <div>
-                  <p className="text-xs text-blue-600 font-medium">Monthly Total</p>
+                  <p className="text-xs text-primary font-medium">Monthly Total</p>
                   <p className="text-lg font-bold text-gray-900">{formatCurrency(totalRevenueMonth)}</p>
                 </div>
                 <div className="text-right">
@@ -567,7 +567,7 @@ const HospitalAdminDashboard = () => {
                     <div className="flex items-center gap-2">
                       <div className="w-24 h-2 bg-gray-100 rounded-full overflow-hidden">
                         <div
-                          className="h-full rounded-full bg-blue-500 transition-all"
+                          className="h-full rounded-full bg-primary transition-all"
                           style={{ width: `${(count / (appointments.total_today || 1)) * 100}%` }}
                         />
                       </div>
@@ -602,11 +602,11 @@ const HospitalAdminDashboard = () => {
                     <span className="text-[10px] font-medium text-gray-500">{w.count}</span>
                     <div className="w-full relative" style={{ height: '80px' }}>
                       <div
-                        className={`absolute bottom-0 w-full rounded-t transition-all ${isToday ? 'bg-blue-500' : 'bg-blue-200'}`}
+                        className={`absolute bottom-0 w-full rounded-t transition-all ${isToday ? 'bg-primary' : 'bg-blue-200'}`}
                         style={{ height: `${Math.max(height, 4)}%` }}
                       />
                     </div>
-                    <span className={`text-[10px] font-medium ${isToday ? 'text-blue-600' : 'text-gray-400'}`}>
+                    <span className={`text-[10px] font-medium ${isToday ? 'text-primary' : 'text-gray-400'}`}>
                       {w.day}
                     </span>
                   </div>
@@ -634,7 +634,7 @@ const HospitalAdminDashboard = () => {
               <div className="space-y-3">
                 {doctorPerf.map((doc, i) => (
                   <div key={i} className="flex items-center gap-3 py-2 px-3 rounded-lg bg-gray-50 hover:bg-gray-100 transition-colors">
-                    <div className="h-8 w-8 rounded-full bg-blue-100 flex items-center justify-center text-xs font-bold text-blue-600 flex-shrink-0">
+                    <div className="h-8 w-8 rounded-full bg-accent flex items-center justify-center text-xs font-bold text-primary flex-shrink-0">
                       {doc.name.replace('Dr. ', '').split(' ').map(n => n[0]).join('').slice(0, 2)}
                     </div>
                     <div className="flex-1 min-w-0">

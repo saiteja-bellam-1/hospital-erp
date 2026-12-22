@@ -44,7 +44,7 @@ const STATUS_FILTERS = [
 
 const getLabStatusColor = (status) => {
   const colors = {
-    ordered: 'bg-blue-100 text-blue-800',
+    ordered: 'bg-accent text-primary',
     collected: 'bg-yellow-100 text-yellow-800',
     processing: 'bg-orange-100 text-orange-800',
     completed: 'bg-green-100 text-green-800',
@@ -341,7 +341,7 @@ const ReceptionLabOrdersPage = () => {
       <Button
         size="sm"
         variant="ghost"
-        className="h-8 px-2 text-xs text-blue-700"
+        className="h-8 px-2 text-xs text-primary"
         title="Admin: edit / delete bill and payments"
         onClick={() => setAdminBillGroup(groupId)}
       >
@@ -435,9 +435,9 @@ const ReceptionLabOrdersPage = () => {
         <button
           type="button"
           onClick={() => applyStatusFilter('ordered')}
-          className={`rounded-lg border p-4 text-left transition-shadow hover:shadow-md ${statusFilter === 'ordered' ? 'border-blue-300 bg-blue-50 ring-2 ring-blue-200' : 'bg-white'}`}
+          className={`rounded-lg border p-4 text-left transition-shadow hover:shadow-md ${statusFilter === 'ordered' ? 'border-primary/40 bg-accent ring-2 ring-blue-200' : 'bg-white'}`}
         >
-          <div className="flex items-center gap-2 text-sm font-medium text-blue-700">
+          <div className="flex items-center gap-2 text-sm font-medium text-primary">
             <Clock className="h-4 w-4" /> Ordered
           </div>
           <p className="mt-1 text-2xl font-semibold text-gray-900">{counts.ordered}</p>
@@ -518,7 +518,7 @@ const ReceptionLabOrdersPage = () => {
         <CardContent>
           {loading ? (
             <div className="text-center py-12">
-              <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-blue-600" />
+              <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-primary" />
               <p className="text-gray-600">Loading lab orders...</p>
             </div>
           ) : filteredOrders.length === 0 ? (
@@ -779,7 +779,7 @@ const ReceptionLabOrdersPage = () => {
             <div className="flex items-center gap-3">
               <Button variant="outline" onClick={closeBillPreview} className="flex-1">Close</Button>
               <Button
-                className="flex-1 bg-blue-600 hover:bg-blue-700"
+                className="flex-1 bg-primary hover:bg-primary/90"
                 onClick={() => {
                   if (!labBillPdfUrl) return;
                   const iframe = document.createElement('iframe');

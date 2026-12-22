@@ -15,7 +15,7 @@ import {
 const fmt = (n) => `₹${Number(n || 0).toFixed(2)}`;
 
 const STATUS_BADGE = {
-  pending: 'bg-blue-100 text-blue-800',
+  pending: 'bg-accent text-primary',
   preparing: 'bg-amber-100 text-amber-800',
   ready: 'bg-purple-100 text-purple-800',
   delivered: 'bg-green-100 text-green-800',

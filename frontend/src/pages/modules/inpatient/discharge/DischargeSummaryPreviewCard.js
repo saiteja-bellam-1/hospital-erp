@@ -51,7 +51,7 @@ export default function DischargeSummaryPreviewCard({
     <div className="border rounded-lg bg-white overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b bg-slate-50">
         <div className="flex items-center gap-2 text-sm font-medium text-gray-800 min-w-0">
-          <FileText className="h-4 w-4 text-blue-600 shrink-0" />
+          <FileText className="h-4 w-4 text-primary shrink-0" />
           <span className="truncate">Discharge Summary</span>
           <Badge className={`${badge.className} shrink-0`}>{badge.label}</Badge>
         </div>
@@ -168,7 +168,7 @@ export default function DischargeSummaryPreviewCard({
         )}
 
         {summary?.discharge_type === 'transfer' && (
-          <div className="text-xs bg-blue-50 border border-blue-100 rounded px-2 py-1.5 text-blue-900">
+          <div className="text-xs bg-accent border border-primary/20 rounded px-2 py-1.5 text-primary">
             <span className="font-medium">Transfer: </span>
             {(summary.transfer_facility || '').trim() || 'receiving hospital missing'}
             {' · '}

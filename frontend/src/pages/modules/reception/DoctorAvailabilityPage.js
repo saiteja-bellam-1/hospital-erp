@@ -240,7 +240,7 @@ const DoctorAvailabilityPage = () => {
       {loading ? (
         <Card>
           <CardContent className="p-8 text-center">
-            <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-blue-600" />
+            <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-primary" />
             <p className="text-gray-600">Loading schedule...</p>
           </CardContent>
         </Card>
@@ -273,12 +273,12 @@ const DoctorAvailabilityPage = () => {
                     )}
                     <div className="flex justify-between text-xs mb-2">
                       <span className="text-green-600">{day.slots} free</span>
-                      <span className="text-blue-600">{day.appointments.length} booked</span>
+                      <span className="text-primary">{day.appointments.length} booked</span>
                     </div>
                     {day.appointments.length > 0 && (
                       <div className="space-y-1 max-h-32 overflow-y-auto">
                         {day.appointments.map((apt, i) => (
-                          <div key={i} className="bg-blue-50 rounded p-1 text-xs">
+                          <div key={i} className="bg-accent rounded p-1 text-xs">
                             <p className="font-medium">{formatTime(apt.time)}</p>
                             <p className="text-gray-600 truncate">{apt.patient_name}</p>
                           </div>
@@ -376,7 +376,7 @@ const DoctorAvailabilityPage = () => {
               {availabilityData.schedule_info?.existing_appointments && availabilityData.schedule_info.existing_appointments.length > 0 ? (
                 <div className="space-y-2 max-h-80 overflow-y-auto">
                   {availabilityData.schedule_info.existing_appointments.map((apt, index) => (
-                    <div key={index} className="p-3 bg-blue-50 rounded-lg border border-blue-200">
+                    <div key={index} className="p-3 bg-accent rounded-lg border border-primary/30">
                       <div className="flex items-center justify-between">
                         <span className="font-medium">{formatTime(apt.time)}</span>
                         <Badge variant="secondary">{apt.status}</Badge>

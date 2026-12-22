@@ -19,6 +19,7 @@ from app.models.inpatient import (
 )
 from app.models.outpatient import OutpatientProcedure
 from app.models.user import User, UserRole
+from app.brand import display_name
 
 
 ROOM_TYPES = {
@@ -223,7 +224,7 @@ def build_rooms_xlsx(db: Session, hospital_id: int) -> bytes:
             beds_sheet.append([number_by_id.get(bed.room_id, ""), bed.bed_label])
 
     notes = workbook.create_sheet("Instructions")
-    notes.append(["KT HEALTH ERP — Rooms and beds"])
+    notes.append([f"{display_name()} — Rooms and beds"])
     notes["A1"].font = Font(bold=True, size=14)
     notes.append([])
     for line in (

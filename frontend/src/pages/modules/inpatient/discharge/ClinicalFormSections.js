@@ -30,8 +30,8 @@ export const BillingRecap = ({ bill, balance, loading }) => {
   const dueFromPatient = Math.max(0, -net);
 
   return (
-    <section className="border border-blue-200 bg-blue-50/40 rounded-lg p-3 space-y-2">
-      <h3 className="font-semibold text-sm text-blue-900 flex items-center gap-2">
+    <section className="border border-primary/30 bg-accent/40 rounded-lg p-3 space-y-2">
+      <h3 className="font-semibold text-sm text-primary flex items-center gap-2">
         <FileSignature className="h-4 w-4" /> Billing recap
       </h3>
       <div className="grid grid-cols-3 gap-2 text-xs">

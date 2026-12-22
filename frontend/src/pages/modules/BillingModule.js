@@ -270,7 +270,7 @@ const BillingModule = () => {
 
   const getTypeColor = (type) => {
     switch (type) {
-      case 'consultation': return 'border-blue-200 text-blue-700 bg-blue-50';
+      case 'consultation': return 'border-primary/30 text-primary bg-accent';
       case 'lab': return 'border-purple-200 text-purple-700 bg-purple-50';
       case 'pharmacy': return 'border-emerald-200 text-emerald-700 bg-emerald-50';
       case 'admission': return 'border-teal-200 text-teal-700 bg-teal-50';
@@ -1237,7 +1237,7 @@ const BillingModule = () => {
                               <p className="font-semibold">{formatCurrency(bill.amount)}</p>
                               {bill.discount > 0 && <p className="text-[10px] text-green-600">-{formatCurrency(bill.discount)} disc.</p>}
                               {bill.amount_paid > 0 && bill.payment_status !== 'paid' && bill.payment_status !== 'cancelled' && (
-                                <p className="text-[10px] text-blue-600">Paid: {formatCurrency(bill.amount_paid)}</p>
+                                <p className="text-[10px] text-primary">Paid: {formatCurrency(bill.amount_paid)}</p>
                               )}
                               {bill.payment_status === 'partial' && bill.type !== 'admission' && Number(bill.balance_due) > 0 && (
                                 <p className="text-[10px] text-amber-700">Due: {formatCurrency(bill.balance_due)}</p>
@@ -1264,7 +1264,7 @@ const BillingModule = () => {
                                   </Button>
                                 )}
                                 {canEditBill(bill) && (
-                                  <Button size="sm" variant="ghost" className="h-6 text-[10px] px-2 text-blue-600 hover:text-blue-700 hover:bg-blue-50"
+                                  <Button size="sm" variant="ghost" className="h-6 text-[10px] px-2 text-primary hover:text-primary hover:bg-accent"
                                     onClick={() => openEditBill(bill)}
                                     title="Edit bill">
                                     <Pencil className="w-3 h-3 mr-0.5" /> Edit
@@ -1405,7 +1405,7 @@ const BillingModule = () => {
                   <span>{formatCurrency(detailData.total_amount)}</span>
                 </div>
                 {detailData.payer_share > 0 && (
-                  <div className="flex justify-between text-sm text-blue-700">
+                  <div className="flex justify-between text-sm text-primary">
                     <span>Payer share:</span>
                     <span>{formatCurrency(detailData.payer_share)}</span>
                   </div>
@@ -1510,9 +1510,9 @@ const BillingModule = () => {
                   ) : (
                     <div className="space-y-2">
                       {splits.map((s) => (
-                        <div key={s.id} className="flex items-center justify-between bg-blue-50 rounded p-2.5 text-sm">
+                        <div key={s.id} className="flex items-center justify-between bg-accent rounded p-2.5 text-sm">
                           <div className="flex-1">
-                            <span className="text-xs uppercase font-semibold text-blue-700 mr-2">{s.payer_type}</span>
+                            <span className="text-xs uppercase font-semibold text-primary mr-2">{s.payer_type}</span>
                             <span>{s.payer_name}</span>
                             {s.tpa_name && <span className="ml-2 text-xs text-gray-500">({s.tpa_name})</span>}
                             {s.payment_reference && <span className="ml-2 text-[10px] text-gray-500">Ref: {s.payment_reference}</span>}
@@ -1558,7 +1558,7 @@ const BillingModule = () => {
                 )}
                 {isOverrideAdmin && adminTargetForRow(detailBill)?.kind === 'bill' && (
                   <>
-                    <Button variant="outline" size="sm" className="text-blue-700 border-blue-300"
+                    <Button variant="outline" size="sm" className="text-primary border-primary/40"
                       onClick={() => setAdminBillEditId(detailBill.bill_id)}>
                       <Pencil className="h-4 w-4 mr-1" /> Edit / Discount / Tax (admin)
                     </Button>
@@ -1661,7 +1661,7 @@ const BillingModule = () => {
           </DialogHeader>
           {payBill && (
             <div className="space-y-4">
-              <div className="bg-blue-50 rounded-lg p-3">
+              <div className="bg-accent rounded-lg p-3">
                 <p className="text-sm font-medium">{payBill.patient_name}</p>
                 <p className="text-xs text-gray-500">{payBill.reference} - {payBill.items}</p>
                 <p className="text-sm mt-1">

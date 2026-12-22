@@ -5,6 +5,10 @@ import sqlite3
 
 import pytest
 
+from app.brand import db_filename
+
+DB_NAME = db_filename()
+
 
 def _make_db(path, username="admin"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -49,10 +53,10 @@ def test_relocate_moves_folder_including_hidden_files(tmp_path, monkeypatch):
     (src / ".runtime_port").write_text("8000", encoding="utf-8")
     (src / ".bootstrap_status.json").write_text("{}", encoding="utf-8")
     (src / "install_seed.json").write_text("{}", encoding="utf-8")
-    db = src / "kthealth_erp.db"
+    db = src / DB_NAME
     _make_db(str(db))
     # A hot sidecar must not be copied as the live database.
-    (src / "kthealth_erp.db-wal").write_bytes(b"wal")
+    (src / (DB_NAME + "-wal")).write_bytes(b"wal")
 
     dest = tmp_path / "HospitalData"
     saved = _patch_config(monkeypatch, {"setup_complete": True, "db_path": str(db)})
@@ -60,19 +64,19 @@ def test_relocate_moves_folder_including_hidden_files(tmp_path, monkeypatch):
     result = relocate_data_folder(str(dest), data_root=str(src), db_path=str(db))
 
     assert result["new_path"] == str(dest)
-    assert _username(str(dest / "kthealth_erp.db")) == "admin"
+    assert _username(str(dest / DB_NAME)) == "admin"
     assert (dest / "uploads" / "logo.png").read_bytes() == b"png"
     assert (dest / "logs" / "server.log").read_text(encoding="utf-8") == "boot"
     assert (dest / ".runtime_port").read_text(encoding="utf-8") == "8000"
     assert (dest / ".bootstrap_status.json").read_text(encoding="utf-8") == "{}"
-    assert not (dest / "kthealth_erp.db-wal").exists()
+    assert not (dest / (DB_NAME + "-wal")).exists()
     assert not (dest / "install_seed.json").exists()
     assert (src / "install_seed.json").read_text(encoding="utf-8") == "{}"
     assert not db.exists()
     assert not (src / "uploads").exists()
     assert not (src / ".runtime_port").exists()
     assert saved["data_dir"] == str(dest)
-    assert saved["db_path"] == str(dest / "kthealth_erp.db")
+    assert saved["db_path"] == str(dest / DB_NAME)
     assert saved["setup_complete"] is True
 
 
@@ -90,7 +94,7 @@ def test_relocate_source_tree_leaves_code_behind(tmp_path, monkeypatch):
     (root / "data" / "version.txt").write_text("1.2.0", encoding="utf-8")
     (root / "data" / "install_seed.json").write_text("{}", encoding="utf-8")
     (root / "machine_id.txt").write_text("ABCD", encoding="utf-8")
-    db = root / "kthealth_erp.db"
+    db = root / DB_NAME
     _make_db(str(db))
 
     dest = tmp_path / "HospitalData"
@@ -119,9 +123,9 @@ def test_relocate_replaces_external_database(tmp_path, monkeypatch):
     root = tmp_path / "data"
     (root / "uploads").mkdir(parents=True)
     (root / "uploads" / "a.txt").write_text("a", encoding="utf-8")
-    stale = root / "kthealth_erp.db"
+    stale = root / DB_NAME
     _make_db(str(stale), username="stale")
-    external = tmp_path / "custom" / "kthealth_erp.db"
+    external = tmp_path / "custom" / DB_NAME
     _make_db(str(external), username="live")
 
     dest = tmp_path / "newhome"
@@ -129,7 +133,7 @@ def test_relocate_replaces_external_database(tmp_path, monkeypatch):
 
     relocate_data_folder(str(dest), data_root=str(root), db_path=str(external))
 
-    assert _username(str(dest / "kthealth_erp.db")) == "live"
+    assert _username(str(dest / DB_NAME)) == "live"
     assert (dest / "uploads" / "a.txt").read_text(encoding="utf-8") == "a"
     assert not external.exists()
     assert not stale.exists()
@@ -140,7 +144,7 @@ def test_relocate_rejects_folder_inside_itself_and_collisions(tmp_path, monkeypa
 
     root = tmp_path / "data"
     root.mkdir()
-    db = root / "kthealth_erp.db"
+    db = root / DB_NAME
     _make_db(str(db))
     (root / "uploads").mkdir()
     _patch_config(monkeypatch)
@@ -166,7 +170,7 @@ def test_storage_counts_hidden_files_and_folder_sizes(tmp_path):
     (root / ".runtime_port").write_text("8000", encoding="utf-8")
     (root / "logs").mkdir()
     (root / "logs" / "server.log").write_text("hello", encoding="utf-8")
-    db = root / "kthealth_erp.db"
+    db = root / DB_NAME
     _make_db(str(db))
 
     report = describe_storage(str(root), str(db))
@@ -190,12 +194,12 @@ def test_storage_on_a_source_tree_skips_code(tmp_path):
     (root / "main.py").write_text("print('big')\n" * 1000, encoding="utf-8")
     (root / "uploads").mkdir()
     (root / "uploads" / "a.txt").write_bytes(b"xy")
-    db = root / "kthealth_erp.db"
+    db = root / DB_NAME
     _make_db(str(db))
 
     report = describe_storage(str(root), str(db))
     names = {entry["name"] for entry in report["entries"]}
-    assert names == {"uploads", "kthealth_erp.db"}
+    assert names == {"uploads", DB_NAME}
     assert report["source_tree"] is True
     assert report["total_bytes"] < 10000
 
@@ -211,7 +215,7 @@ def test_paths_follow_configured_data_dir(tmp_path, monkeypatch):
     old.mkdir()
     (base / "config.json").write_text(json.dumps({
         "data_dir": str(data),
-        "db_path": str(old / "kthealth_erp.db"),
+        "db_path": str(old / DB_NAME),
     }), encoding="utf-8")
     monkeypatch.setattr(paths, "get_base_dir", lambda: str(base))
     monkeypatch.setattr(paths, "is_bundled", lambda: True)
@@ -219,11 +223,11 @@ def test_paths_follow_configured_data_dir(tmp_path, monkeypatch):
     assert paths.get_configured_data_dir() == str(data)
     assert paths.get_data_dir() == str(data)
     assert paths.get_state_dir() == str(data)
-    assert paths.get_db_path() == os.path.join(str(data), "kthealth_erp.db")
+    assert paths.get_db_path() == os.path.join(str(data), DB_NAME)
     assert paths.get_uploads_dir() == os.path.join(str(data), "uploads")
 
     from app.utils.config import get_configured_db_path
-    assert get_configured_db_path() == os.path.join(str(data), "kthealth_erp.db")
+    assert get_configured_db_path() == os.path.join(str(data), DB_NAME)
 
 
 def test_paths_keep_legacy_db_path_until_a_folder_move(tmp_path, monkeypatch):
@@ -233,7 +237,7 @@ def test_paths_keep_legacy_db_path_until_a_folder_move(tmp_path, monkeypatch):
     base.mkdir()
     old = tmp_path / "old"
     old.mkdir()
-    db = old / "kthealth_erp.db"
+    db = old / DB_NAME
     db.write_text("", encoding="utf-8")
     (base / "config.json").write_text(json.dumps({"db_path": str(db)}), encoding="utf-8")
     monkeypatch.setattr(paths, "get_base_dir", lambda: str(base))
@@ -249,13 +253,13 @@ def test_describe_storage_analytics(tmp_path):
     (root / "uploads").mkdir(parents=True)
     (root / "uploads" / "a.pdf").write_bytes(b"x" * 300)
     (root / "uploads" / "b.png").write_bytes(b"x" * 100)
-    (root / "kthealth_erp.db").write_bytes(b"x" * 1000)
-    report = describe_storage(str(root), str(root / "kthealth_erp.db"))
+    (root / DB_NAME).write_bytes(b"x" * 1000)
+    report = describe_storage(str(root), str(root / DB_NAME))
     analytics = report["analytics"]
     types = {t["type"]: t for t in analytics["by_type"]}
     assert types["PDF documents"]["bytes"] == 300
     assert types["Images"]["file_count"] == 1
     assert types["Database"]["bytes"] == 1000
-    assert analytics["largest_files"][0]["name"] == "kthealth_erp.db"
+    assert analytics["largest_files"][0]["name"] == DB_NAME
     assert analytics["modified_last_30_days"] == 3
     assert sum(t["bytes"] for t in analytics["by_type"]) == report["total_bytes"]

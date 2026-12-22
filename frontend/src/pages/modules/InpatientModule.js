@@ -60,13 +60,13 @@ import DashboardDrillDialog from '../../components/dashboard/DashboardDrillDialo
 // Status badge helpers
 // ============================================================
 const admissionStatusColor = {
-  admitted: 'bg-blue-100 text-blue-800',
+  admitted: 'bg-accent text-primary',
   discharged: 'bg-green-100 text-green-800',
   transferred: 'bg-yellow-100 text-yellow-800',
 };
 
 const otStatusColor = {
-  scheduled: 'bg-blue-100 text-blue-800',
+  scheduled: 'bg-accent text-primary',
   in_progress: 'bg-yellow-100 text-yellow-800',
   completed: 'bg-green-100 text-green-800',
   cancelled: 'bg-red-100 text-red-800',
@@ -78,7 +78,7 @@ const roomTypeLabel = { general: 'General', private: 'Private', icu: 'ICU', emer
 const claimStatusColor = {
   none: 'bg-gray-100 text-gray-800',
   draft: 'bg-yellow-100 text-yellow-800',
-  submitted: 'bg-blue-100 text-blue-800',
+  submitted: 'bg-accent text-primary',
   approved: 'bg-green-100 text-green-800',
   rejected: 'bg-red-100 text-red-800',
 };
@@ -3495,7 +3495,7 @@ const InpatientModule = () => {
                             {data.occupied}/{data.total} occupied
                           </p>
                           <div className="w-full bg-gray-200 rounded-full h-2 mt-2">
-                            <div className="bg-blue-500 h-2 rounded-full" style={{ width: `${data.total > 0 ? (data.occupied / data.total * 100) : 0}%` }} />
+                            <div className="bg-primary h-2 rounded-full" style={{ width: `${data.total > 0 ? (data.occupied / data.total * 100) : 0}%` }} />
                           </div>
                         </div>
                       ))}
@@ -3573,7 +3573,7 @@ const InpatientModule = () => {
                   <button
                     className={`px-3 py-2 text-sm font-medium border-b-2 transition ${
                       admissionSubTab === 'active'
-                        ? 'border-blue-500 text-blue-600'
+                        ? 'border-primary text-primary'
                         : 'border-transparent text-gray-600 hover:text-gray-800'
                     }`}
                     onClick={() => setAdmissionSubTab('active')}
@@ -3661,7 +3661,7 @@ const InpatientModule = () => {
                       </thead>
                       <tbody>
                         {filteredAdmissions.map(adm => (
-                          <tr key={adm.id} className={`border-b cursor-pointer transition-colors ${activityAdmission?.id === adm.id ? 'bg-blue-50' : 'hover:bg-gray-50'}`}
+                          <tr key={adm.id} className={`border-b cursor-pointer transition-colors ${activityAdmission?.id === adm.id ? 'bg-accent' : 'hover:bg-gray-50'}`}
                               onClick={() => openActivity(adm)}>
                             <td className="py-2">
                               <div className="flex items-center gap-1 flex-wrap">
@@ -3686,7 +3686,7 @@ const InpatientModule = () => {
                                   </Badge>
                                 )}
                                 {adm.is_observation && (
-                                  <Badge className="text-xs bg-blue-100 text-blue-800" title="Observation case — room rent skipped">
+                                  <Badge className="text-xs bg-accent text-primary" title="Observation case — room rent skipped">
                                     Obs
                                   </Badge>
                                 )}
@@ -3711,7 +3711,7 @@ const InpatientModule = () => {
                               <div className="flex gap-1" onClick={e => e.stopPropagation()}>
                                 {adminRecord.actions('admissions', adm)}
                                 {adm.status === 'admitted' && isClinicalDischargeOnly && (
-                                  <Button variant="ghost" size="sm" className="text-blue-600" onClick={() => openDischargeCheckout(adm)} title="Write discharge summary">
+                                  <Button variant="ghost" size="sm" className="text-primary" onClick={() => openDischargeCheckout(adm)} title="Write discharge summary">
                                     <FileText className="h-4 w-4" />
                                   </Button>
                                 )}
@@ -3960,7 +3960,7 @@ const InpatientModule = () => {
                                 type="button"
                                 className={`px-4 py-2 text-sm transition-colors ${
                                   currentGroup === k
-                                    ? 'border-b-2 border-blue-600 font-semibold text-blue-700'
+                                    ? 'border-b-2 border-blue-600 font-semibold text-primary'
                                     : 'text-gray-500 hover:text-gray-700'
                                 }`}
                                 onClick={() => setActivityTab(g.tabs[0].v)}
@@ -4099,7 +4099,7 @@ const InpatientModule = () => {
                                   </div>
                                   <Badge className={
                                     order.status === 'completed' ? 'bg-green-100 text-green-800' :
-                                    order.status === 'processing' ? 'bg-blue-100 text-blue-800' :
+                                    order.status === 'processing' ? 'bg-accent text-primary' :
                                     order.status === 'collected' ? 'bg-purple-100 text-purple-800' :
                                     order.status === 'cancelled' ? 'bg-red-100 text-red-800' :
                                     'bg-yellow-100 text-yellow-800'
@@ -4238,7 +4238,7 @@ const InpatientModule = () => {
                                       </div>
                                       <div className="flex items-center gap-2">
                                         <span className={`font-semibold ${b.status === 'cancelled' ? 'line-through text-gray-400' : ''}`}>₹{b.total_amount.toFixed(2)}</span>
-                                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-blue-600 hover:text-blue-700"
+                                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-primary hover:text-primary"
                                           onClick={() => handlePrintBillPdf(activityAdmission.id, b.id)}>
                                           <Eye className="h-3 w-3 mr-1" />View
                                         </Button>
@@ -4534,7 +4534,7 @@ const InpatientModule = () => {
                                   </span>
                                 </div>
                                 <button type="button"
-                                  className="text-[11px] text-blue-600 hover:underline mt-1"
+                                  className="text-[11px] text-primary hover:underline mt-1"
                                   onClick={() => fetchBalance(activityAdmission.id)}>
                                   Refresh
                                 </button>
@@ -4573,7 +4573,7 @@ const InpatientModule = () => {
                                     {deposits.map(d => (
                                       <tr key={d.id} className={`border-t ${d.deposit_type === 'refund' ? 'bg-orange-50' : ''}`}>
                                         <td className="px-2 py-1.5 font-mono">{d.deposit_number}</td>
-                                        <td className="px-2 py-1.5 font-mono text-blue-700">{d.reference_number || '—'}</td>
+                                        <td className="px-2 py-1.5 font-mono text-primary">{d.reference_number || '—'}</td>
                                         <td className="px-2 py-1.5">{new Date(d.received_at).toLocaleString()}</td>
                                         <td className="px-2 py-1.5"><Badge variant="outline" className="text-xs">{d.deposit_type}</Badge></td>
                                         <td className="px-2 py-1.5">{d.payment_method}</td>
@@ -4678,11 +4678,11 @@ const InpatientModule = () => {
                           ) : (
                             <div className="space-y-1">
                               {nurseAssignments.map(a => (
-                                <div key={a.id} className={`flex justify-between items-center border rounded p-2 ${a.is_primary ? 'bg-blue-50 border-blue-300' : ''}`}>
+                                <div key={a.id} className={`flex justify-between items-center border rounded p-2 ${a.is_primary ? 'bg-accent border-primary/40' : ''}`}>
                                   <div className="text-sm">
                                     <span className="font-medium">{a.nurse_name}</span>
                                     <Badge variant="outline" className="ml-2 text-xs">{a.shift}</Badge>
-                                    {a.is_primary && <Badge className="ml-1 text-xs bg-blue-100 text-blue-800">primary</Badge>}
+                                    {a.is_primary && <Badge className="ml-1 text-xs bg-accent text-primary">primary</Badge>}
                                     <span className="text-xs text-gray-500 ml-2">{a.assignment_date && new Date(a.assignment_date).toLocaleDateString()}</span>
                                     {a.notes && <p className="text-xs text-gray-500 mt-0.5">{a.notes}</p>}
                                   </div>
@@ -4939,7 +4939,7 @@ const InpatientModule = () => {
                                 {['draft', 'submitted', 'approved'].map((step, idx) => (
                                   <React.Fragment key={step}>
                                     <div className={`flex items-center gap-1 px-2 py-1 rounded ${
-                                      cs === step ? 'bg-blue-100 text-blue-800 font-medium' :
+                                      cs === step ? 'bg-accent text-primary font-medium' :
                                       (cs === 'approved' || (cs === 'submitted' && idx < 2) || (cs === 'draft' && idx < 1) || (['submitted', 'approved'].includes(cs) && idx === 0) || (cs === 'approved' && idx <= 1))
                                         ? 'bg-green-50 text-green-700' : 'bg-gray-50 text-gray-400'
                                     }`}>
@@ -5316,7 +5316,7 @@ const InpatientModule = () => {
                           <div className="space-y-2">
                             {mar.map(d => {
                               const statusColor = {
-                                scheduled: 'bg-blue-100 text-blue-800',
+                                scheduled: 'bg-accent text-primary',
                                 given: 'bg-green-100 text-green-800',
                                 missed: 'bg-red-100 text-red-800',
                                 refused: 'bg-orange-100 text-orange-800',
@@ -5378,7 +5378,7 @@ const InpatientModule = () => {
                             <div className="grid grid-cols-3 gap-2 text-sm">
                               <div>
                                 <div className="text-xs text-gray-500">Total Intake</div>
-                                <div className="text-lg font-semibold text-blue-700">{ioBalance.total_intake_ml.toFixed(0)} ml</div>
+                                <div className="text-lg font-semibold text-primary">{ioBalance.total_intake_ml.toFixed(0)} ml</div>
                               </div>
                               <div>
                                 <div className="text-xs text-gray-500">Total Output</div>
@@ -5386,7 +5386,7 @@ const InpatientModule = () => {
                               </div>
                               <div>
                                 <div className="text-xs text-gray-500">Net Balance</div>
-                                <div className={`text-lg font-semibold ${ioBalance.net_balance_ml > 0 ? 'text-blue-700' : ioBalance.net_balance_ml < 0 ? 'text-orange-700' : ''}`}>
+                                <div className={`text-lg font-semibold ${ioBalance.net_balance_ml > 0 ? 'text-primary' : ioBalance.net_balance_ml < 0 ? 'text-orange-700' : ''}`}>
                                   {ioBalance.net_balance_ml > 0 ? '+' : ''}{ioBalance.net_balance_ml.toFixed(0)} ml
                                 </div>
                               </div>
@@ -5427,7 +5427,7 @@ const InpatientModule = () => {
                                     <td className="px-2 py-1.5 whitespace-nowrap">{new Date(e.recorded_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
                                     <td className="px-2 py-1.5 capitalize">{e.shift}</td>
                                     <td className="px-2 py-1.5">
-                                      <Badge className={`text-xs ${e.io_type === 'intake' ? 'bg-blue-100 text-blue-800' : 'bg-orange-100 text-orange-800'}`}>
+                                      <Badge className={`text-xs ${e.io_type === 'intake' ? 'bg-accent text-primary' : 'bg-orange-100 text-orange-800'}`}>
                                         {e.io_type}
                                       </Badge>
                                     </td>
@@ -5589,7 +5589,7 @@ const InpatientModule = () => {
                     </div>
                   </div>
                   <div className="text-sm text-gray-600 space-y-1">
-                    {room.ward && <p className="font-medium text-blue-700">Ward: {room.ward}</p>}
+                    {room.ward && <p className="font-medium text-primary">Ward: {room.ward}</p>}
                     {room.floor && <p>Floor: {room.floor}</p>}
                     {room.department && <p>Dept: {room.department}</p>}
                     <p>Beds: {room.available_beds}/{room.bed_count} available</p>
@@ -5639,7 +5639,7 @@ const InpatientModule = () => {
                       <div className="flex items-center gap-2 flex-wrap">
                         <p className="font-medium text-sm">{m.title}</p>
                         <Badge className="text-[10px]">{m.room_number}</Badge>
-                        <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${m.status === 'completed' ? 'bg-green-100 text-green-700' : m.status === 'in_progress' ? 'bg-blue-100 text-blue-700' : m.status === 'deferred' ? 'bg-gray-100 text-gray-600' : 'bg-orange-100 text-orange-700'}`}>{m.status.replace('_',' ')}</span>
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${m.status === 'completed' ? 'bg-green-100 text-green-700' : m.status === 'in_progress' ? 'bg-accent text-primary' : m.status === 'deferred' ? 'bg-gray-100 text-gray-600' : 'bg-orange-100 text-orange-700'}`}>{m.status.replace('_',' ')}</span>
                         <span className="text-[10px] text-gray-400">{m.issue_type}</span>
                       </div>
                       {m.description && <p className="text-xs text-gray-500 mt-0.5 truncate">{m.description}</p>}
@@ -5648,7 +5648,7 @@ const InpatientModule = () => {
                     {adminRecord.actions('maintenance', m)}
                     {m.status !== 'completed' && (
                       <div className="flex gap-1 flex-shrink-0">
-                        {m.status === 'open' && <button onClick={() => handleUpdateMaintenance(m.id, { status: 'in_progress' })} className="text-xs px-2 py-1 bg-blue-50 text-blue-600 rounded hover:bg-blue-100">Start</button>}
+                        {m.status === 'open' && <button onClick={() => handleUpdateMaintenance(m.id, { status: 'in_progress' })} className="text-xs px-2 py-1 bg-accent text-primary rounded hover:bg-accent">Start</button>}
                         {m.status === 'in_progress' && <button onClick={() => handleUpdateMaintenance(m.id, { status: 'completed' })} className="text-xs px-2 py-1 bg-green-50 text-green-600 rounded hover:bg-green-100">Complete</button>}
                         <button onClick={() => handleUpdateMaintenance(m.id, { status: 'deferred' })} className="text-xs px-2 py-1 bg-gray-50 text-gray-500 rounded hover:bg-gray-100">Defer</button>
                       </div>
@@ -5710,7 +5710,7 @@ const InpatientModule = () => {
                                 <span className="font-medium">{p.patient_name || '—'}</span>
                                 <span className="text-xs text-gray-500">{p.admission_number}</span>
                                 {p.is_mlc && <Badge className="bg-yellow-200 text-yellow-900 text-[10px]">MLC{p.mlc_type ? ' · ' + p.mlc_type : ''}</Badge>}
-                                {p.is_observation && <Badge className="bg-blue-100 text-blue-800 text-[10px]">Obs</Badge>}
+                                {p.is_observation && <Badge className="bg-accent text-primary text-[10px]">Obs</Badge>}
                                 {p.deposit_waived && <Badge className="bg-amber-100 text-amber-800 text-[10px]">Waiver</Badge>}
                                 {p.registration_complete === false && <Badge className="bg-orange-100 text-orange-800 text-[10px]">KYC Pending</Badge>}
                               </div>
@@ -5932,7 +5932,7 @@ const InpatientModule = () => {
                 <button
                   className={`px-3 py-2 text-sm font-medium border-b-2 transition ${
                     rosterRole === 'nurse'
-                      ? 'border-blue-500 text-blue-600'
+                      ? 'border-primary text-primary'
                       : 'border-transparent text-gray-600 hover:text-gray-800'
                   }`}
                   onClick={() => setRosterRole('nurse')}
@@ -5940,7 +5940,7 @@ const InpatientModule = () => {
                 <button
                   className={`px-3 py-2 text-sm font-medium border-b-2 transition ${
                     rosterRole === 'doctor'
-                      ? 'border-blue-500 text-blue-600'
+                      ? 'border-primary text-primary'
                       : 'border-transparent text-gray-600 hover:text-gray-800'
                   }`}
                   onClick={() => setRosterRole('doctor')}
@@ -5999,7 +5999,7 @@ const InpatientModule = () => {
               </div>
 
               <p className="text-xs text-gray-500">
-                Click any cell to assign or edit. Status legend: <Badge className="bg-green-100 text-green-800 text-xs ml-1">working</Badge> <Badge className="bg-blue-100 text-blue-800 text-xs ml-1">on_call</Badge> <Badge className="bg-orange-100 text-orange-800 text-xs ml-1">leave</Badge> <Badge className="bg-gray-100 text-gray-700 text-xs ml-1">off</Badge>
+                Click any cell to assign or edit. Status legend: <Badge className="bg-green-100 text-green-800 text-xs ml-1">working</Badge> <Badge className="bg-accent text-primary text-xs ml-1">on_call</Badge> <Badge className="bg-orange-100 text-orange-800 text-xs ml-1">leave</Badge> <Badge className="bg-gray-100 text-gray-700 text-xs ml-1">off</Badge>
               </p>
 
               {/* Roster grid */}
@@ -6044,10 +6044,10 @@ const InpatientModule = () => {
                                 const cell = rosterGrid.cells[nurse.id]?.[d]?.[shift];
                                 const cellClass = cell ? {
                                   working: 'bg-green-100 hover:bg-green-200',
-                                  on_call: 'bg-blue-100 hover:bg-blue-200',
+                                  on_call: 'bg-accent hover:bg-blue-200',
                                   leave: 'bg-orange-100 hover:bg-orange-200',
                                   off: 'bg-gray-200 hover:bg-gray-300',
-                                }[cell.status] : 'hover:bg-blue-50';
+                                }[cell.status] : 'hover:bg-accent';
                                 const label = cell ? {
                                   working: 'W', on_call: 'O', leave: 'L', off: '-',
                                 }[cell.status] : '+';
@@ -6204,7 +6204,7 @@ const InpatientModule = () => {
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className="font-semibold text-sm">{r.patient_name || '—'}</span>
                               <Badge variant="outline" className="text-xs">{r.reservation_reason}</Badge>
-                              <Badge className="text-xs bg-blue-100 text-blue-800">{r.status}</Badge>
+                              <Badge className="text-xs bg-accent text-primary">{r.status}</Badge>
                             </div>
                             <div className="text-xs text-gray-600 mt-1">
                               Reserved for {new Date(r.reserved_for_date).toLocaleString()}
@@ -9101,7 +9101,7 @@ const InpatientModule = () => {
               {availableLabTests
                 .filter(t => !labTestSearch || t.name.toLowerCase().includes(labTestSearch.toLowerCase()) || (t.test_code && t.test_code.toLowerCase().includes(labTestSearch.toLowerCase())))
                 .map(t => (
-                  <label key={t.id} className={`flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-gray-50 border-b last:border-b-0 ${labOrderForm.test_ids.includes(t.id) ? 'bg-blue-50' : ''}`}>
+                  <label key={t.id} className={`flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-gray-50 border-b last:border-b-0 ${labOrderForm.test_ids.includes(t.id) ? 'bg-accent' : ''}`}>
                     <div className="flex items-center gap-2">
                       <input type="checkbox" checked={labOrderForm.test_ids.includes(t.id)} onChange={() => toggleLabTest(t.id)} className="rounded" />
                       <div>
@@ -9289,7 +9289,7 @@ const InpatientModule = () => {
                   onClick={() => setRoomDialogSection(s.key)}
                   className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
                     roomDialogSection === s.key
-                      ? 'border-blue-600 text-blue-700'
+                      ? 'border-blue-600 text-primary'
                       : 'border-transparent text-gray-500 hover:text-gray-700'
                   }`}
                 >

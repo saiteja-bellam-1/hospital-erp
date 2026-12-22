@@ -1,0 +1,33 @@
+{
+  "id": "demo",
+  "display_name": "DEMO HOSPITAL ERP",
+  "short_name": "DEMO ERP",
+  "publisher": "Demo Health Soft",
+  "support_url": "https://example.com",
+  "exe_name": "DemoHospitalERP",
+  "installer_basename": "DemoHospitalERP_Setup",
+  "install_dir": "DemoHospitalERP",
+  "shortcut_name": "DEMO HOSPITAL ERP",
+  "license_manager_exe": "DemoLicenseManager",
+  "license_manager_title": "Demo License Manager",
+  "app_id": "{{8BC2E1C5-7DBA-4F4D-9B1E-6A3F2A4D00D1}",
+  "mutex_name": "DemoHospitalERP_SingleInstance",
+  "firewall_rule_name": "DEMO HOSPITAL ERP",
+  "db_filename": "demo_erp.db",
+  "legacy_db_filename": "hospital_erp.db",
+  "trial_reg_path": "SOFTWARE\\Demo Hospital ERP\\Trial",
+  "trial_data_dir": "DemoHospitalERP",
+  "update_repo": "",
+  "updates_enabled": false,
+  "theme_color": "#0f766e",
+  "colors": {
+    "primary": "173 80% 26%",
+    "primaryForeground": "0 0% 100%",
+    "accent": "173 40% 94%",
+    "accentForeground": "173 80% 20%",
+    "sidebarActive": "173 80% 26%",
+    "sidebarHover": "173 35% 95%",
+    "info": "173 80% 26%",
+    "ring": "173 80% 26%"
+  }
+}

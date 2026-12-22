@@ -388,15 +388,15 @@ const EHRPage = () => {
   const statusColor = (status) => {
     const map = {
       active: 'bg-green-100 text-green-700',
-      completed: 'bg-blue-100 text-blue-700',
+      completed: 'bg-accent text-primary',
       ongoing: 'bg-yellow-100 text-yellow-700',
       cancelled: 'bg-red-100 text-red-700',
       resolved: 'bg-gray-100 text-gray-600',
       chronic: 'bg-orange-100 text-orange-700',
-      ordered: 'bg-blue-100 text-blue-700',
+      ordered: 'bg-accent text-primary',
       collected: 'bg-yellow-100 text-yellow-700',
       processing: 'bg-purple-100 text-purple-700',
-      admitted: 'bg-blue-100 text-blue-700',
+      admitted: 'bg-accent text-primary',
       discharged: 'bg-green-100 text-green-700',
       scheduled: 'bg-indigo-100 text-indigo-700',
       checked_in: 'bg-yellow-100 text-yellow-700',
@@ -417,7 +417,7 @@ const EHRPage = () => {
   };
 
   const typeColor = (type) => {
-    if (type === 'consultation') return 'border-l-blue-500 bg-blue-50/30';
+    if (type === 'consultation') return 'border-l-blue-500 bg-accent/30';
     if (type === 'prescription') return 'border-l-green-500 bg-green-50/30';
     if (type === 'lab_order') return 'border-l-purple-500 bg-purple-50/30';
     if (type === 'appointment') return 'border-l-indigo-500 bg-indigo-50/30';
@@ -439,7 +439,7 @@ const EHRPage = () => {
   };
 
   const typeBadgeClass = (type) => {
-    if (type === 'consultation') return 'bg-blue-100 text-blue-600';
+    if (type === 'consultation') return 'bg-accent text-primary';
     if (type === 'prescription') return 'bg-green-100 text-green-600';
     if (type === 'lab_order') return 'bg-purple-100 text-purple-600';
     if (type === 'appointment') return 'bg-indigo-100 text-indigo-600';
@@ -1016,8 +1016,8 @@ const EHRPage = () => {
           <Card>
             <CardContent className="pt-4">
               <div className="flex items-start gap-4">
-                <div className="h-14 w-14 rounded-full bg-blue-100 flex items-center justify-center shrink-0">
-                  <User className="h-7 w-7 text-blue-600" />
+                <div className="h-14 w-14 rounded-full bg-accent flex items-center justify-center shrink-0">
+                  <User className="h-7 w-7 text-primary" />
                 </div>
                 <div className="flex-1 grid grid-cols-2 md:grid-cols-4 gap-3">
                   <div>
@@ -1080,7 +1080,7 @@ const EHRPage = () => {
                   <p className="text-xs text-gray-500">Visits</p>
                 </div>
                 <div className="text-center">
-                  <p className="text-2xl font-bold text-blue-600">{patientHistory.consultations.length}</p>
+                  <p className="text-2xl font-bold text-primary">{patientHistory.consultations.length}</p>
                   <p className="text-xs text-gray-500">Consultations</p>
                 </div>
                 <div className="text-center">
@@ -1513,7 +1513,7 @@ const EHRPage = () => {
                       {patientHistory.documents.map((doc, idx) => (
                         <div key={`doc-${idx}`} className="flex items-center justify-between border rounded-lg p-3 hover:bg-gray-50">
                           <div className="flex items-center gap-3">
-                            <span className={`p-2 rounded ${doc.type === 'prescription' ? 'bg-green-100 text-green-600' : doc.type === 'lab_report' ? 'bg-purple-100 text-purple-600' : 'bg-blue-100 text-blue-600'}`}>
+                            <span className={`p-2 rounded ${doc.type === 'prescription' ? 'bg-green-100 text-green-600' : doc.type === 'lab_report' ? 'bg-purple-100 text-purple-600' : 'bg-accent text-primary'}`}>
                               {doc.type === 'prescription' ? <Pill className="h-4 w-4" /> : doc.type === 'lab_report' ? <TestTube className="h-4 w-4" /> : <FileText className="h-4 w-4" />}
                             </span>
                             <div>

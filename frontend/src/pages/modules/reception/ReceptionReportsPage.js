@@ -52,7 +52,7 @@ const ReceptionReportsPage = () => {
   };
 
   const statusColors = {
-    scheduled: 'bg-blue-100 text-blue-800',
+    scheduled: 'bg-accent text-primary',
     confirmed: 'bg-green-100 text-green-800',
     in_progress: 'bg-yellow-100 text-yellow-800',
     completed: 'bg-gray-100 text-gray-800',
@@ -101,7 +101,7 @@ const ReceptionReportsPage = () => {
       {loading ? (
         <Card>
           <CardContent className="p-8 text-center">
-            <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-blue-600" />
+            <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-primary" />
             <p className="text-gray-600">Loading report...</p>
           </CardContent>
         </Card>
@@ -136,7 +136,7 @@ const ReceptionReportsPage = () => {
                 <div className="flex items-center justify-between">
                   <div>
                     <p className="text-sm text-gray-500">Collected</p>
-                    <p className="text-3xl font-bold text-blue-600">₹{reportData.revenue?.total_collected?.toLocaleString()}</p>
+                    <p className="text-3xl font-bold text-primary">₹{reportData.revenue?.total_collected?.toLocaleString()}</p>
                   </div>
                   <CheckCircle className="h-10 w-10 text-blue-500 opacity-80" />
                 </div>
@@ -174,7 +174,7 @@ const ReceptionReportsPage = () => {
                         <div className="flex items-center gap-2">
                           <div className="w-32 bg-gray-200 rounded-full h-2">
                             <div
-                              className="bg-blue-500 h-2 rounded-full"
+                              className="bg-primary h-2 rounded-full"
                               style={{ width: `${(count / reportData.total_appointments) * 100}%` }}
                             />
                           </div>

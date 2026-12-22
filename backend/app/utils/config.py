@@ -1,5 +1,5 @@
 """
-Configuration manager for KT HEALTH ERP.
+Configuration manager for the hospital ERP.
 Reads/writes config.json which stores setup wizard choices.
 """
 import json
@@ -7,6 +7,7 @@ import os
 import shutil
 import datetime
 from app.utils.paths import get_data_dir, is_bundled, get_base_dir
+from app.brand import db_filename, db_backup_prefix
 
 
 CONFIG_FILENAME = "config.json"
@@ -167,8 +168,8 @@ def run_backup():
         return {"success": False, "error": "Database file not found", "results": []}
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_folder_name = f"kthealth_erp_backup_{timestamp}"
-    backup_db_name = f"kthealth_erp.db"
+    backup_folder_name = f"{db_backup_prefix()}_backup_{timestamp}"
+    backup_db_name = db_filename()
 
     from app.utils.backup_verify import verify_backup_artifact
 
@@ -248,7 +249,7 @@ def run_mirror_sync():
     if not os.path.isfile(db_path) or not backup_locations:
         return
 
-    mirror_db_name = "kthealth_erp.db"
+    mirror_db_name = db_filename()
     from app.utils.backup_verify import verify_backup_artifact
     from app.services.backup_audit import record_location_transition
 
@@ -262,7 +263,7 @@ def run_mirror_sync():
         prev_state = "ok" if loc_status.get("last_success") and not loc_status.get("last_error") else ("error" if loc_status.get("last_error") else "new")
         loc_status["last_attempt"] = datetime.datetime.now().isoformat()
         try:
-            mirror_dir = os.path.join(location, "kthealth_erp_mirror")
+            mirror_dir = os.path.join(location, f"{db_backup_prefix()}_mirror")
             os.makedirs(mirror_dir, exist_ok=True)
 
             dest_db = os.path.join(mirror_dir, mirror_db_name)
@@ -400,7 +401,11 @@ _snapshot_running = False
 _last_snapshot_time = None
 _last_snapshot_error = None
 
-SNAPSHOT_FOLDER = "kthealth_erp_snapshots"
+def snapshot_folder_name() -> str:
+    return f"{db_backup_prefix()}_snapshots"
+
+
+SNAPSHOT_FOLDER = snapshot_folder_name()
 
 
 def run_snapshot():
@@ -408,8 +413,8 @@ def run_snapshot():
     verify the written DB, then cleanup old snapshots.
 
     Snapshots are folders (not loose files) so they can carry uploads alongside
-    the DB. Layout: `<location>/kthealth_erp_snapshots/snapshot_YYYYMMDD_HHMMSS/
-    {kthealth_erp.db, kthealth_erp.db.verified.json, uploads/}`.
+    the DB. Layout: `<location>/{db_backup_prefix()}_snapshots/snapshot_YYYYMMDD_HHMMSS/
+    {{db_filename()}, {db_filename()}.verified.json, uploads/}`.
     """
     import sqlite3
     import shutil
@@ -435,7 +440,7 @@ def run_snapshot():
             snap_dir = os.path.join(snap_root, snap_name)
             os.makedirs(snap_dir, exist_ok=True)
 
-            dest_db = os.path.join(snap_dir, "kthealth_erp.db")
+            dest_db = os.path.join(snap_dir, db_filename())
             copy_sqlite_db(db_path, dest_db)
 
             if os.path.isdir(uploads_dir):
@@ -535,7 +540,7 @@ def get_snapshot_info(backup_locations):
             entry_path = os.path.join(snap_root, entry)
             # Folder layout (new)
             if os.path.isdir(entry_path) and entry.startswith("snapshot_"):
-                db_path = os.path.join(entry_path, "kthealth_erp.db")
+                db_path = os.path.join(entry_path, db_filename())
                 if not os.path.isfile(db_path):
                     continue
                 _push(

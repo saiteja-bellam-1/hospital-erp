@@ -16,7 +16,7 @@ const DischargeStepper = ({ step, maxReachable, onStepClick, isDischarged, hasGa
             onClick={() => clickable && onStepClick(s.id)}
             className={
               'flex items-center gap-1.5 rounded-full px-2 py-1 transition ' +
-              (active ? 'bg-blue-600 text-white' :
+              (active ? 'bg-primary text-white' :
                 done ? 'bg-green-100 text-green-800' :
                   skipped ? 'bg-gray-100 text-gray-400 line-through' :
                     'bg-gray-100 text-gray-600') +

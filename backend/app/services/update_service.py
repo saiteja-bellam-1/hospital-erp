@@ -1,4 +1,4 @@
-"""In-app self-update for the bundled KT HEALTH ERP Windows application.
+"""In-app self-update for the bundled hospital Windows application.
 
 Flow: list signed manifests published on GitHub Releases -> the operator
 picks a version -> download that installer -> verify its SHA-256 -> keep a
@@ -36,13 +36,14 @@ from app.version import APP_VERSION
 from app.licensing.crypto import verify_signed_manifest
 from app.utils.paths import get_data_dir, get_state_dir, is_bundled
 from app.utils.config import load_config, save_config, run_backup
+from app.brand import db_filename, db_backup_prefix, display_name, update_repo, updates_enabled
 
 logger = logging.getLogger(__name__)
 
 # GitHub repo that hosts the Releases (manifest.json + installer .exe assets).
 # Releases must be publicly downloadable. Override per-deployment with the
 # "update_repo" key in config.json.
-DEFAULT_UPDATE_REPO = "saiteja-bellam-1/KTH-releases"
+DEFAULT_UPDATE_REPO = update_repo()
 
 MANIFEST_ASSET = "manifest.json"
 HTTP_TIMEOUT = 20  # seconds for the manifest fetch
@@ -157,6 +158,8 @@ def plan_apply(current: str, target: str, restore_requested: bool, snapshot_vers
 # ----------------------------------------------------------------------------
 
 def _update_repo() -> str:
+    if not updates_enabled():
+        return ""
     return (load_config().get("update_repo") or DEFAULT_UPDATE_REPO).strip("/ ")
 
 
@@ -221,7 +224,7 @@ def list_snapshot_meta(root: str | None = None) -> dict:
     for name in os.listdir(root):
         folder = os.path.join(root, name)
         meta_path = os.path.join(folder, "meta.json")
-        db_path = os.path.join(folder, "kthealth_erp.db")
+        db_path = os.path.join(folder, db_filename())
         if not os.path.isdir(folder) or not os.path.isfile(db_path):
             continue
         meta = {"version": name, "taken_at": None, "bytes": os.path.getsize(db_path)}
@@ -243,7 +246,7 @@ def list_snapshot_meta(root: str | None = None) -> dict:
 
 
 def snapshot_database(src_db: str, dest_dir: str, version: str) -> dict:
-    """Online-safe copy of `src_db` into dest_dir/<version>/kthealth_erp.db.
+    """Online-safe copy of `src_db` into dest_dir/<version>/{db_filename()}.
 
     Writes to a partial file and replaces the previous copy only after the
     new file passes an integrity check, so a failed snapshot cannot destroy
@@ -254,7 +257,7 @@ def snapshot_database(src_db: str, dest_dir: str, version: str) -> dict:
     version = canonical_version(version)
     folder = os.path.join(dest_dir, version)
     os.makedirs(folder, exist_ok=True)
-    dest_db = os.path.join(folder, "kthealth_erp.db")
+    dest_db = os.path.join(folder, db_filename())
     partial = dest_db + ".partial"
     src = sqlite3.connect(src_db)
     try:
@@ -437,7 +440,7 @@ def consume_pending_version_change() -> str | None:
         )
 
     from app.utils.paths import get_db_path
-    snapshot_db = os.path.join(folder, canonical_version(from_version), "kthealth_erp.db")
+    snapshot_db = os.path.join(folder, canonical_version(from_version), db_filename())
     try:
         restore_database_file(snapshot_db, get_db_path())
     except Exception as e:
@@ -537,7 +540,7 @@ def _replace_live_database(version: str) -> None:
     from app.utils.paths import get_db_path
 
     version = canonical_version(version)
-    snapshot_db = os.path.join(_rollbacks_dir(), version, "kthealth_erp.db")
+    snapshot_db = os.path.join(_rollbacks_dir(), version, db_filename())
     if not os.path.isfile(snapshot_db):
         raise RuntimeError(f"No saved database from version {version}")
     reinitialize_engine()
@@ -577,7 +580,7 @@ def _undo_database_swap(version: str) -> None:
     from app.utils.paths import get_db_path
 
     version = canonical_version(version)
-    snapshot_db = os.path.join(_rollbacks_dir(), version, "kthealth_erp.db")
+    snapshot_db = os.path.join(_rollbacks_dir(), version, db_filename())
     try:
         reinitialize_engine()
         restore_database_file(snapshot_db, get_db_path())
@@ -803,6 +806,14 @@ def check_for_update() -> dict:
     version. Returns a status dict; never raises for an offline box — the
     error is in the payload.
     """
+    if not updates_enabled() or not _update_repo():
+        return {
+            "current_version": get_current_version(),
+            "update_available": False,
+            "latest_version": None,
+            "releases": [],
+            "error": f"Online updates are not configured for {display_name()}.",
+        }
     current = get_current_version()
     loaded = refresh_catalog()
     entries = list(loaded["by_version"].values())

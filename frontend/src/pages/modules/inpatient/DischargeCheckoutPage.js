@@ -32,7 +32,7 @@ const Stat = ({ label, value, tone }) => (
     <div className="text-[11px] text-gray-500 uppercase tracking-wide">{label}</div>
     <div className={
       'text-sm font-semibold ' +
-      (tone === 'red' ? 'text-red-600' : tone === 'blue' ? 'text-blue-600'
+      (tone === 'red' ? 'text-red-600' : tone === 'blue' ? 'text-primary'
         : tone === 'green' ? 'text-green-600' : 'text-gray-900')
     }>{value}</div>
   </div>
@@ -159,9 +159,9 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
             {checkoutOwes > 0.01
               ? <Badge className="bg-red-100 text-red-800">Owes {rupee(checkoutOwes)}</Badge>
               : checkoutOwes < -0.01
-                ? <Badge className="bg-blue-100 text-blue-800">Credit {rupee(Math.abs(checkoutOwes))}</Badge>
+                ? <Badge className="bg-accent text-primary">Credit {rupee(Math.abs(checkoutOwes))}</Badge>
                 : <Badge className="bg-green-100 text-green-800">Settled</Badge>}
-            {finalBill && <Badge className="bg-blue-100 text-blue-800 text-xs">{finalBill.bill_number}</Badge>}
+            {finalBill && <Badge className="bg-accent text-primary text-xs">{finalBill.bill_number}</Badge>}
             {gatePass && <Badge className="bg-purple-100 text-purple-800">{gatePass.pass_number}</Badge>}
           </div>
         </div>
@@ -240,7 +240,7 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
                   <span>{account?.direction === 'refund' ? 'Refund due' : account?.direction === 'collect' ? 'Pending payment' : 'Balance'}</span>
                   <b className={
                     account?.direction === 'collect' ? 'text-red-600'
-                      : account?.direction === 'refund' ? 'text-blue-600' : 'text-green-600'
+                      : account?.direction === 'refund' ? 'text-primary' : 'text-green-600'
                   }>{rupee(account?.amount || 0)}</b>
                 </div>
                 {account?.direction !== 'none' && settleForm && (
@@ -308,7 +308,7 @@ const CheckoutFlow = ({ admissionId, onBack, permissions, onDeathDischarge, doct
                       <div key={d.id} className="flex justify-between items-center px-3 py-1 border-t">
                         <span>{d.deposit_number} · {d.payment_method}</span>
                         <span className="flex items-center gap-1">
-                          <span className={d.deposit_type === 'refund' ? 'text-blue-700' : ''}>
+                          <span className={d.deposit_type === 'refund' ? 'text-primary' : ''}>
                             {d.deposit_type === 'refund' ? '-' : ''}{rupee(d.amount)}
                           </span>
                           <FinanceRowActions kind="deposit" row={d} openOverride={openOverride} />

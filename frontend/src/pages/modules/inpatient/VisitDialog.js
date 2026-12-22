@@ -23,7 +23,7 @@ const TYPE_CARDS = [
 
 const colorClasses = (color, selected) => {
   const map = {
-    blue:  selected ? 'border-blue-500 bg-blue-50 text-blue-800'   : 'border-gray-200 hover:border-blue-300',
+    blue:  selected ? 'border-primary bg-accent text-primary'   : 'border-gray-200 hover:border-primary/40',
     amber: selected ? 'border-amber-500 bg-amber-50 text-amber-800' : 'border-gray-200 hover:border-amber-300',
     pink:  selected ? 'border-pink-500 bg-pink-50 text-pink-800'    : 'border-gray-200 hover:border-pink-300',
   };

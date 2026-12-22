@@ -7,8 +7,9 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models.hospital import Hospital
+from app.brand import display_name
 
-DEFAULT_APP_NAME = "KT HEALTH ERP"
+DEFAULT_APP_NAME = display_name()
 
 # Landscape wordmarks (login / nav). Portrait logos overflow the header.
 LOGO_CONSTRAINTS = {

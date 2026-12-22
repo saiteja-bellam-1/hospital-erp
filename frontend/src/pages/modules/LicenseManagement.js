@@ -6,6 +6,7 @@ import { Upload, Shield, CheckCircle, AlertTriangle, XCircle, Clock, Cpu, Send, 
 import axios from 'axios';
 import { invalidateEnabledModules } from '../../utils/enabledModules';
 import { phoneTel } from '../../utils/supportContact';
+import brand from '../../brand';
 
 const LicenseManagement = () => {
   const [license, setLicense] = useState(null);
@@ -131,7 +132,7 @@ const LicenseManagement = () => {
       grace_period: { variant: 'default', className: 'bg-red-100 text-red-800', icon: <Clock className="h-3 w-3" />, label: 'Grace Period' },
       expired: { variant: 'destructive', className: '', icon: <XCircle className="h-3 w-3" />, label: 'Expired' },
       machine_mismatch: { variant: 'destructive', className: '', icon: <Cpu className="h-3 w-3" />, label: 'Machine Mismatch' },
-      trial: { variant: 'default', className: 'bg-blue-100 text-blue-800', icon: <Clock className="h-3 w-3" />, label: 'Trial' },
+      trial: { variant: 'default', className: 'bg-accent text-primary', icon: <Clock className="h-3 w-3" />, label: 'Trial' },
       trial_expired: { variant: 'default', className: 'bg-amber-100 text-amber-800', icon: <AlertTriangle className="h-3 w-3" />, label: 'Trial Ended' },
       no_license: { variant: 'secondary', className: '', icon: <Shield className="h-3 w-3" />, label: 'No License' },
     };
@@ -165,7 +166,7 @@ const LicenseManagement = () => {
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Machine ID</CardTitle>
-            <CardDescription>Share this ID with KT Health Soft to get your license file</CardDescription>
+            <CardDescription>Share this ID with {brand.publisher} to get your license file</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-4">
@@ -219,7 +220,7 @@ const LicenseManagement = () => {
               </div>
               <div>
                 <p className="text-sm text-gray-500">Days Remaining</p>
-                <p className={`font-medium ${license?.status === 'trial_expired' ? 'text-amber-700' : license?.days_remaining <= 0 ? 'text-red-600' : 'text-blue-700'}`}>
+                <p className={`font-medium ${license?.status === 'trial_expired' ? 'text-amber-700' : license?.days_remaining <= 0 ? 'text-red-600' : 'text-primary'}`}>
                   {license?.status === 'trial_expired' ? 'Trial ended' : `${license?.days_remaining} days`}
                 </p>
               </div>
@@ -285,7 +286,7 @@ const LicenseManagement = () => {
       {license?.message && (
         <Card>
           <CardContent className="pt-6">
-            <p className={`text-sm ${license.status === 'active' ? 'text-green-700' : license.status === 'trial' ? 'text-blue-800' : license.status === 'trial_expired' ? 'text-amber-800' : license.status === 'expiring_soon' ? 'text-yellow-700' : 'text-red-700'}`}>
+            <p className={`text-sm ${license.status === 'active' ? 'text-green-700' : license.status === 'trial' ? 'text-primary' : license.status === 'trial_expired' ? 'text-amber-800' : license.status === 'expiring_soon' ? 'text-yellow-700' : 'text-red-700'}`}>
               {license.message}
               {license.status === 'trial_expired' && license.support_contact?.name && (
                 <>

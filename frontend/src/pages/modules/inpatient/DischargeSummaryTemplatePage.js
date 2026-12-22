@@ -391,7 +391,7 @@ const DischargeSummaryTemplatePage = () => {
                 <li
                   key={block.id}
                   className={`px-2 py-2 flex items-center gap-1 cursor-pointer ${
-                    selectedId === block.id ? 'bg-blue-50' : 'hover:bg-gray-50'
+                    selectedId === block.id ? 'bg-accent' : 'hover:bg-gray-50'
                   }`}
                   onClick={() => setSelectedId(block.id)}
                 >

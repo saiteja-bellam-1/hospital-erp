@@ -191,12 +191,12 @@ const BulkUserImportDialog = ({ open, onOpenChange, onImported }) => {
           </div>
 
           {/* Format hint */}
-          <div className="rounded-md border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900 flex items-start gap-2">
+          <div className="rounded-md border border-primary/20 bg-accent p-3 text-sm text-primary flex items-start gap-2">
             <Icon className="h-4 w-4 mt-0.5 shrink-0" />
             <div>
               <div className="font-medium mb-1">{meta.label} Excel / CSV format</div>
               <div className="text-xs leading-relaxed">{meta.description}</div>
-              <div className="text-xs mt-1 text-blue-800">
+              <div className="text-xs mt-1 text-primary">
                 Passwords are hashed before storage. Every imported user is forced to
                 change their password on first login.
               </div>

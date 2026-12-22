@@ -15,11 +15,20 @@
 ;
 ; Build with build_installer.bat after build_exe.bat + build_dbcheck.bat.
 
-#define AppName        "KT HEALTH ERP"
-#define AppPublisher   "KT Health Soft"
-#define AppExeName     "KTHEALTHERP.exe"
+#if FileExists("brand.iss")
+  #include "brand.iss"
+#else
+  #define AppName        "KT HEALTH ERP"
+  #define AppPublisher   "KT Health Soft"
+  #define AppExeName     "KTHEALTHERP.exe"
+  #define AppId          "{{8BC2E1C5-7DBA-4F4D-9B1E-6A3F2A4D0001}"
+  #define InstallDir     "KTHEALTHERP"
+  #define InstallerBase  "KTHEALTHERP_Setup"
+  #define FirewallRule   "KT HEALTH ERP"
+  #define SupportUrl     "https://kthealthsoft.com"
+  #define DbFileName     "kthealth_erp.db"
+#endif
 #define DbCheckExe     "dbcheck.exe"
-#define AppId          "{{8BC2E1C5-7DBA-4F4D-9B1E-6A3F2A4D0001}"
 #ifndef AppVersion
   #define AppVersion   "1.1.0"
 #endif
@@ -29,15 +38,15 @@ AppId={#AppId}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
-AppPublisherURL=https://kthealthsoft.com
-DefaultDirName={autopf}\KTHEALTHERP
+AppPublisherURL={#SupportUrl}
+DefaultDirName={autopf}\{#InstallDir}
 DefaultGroupName={#AppName}
 DisableDirPage=no
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 OutputDir=..\backend\dist\installer
-OutputBaseFilename=KTHEALTHERP_Setup_{#AppVersion}
+OutputBaseFilename={#InstallerBase}_{#AppVersion}
 SetupIconFile=..\backend\assets\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -84,7 +93,7 @@ Name: "{commondesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilenam
 [Run]
 ; Open firewall port range used by launcher.find_free_port (8000-8020) for LAN
 ; access. Fresh install only — the rule persists across upgrades.
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""KT HEALTH ERP"" dir=in action=allow protocol=TCP localport=8000-8020"; Flags: runhidden; Tasks: firewall; Check: GetIsFreshInstall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""{#FirewallRule}"" dir=in action=allow protocol=TCP localport=8000-8020"; Flags: runhidden; Tasks: firewall; Check: GetIsFreshInstall
 ; Fresh install: offer "Launch now" on the Finished page (interactive only).
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName} now"; Flags: nowait postinstall skipifsilent; Check: GetIsFreshInstall
 ; Upgrade / self-update: relaunch after a short delay so the replaced .exe
@@ -96,7 +105,7 @@ Filename: "{cmd}"; Parameters: "/C ping 127.0.0.1 -n 6 > nul && start """" /D ""
 Type: filesandordirs; Name: "{app}\whatsapp-sidecar"
 
 [UninstallRun]
-Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""KT HEALTH ERP"""; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""{#FirewallRule}"""; Flags: runhidden
 
 [UninstallDelete]
 ; Leave data\ behind by default — it contains the customer DB, uploads,
@@ -1214,7 +1223,7 @@ begin
   end;
   if (not IsUpgrade) and IsWin64 then
   begin
-    Loc := ExpandConstant('{commonpf64}\KTHEALTHERP');
+    Loc := ExpandConstant('{commonpf64}\{#InstallDir}');
     if FileExists(AddBackslash(Loc) + '{#AppExeName}') then
     begin
       IsUpgrade := True;
@@ -1223,7 +1232,7 @@ begin
   end;
   if not IsUpgrade then
   begin
-    Loc := ExpandConstant('{commonpf32}\KTHEALTHERP');
+    Loc := ExpandConstant('{commonpf32}\{#InstallDir}');
     if FileExists(AddBackslash(Loc) + '{#AppExeName}') then
     begin
       IsUpgrade := True;
@@ -1269,7 +1278,7 @@ begin
   // The self-update flow exits the running backend just before launching this
   // installer. Wait for the .exe lock to clear so the file copy doesn't race
   // the dying process; CloseApplications=yes is the backstop if it doesn't.
-  ExePath := AddBackslash(ExistingAppDir) + 'KTHEALTHERP.exe';
+  ExePath := AddBackslash(ExistingAppDir) + '{#AppExeName}';
   if not FileExists(ExePath) then
     Exit;
   Waited := 0;
@@ -1298,7 +1307,7 @@ begin
   begin
     DbCheckOk := True;
     DbCheckMemo.Lines.Add('');
-    DbCheckMemo.Lines.Add('OK — folder contains a valid KT HEALTH ERP database.');
+    DbCheckMemo.Lines.Add('OK — folder contains a valid {#AppName} database.');
     DbCheckMemo.Lines.Add('');
     DbCheckMemo.Lines.Add(Output);
   end
@@ -1357,7 +1366,7 @@ begin
       if RunDbCheck('check-db ' + QuoteArg(EdNewDataDir.Text), Output) and JsonHasOkTrue(Output) then
       begin
         if MsgBox(
-          'This folder already contains a KT HEALTH ERP database. A fresh ' +
+          'This folder already contains a {#AppName} database. A fresh ' +
           'install will reuse the existing database file and may corrupt ' +
           'in-flight data.' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
           'Continue anyway?' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
@@ -1391,9 +1400,9 @@ begin
         Result := False; Exit;
       end;
       // target folder must not already contain a kthealth_erp.db
-      if FileExists(AddBackslash(EdRestoreDataDir.Text) + 'kthealth_erp.db') then
+      if FileExists(AddBackslash(EdRestoreDataDir.Text) + '{#DbFileName}') then
       begin
-        MsgBox('Target folder already contains a kthealth_erp.db. Pick an empty folder ' +
+        MsgBox('Target folder already contains a {#DbFileName}. Pick an empty folder ' +
                'or choose "Use existing data folder" instead.', mbError, MB_OK);
         Result := False; Exit;
       end;

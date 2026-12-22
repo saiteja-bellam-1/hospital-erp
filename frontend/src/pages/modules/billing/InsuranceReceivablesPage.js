@@ -53,7 +53,7 @@ function errorMessage(err, fallback) {
 
 function statusBadge(status) {
   if (status === 'received') return <Badge className="bg-green-100 text-green-800 hover:bg-green-100">Received</Badge>;
-  if (status === 'partial') return <Badge className="bg-blue-100 text-blue-800 hover:bg-blue-100">Part received</Badge>;
+  if (status === 'partial') return <Badge className="bg-accent text-primary hover:bg-accent">Part received</Badge>;
   return <Badge className="bg-amber-100 text-amber-900 hover:bg-amber-100">Awaiting</Badge>;
 }
 

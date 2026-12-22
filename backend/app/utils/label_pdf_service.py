@@ -19,6 +19,7 @@ from app.utils.barcode_draw import (
     resolve_label_symbology,
 )
 from app.utils.pdf_settings import apply_thermal_roll_layout
+from app.brand import display_name
 
 # Shares of the full sticker. The barcode band is whatever remains, so a
 # 38×25 mm sticker and a 70×40 mm sticker keep the same arrangement.
@@ -742,7 +743,7 @@ def _draw_test_label(
     title_baseline = usable_top - asc(title_pt)
     meta_baseline = title_baseline - 2.2 * mm
     c.setFont("Helvetica-Bold", title_pt)
-    c.drawString(x0 + pad, title_baseline, "KT HEALTH — TEST LABEL")
+    c.drawString(x0 + pad, title_baseline, f"{display_name()} — TEST LABEL")
     c.setFont("Helvetica", meta_pt)
     c.drawString(
         x0 + pad,
@@ -1218,7 +1219,7 @@ def _html_test_sticker(layout: LabelLayoutConfig, bands: StickerBands) -> str:
         f'<div class="sticker test">'
         f'<div class="zone-header">'
         f'<div class="ruler">{ticks}</div>'
-        f'<div class="name">KT HEALTH — TEST LABEL</div>'
+        f'<div class="name">{display_name()} — TEST LABEL</div>'
         f'<div class="meta">Configured {layout.width_mm:.1f}×{layout.height_mm:.1f} mm</div>'
         f'</div>'
         f'{bar}'

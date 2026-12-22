@@ -74,7 +74,7 @@ export default function MedicineLookupInput({
           {results.map(m => (
             <div
               key={m.id}
-              className="px-3 py-1.5 hover:bg-blue-50 cursor-pointer text-xs"
+              className="px-3 py-1.5 hover:bg-accent cursor-pointer text-xs"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => pick(m)}
             >

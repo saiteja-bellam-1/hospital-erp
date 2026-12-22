@@ -144,7 +144,7 @@ export default function TransferEntry() {
       <h1 className="text-2xl font-bold">Stock Transfer</h1>
       <p className="text-gray-600">Move stock from master pharmacy to a satellite store.</p>
       {prefill.medicineName && (
-        <p className="text-sm text-blue-700">
+        <p className="text-sm text-primary">
           Pre-filled for POS: {prefill.medicineName} (qty {prefill.qty || 1})
         </p>
       )}

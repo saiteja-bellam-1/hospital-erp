@@ -9,9 +9,9 @@ const LicenseBanner = ({ licenseStatus }) => {
 
   const configs = {
     trial: {
-      bg: 'bg-blue-50 border-blue-300',
-      text: 'text-blue-900',
-      icon: <Info className="h-4 w-4 text-blue-600" />,
+      bg: 'bg-accent border-primary/40',
+      text: 'text-primary',
+      icon: <Info className="h-4 w-4 text-primary" />,
     },
     trial_expired: {
       bg: 'bg-amber-50 border-amber-300',

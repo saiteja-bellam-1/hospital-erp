@@ -94,7 +94,7 @@ function BillSection({ rows, emptyLabel, detailHeading, formatCurrency, formatDa
                   <p>{rate.title}</p>
                   {rate.pct && <p className="text-xs text-gray-500">{rate.pct}</p>}
                 </td>
-                <td className="px-3 py-2.5 align-top text-right font-medium text-blue-700 whitespace-nowrap">
+                <td className="px-3 py-2.5 align-top text-right font-medium text-primary whitespace-nowrap">
                   {formatCurrency(b.commission)}
                 </td>
                 <td className="px-3 py-2.5 align-top text-right whitespace-nowrap">
@@ -438,7 +438,7 @@ const ReferralManagementPage = () => {
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <Card><CardContent className="pt-4 pb-3 text-center">
             <p className="text-xs text-gray-500">Commission earned</p>
-            <p className="text-xl font-bold text-blue-600">{formatCurrency(s.total_commission_earned)}</p>
+            <p className="text-xl font-bold text-primary">{formatCurrency(s.total_commission_earned)}</p>
           </CardContent></Card>
           <Card><CardContent className="pt-4 pb-3 text-center">
             <p className="text-xs text-gray-500">Paid out</p>
@@ -487,7 +487,7 @@ const ReferralManagementPage = () => {
                           {formatCurrency(row.billed)}
                           {row.base !== row.billed && <p className="text-[10px] text-gray-500">base {formatCurrency(row.base)}</p>}
                         </td>
-                        <td className="px-3 py-2 text-right font-medium text-blue-700">{formatCurrency(row.commission)}</td>
+                        <td className="px-3 py-2 text-right font-medium text-primary">{formatCurrency(row.commission)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -606,7 +606,7 @@ const ReferralManagementPage = () => {
         </CardContent></Card>
         <Card><CardContent className="pt-4 pb-3">
           <p className="text-xs text-gray-500">Commission earned</p>
-          <p className="text-2xl font-bold text-blue-600">{formatCurrency(dashboard.commission_earned)}</p>
+          <p className="text-2xl font-bold text-primary">{formatCurrency(dashboard.commission_earned)}</p>
         </CardContent></Card>
         <Card><CardContent className="pt-4 pb-3">
           <p className="text-xs text-gray-500">Commission paid</p>

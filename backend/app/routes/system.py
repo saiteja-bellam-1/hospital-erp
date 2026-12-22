@@ -321,7 +321,7 @@ async def download_desktop_shortcut(request: Request, current_user: User = Depen
         content=url_content,
         media_type="application/internet-shortcut",
         headers={
-            "Content-Disposition": 'attachment; filename="KT HEALTH ERP.url"',
+            "Content-Disposition": f'attachment; filename="{__import__("app.brand", fromlist=["display_name"]).display_name()}.url"',
         }
     )
 

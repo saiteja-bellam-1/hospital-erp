@@ -11,6 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/ca
 import { Input } from '../../components/ui/input';
 import { Stepper } from '../../components/ui/stepper';
 import { Textarea } from '../../components/ui/textarea';
+import brand from '../../brand';
 
 const PRE_FLIGHT = [
   'Hospital legal name, address, registration/tax details and contact information',
@@ -420,7 +421,7 @@ export default function SetupWizard() {
   if (!status) {
     return (
       <div className="flex min-h-[50vh] items-center justify-center">
-        {error ? <p className="text-sm text-red-600">{error}</p> : <Loader2 className="h-7 w-7 animate-spin text-blue-600" />}
+        {error ? <p className="text-sm text-red-600">{error}</p> : <Loader2 className="h-7 w-7 animate-spin text-primary" />}
       </div>
     );
   }
@@ -478,13 +479,13 @@ export default function SetupWizard() {
                 </div>
               ))}
             </div>
-            <div className="rounded-lg border border-blue-100 bg-blue-50/60 p-4">
+            <div className="rounded-lg border border-primary/20 bg-accent p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="font-medium text-slate-800">Sample spreadsheet files</p>
                   <p className="text-xs text-slate-500">Download all files together or choose an individual template.</p>
                 </div>
-                <Button onClick={() => download('/api/onboarding/templates/all.zip', 'kthealth_setup_templates.zip')}>
+                <Button onClick={() => download('/api/onboarding/templates/all.zip', brand.id === 'kt' ? 'kthealth_setup_templates.zip' : `${brand.id}_setup_templates.zip`)}>
                   <Download className="mr-2 h-4 w-4" /> Download all
                 </Button>
               </div>

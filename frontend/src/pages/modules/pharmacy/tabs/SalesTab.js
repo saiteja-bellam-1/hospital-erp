@@ -150,7 +150,7 @@ export default function SalesTab() {
                       {s.status === 'completed' && hasPerm('edit_sale') && (
                         <Button size="sm" variant="ghost" title="Edit sale"
                           onClick={() => navigate(`/dashboard/pharmacy/sales-counter/${s.id}/edit`)}>
-                          <Pencil className="h-3 w-3 text-blue-600" />
+                          <Pencil className="h-3 w-3 text-primary" />
                         </Button>
                       )}
                       {s.status === 'completed' && (

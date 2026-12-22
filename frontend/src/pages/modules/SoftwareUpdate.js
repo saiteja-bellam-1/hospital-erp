@@ -8,6 +8,7 @@ import {
   DownloadCloud, RefreshCw, CheckCircle2, AlertTriangle, Loader2,
   Upload, Rocket, ShieldCheck, PowerOff, Undo2,
 } from 'lucide-react';
+import brand from '../../brand';
 
 const fmtBytes = (n) => {
   const b = Number(n) || 0;
@@ -191,7 +192,7 @@ const SoftwareUpdate = () => {
       <div className="max-w-2xl mx-auto p-6">
         <Card>
           <CardContent className="py-12 text-center space-y-3">
-            <Loader2 className="h-10 w-10 mx-auto animate-spin text-blue-600" />
+            <Loader2 className="h-10 w-10 mx-auto animate-spin text-primary" />
             <h2 className="text-lg font-semibold">
               {applyMode === 'rollback' ? 'Restoring version…' : 'Installing update…'}
             </h2>
@@ -214,7 +215,7 @@ const SoftwareUpdate = () => {
             <PowerOff className="h-10 w-10 mx-auto text-red-600" />
             <h2 className="text-lg font-semibold">Server is shutting down…</h2>
             <p className="text-sm text-gray-600">
-              KT HEALTH ERP has stopped. To use it again, start it from the
+              {brand.displayName} has stopped. To use it again, start it from the
               desktop or Start Menu icon on the server computer.
             </p>
           </CardContent>
@@ -238,7 +239,7 @@ const SoftwareUpdate = () => {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheck className="h-5 w-5 text-blue-600" /> Installed version
+            <ShieldCheck className="h-5 w-5 text-primary" /> Installed version
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -284,14 +285,14 @@ const SoftwareUpdate = () => {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <DownloadCloud className="h-5 w-5 text-blue-600" /> Versions
+            <DownloadCloud className="h-5 w-5 text-primary" /> Versions
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           {isDownloading && (
             <div className="space-y-1">
               <div className="h-2 bg-gray-200 rounded overflow-hidden">
-                <div className="h-full bg-blue-600 transition-all" style={{ width: `${pct}%` }} />
+                <div className="h-full bg-primary transition-all" style={{ width: `${pct}%` }} />
               </div>
               <p className="text-xs text-gray-500">
                 {st === 'verifying'
@@ -465,7 +466,7 @@ const SoftwareUpdate = () => {
         <CardContent className="space-y-3">
           <p className="text-xs text-gray-500">
             No internet on this machine? Get the installer and its
-            <span className="font-mono"> manifest.json</span> from KT Health Soft,
+            <span className="font-mono"> manifest.json</span> from {brand.publisher},
             then upload both here. They are signature-verified before install.
             An older installer is accepted only when a database copy from that
             version is already saved.
@@ -502,7 +503,7 @@ const SoftwareUpdate = () => {
         </CardHeader>
         <CardContent className="space-y-3">
           <p className="text-xs text-gray-500">
-            Stops the KT HEALTH ERP server. Everyone on the network loses
+            Stops the {brand.displayName} server. Everyone on the network loses
             access until it is started again from the desktop or Start Menu
             icon on the server computer.
           </p>

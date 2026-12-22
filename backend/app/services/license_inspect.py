@@ -146,6 +146,13 @@ def inspect_license_file(file_content: str) -> dict:
             "error": str(e),
         }
 
+    from app.brand import display_name, license_matches_brand
+    if not license_matches_brand(license_data):
+        return {
+            "valid_signature": False,
+            "error": f"This license is not valid for {display_name()}.",
+        }
+
     license_machine_id = license_data.get("machine_id") or ""
     current_machine_id = get_machine_id()
     machine_match = (not license_machine_id) or (license_machine_id == current_machine_id)

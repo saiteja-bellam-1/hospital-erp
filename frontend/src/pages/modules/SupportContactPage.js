@@ -29,7 +29,7 @@ const SupportContactPage = ({ contact }) => {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Building2 className="h-5 w-5 text-blue-600" />
+            <Building2 className="h-5 w-5 text-primary" />
             {contact.name}
           </CardTitle>
         </CardHeader>

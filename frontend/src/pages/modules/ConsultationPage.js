@@ -940,7 +940,7 @@ const ConsultationPage = () => {
                 </table>
                 <div className="px-3 py-2 bg-gray-50 border-t">
                   <button type="button" onClick={addMedication}
-                    className="text-xs text-blue-600 hover:text-blue-800 font-medium">
+                    className="text-xs text-primary hover:text-primary font-medium">
                     + Add Medicine
                   </button>
                 </div>
@@ -1040,8 +1040,8 @@ const ConsultationPage = () => {
               </div>
 
               {(selectedLabTests.length > 0 || customLabTests.length > 0) && (
-                <div className="bg-blue-50 p-2 rounded-lg">
-                  <p className="text-sm text-blue-700 font-medium mb-1">{selectedLabTests.length + customLabTests.length} test(s) selected</p>
+                <div className="bg-accent p-2 rounded-lg">
+                  <p className="text-sm text-primary font-medium mb-1">{selectedLabTests.length + customLabTests.length} test(s) selected</p>
                   <div className="flex flex-wrap gap-1">
                     {selectedLabTests.map(id => {
                       const t = availableLabTests.find(t => t.id === id);
@@ -1073,7 +1073,7 @@ const ConsultationPage = () => {
                   <p className="text-center text-gray-500 py-6 text-sm">No tests available.</p>
                 ) : filteredLabTests.map(test => (
                   <div key={test.id}
-                    className={`flex items-center p-3 border-b last:border-0 cursor-pointer hover:bg-gray-50 ${selectedLabTests.includes(test.id) ? 'bg-blue-50' : ''}`}
+                    className={`flex items-center p-3 border-b last:border-0 cursor-pointer hover:bg-gray-50 ${selectedLabTests.includes(test.id) ? 'bg-accent' : ''}`}
                     onClick={() => toggleLabTestSelection(test.id)}>
                     <input type="checkbox" checked={selectedLabTests.includes(test.id)} readOnly className="rounded mr-3" />
                     <div>
@@ -1128,7 +1128,7 @@ const ConsultationPage = () => {
                       <Badge className={
                         order.status === 'processing' ? 'bg-purple-100 text-purple-700' :
                         order.status === 'collected' ? 'bg-yellow-100 text-yellow-700' :
-                        'bg-blue-100 text-blue-700'
+                        'bg-accent text-primary'
                       }>{order.status}</Badge>
                     </div>
                   ))}
@@ -1218,7 +1218,7 @@ const ConsultationPage = () => {
                               <Badge className={
                                 order.status === 'processing' ? 'bg-purple-100 text-purple-700' :
                                 order.status === 'collected' ? 'bg-yellow-100 text-yellow-700' :
-                                'bg-blue-100 text-blue-700'
+                                'bg-accent text-primary'
                               }>{order.status}</Badge>
                             </div>
                           ))}
@@ -1421,7 +1421,7 @@ const ConsultationPage = () => {
                               <Badge variant="outline" className="text-xs">{consult.consultation_type}</Badge>
                               <Badge className={
                                 consult.status === 'completed' ? 'bg-green-100 text-green-700 text-xs' :
-                                consult.status === 'ongoing' ? 'bg-blue-100 text-blue-700 text-xs' :
+                                consult.status === 'ongoing' ? 'bg-accent text-primary text-xs' :
                                 'bg-gray-100 text-gray-600 text-xs'
                               }>{consult.status}</Badge>
                             </div>

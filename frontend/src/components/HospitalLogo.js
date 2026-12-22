@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import defaultLogo from '../assets/Final Logo KT (1).jpg';
+import defaultLogo from '../assets/brand-logo.jpg';
 import { useBranding } from '../contexts/BrandingContext';
 
 const VARIANT_CLASS = {

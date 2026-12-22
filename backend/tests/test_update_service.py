@@ -10,7 +10,10 @@ import sqlite3
 
 import pytest
 
+from app.brand import db_filename
 from app.services import update_service as upd
+
+DB_NAME = db_filename()
 
 
 def _db(path, name):
@@ -70,11 +73,11 @@ def test_plan_apply_upgrade_keeps_live_database_unless_asked():
 
 
 def test_snapshot_roundtrip_restores_saved_rows(tmp_path):
-    live = str(tmp_path / "kthealth_erp.db")
+    live = str(tmp_path / DB_NAME)
     _db(live, "before")
     meta = upd.snapshot_database(live, str(tmp_path / "rollbacks"), "v1.2.0")
     assert meta["version"] == "1.2.0"
-    assert os.path.isfile(tmp_path / "rollbacks" / "1.2.0" / "kthealth_erp.db")
+    assert os.path.isfile(tmp_path / "rollbacks" / "1.2.0" / DB_NAME)
 
     conn = sqlite3.connect(live)
     conn.execute("UPDATE users SET name = 'after'")
@@ -82,7 +85,7 @@ def test_snapshot_roundtrip_restores_saved_rows(tmp_path):
     conn.close()
     assert _name(live) == "after"
 
-    snap = str(tmp_path / "rollbacks" / "1.2.0" / "kthealth_erp.db")
+    snap = str(tmp_path / "rollbacks" / "1.2.0" / DB_NAME)
     upd.restore_database_file(snap, live)
     assert _name(live) == "before"
 
@@ -98,7 +101,7 @@ def test_prune_keeps_protected_oldest_version(tmp_path):
     ):
         folder = root / version
         folder.mkdir()
-        (folder / "kthealth_erp.db").write_bytes(b"x")
+        (folder / DB_NAME).write_bytes(b"x")
         (folder / "meta.json").write_text(json.dumps({"version": version, "taken_at": taken}))
 
     removed = upd.prune_snapshots(str(root), keep=2, protect={"1.0.0", "1.3.0"})
@@ -151,7 +154,7 @@ def test_dedupe_keeps_later_release_date():
 
 
 def test_pending_restore_is_undone_when_the_program_did_not_change(tmp_path, monkeypatch):
-    live = str(tmp_path / "kthealth_erp.db")
+    live = str(tmp_path / DB_NAME)
     _db(live, "original")
     upd.snapshot_database(live, str(tmp_path / "rollbacks"), "1.2.2")
     conn = sqlite3.connect(live)
@@ -171,7 +174,7 @@ def test_pending_restore_is_undone_when_the_program_did_not_change(tmp_path, mon
 
 
 def test_pending_restore_is_cleared_when_the_program_changed(tmp_path, monkeypatch):
-    live = str(tmp_path / "kthealth_erp.db")
+    live = str(tmp_path / DB_NAME)
     _db(live, "kept")
     rollbacks = tmp_path / "rollbacks"
     rollbacks.mkdir()

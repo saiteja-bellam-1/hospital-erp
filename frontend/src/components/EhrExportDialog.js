@@ -117,7 +117,7 @@ const EhrExportDialog = ({
             <p className="text-sm font-medium text-gray-700">Tabs to download</p>
             <button
               type="button"
-              className="text-xs text-blue-600 hover:underline"
+              className="text-xs text-primary hover:underline"
               onClick={toggleAll}
             >
               {allSelected ? 'Clear all' : 'Select all'}

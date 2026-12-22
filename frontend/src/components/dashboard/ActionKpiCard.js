@@ -30,9 +30,9 @@ export default function ActionKpiCard({
     },
     blue: {
       card: 'from-blue-50 to-white',
-      label: 'text-blue-600',
-      iconBg: 'bg-blue-100',
-      icon: 'text-blue-600',
+      label: 'text-primary',
+      iconBg: 'bg-accent',
+      icon: 'text-primary',
     },
     amber: {
       card: 'from-amber-50 to-white',

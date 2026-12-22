@@ -539,7 +539,7 @@ const AdminModule = () => {
                     <h3 className="font-medium">{module.display_name}</h3>
                     <p className="text-sm text-gray-600">{module.description}</p>
                     {module.is_always_enabled && (
-                      <p className="text-xs text-blue-600 mt-1">Always enabled</p>
+                      <p className="text-xs text-primary mt-1">Always enabled</p>
                     )}
                     {!module.is_licensed && (
                       <p className="text-xs text-red-600 mt-1">Not included in license</p>
@@ -733,7 +733,7 @@ const AdminModule = () => {
                       return (
                         <label key={role.id}
                           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm cursor-pointer border transition-colors ${
-                            checked ? 'bg-blue-50 border-blue-300 text-blue-700' : 'bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100'
+                            checked ? 'bg-accent border-primary/40 text-primary' : 'bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100'
                           }`}>
                           <input type="checkbox" checked={checked}
                             onChange={(e) => {
@@ -969,7 +969,7 @@ const AdminModule = () => {
                             <div className="font-medium">{user.first_name} {user.last_name}</div>
                             <div className="text-sm text-gray-600">@{user.username}</div>
                             {(user.user_roles || [user.user_role]).some(r => r.name === 'doctor') && user.specialization && (
-                              <div className="text-xs text-blue-600">{user.specialization}</div>
+                              <div className="text-xs text-primary">{user.specialization}</div>
                             )}
                           </div>
                         </td>
@@ -977,7 +977,7 @@ const AdminModule = () => {
                         <td className="py-2">
                           <div className="flex flex-wrap gap-1">
                             {(user.user_roles && user.user_roles.length > 0 ? user.user_roles : [user.user_role]).map((r, i) => (
-                              <span key={i} className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded-full text-xs capitalize">
+                              <span key={i} className="px-2 py-0.5 bg-accent text-primary rounded-full text-xs capitalize">
                                 {r.name.replace(/_/g, ' ')}
                               </span>
                             ))}

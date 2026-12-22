@@ -375,7 +375,7 @@ const ReceptionPatientsPage = () => {
 
   const getStatusColor = (status) => {
     const colors = {
-      'scheduled': 'bg-blue-100 text-blue-800',
+      'scheduled': 'bg-accent text-primary',
       'confirmed': 'bg-green-100 text-green-800',
       'in_progress': 'bg-yellow-100 text-yellow-800',
       'completed': 'bg-gray-100 text-gray-800',
@@ -908,7 +908,7 @@ const ReceptionPatientsPage = () => {
                         <span className="font-medium">{apt.appointment_date ? new Date(apt.appointment_date).toLocaleDateString() : 'N/A'}</span>
                         <span className="text-sm text-gray-500">{formatTimeStr(apt.appointment_time)}</span>
                         {apt.token_number && (
-                          <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-blue-100 text-blue-800 font-bold text-xs">
+                          <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-accent text-primary font-bold text-xs">
                             {apt.token_number}
                           </span>
                         )}

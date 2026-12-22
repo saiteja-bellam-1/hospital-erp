@@ -14,7 +14,9 @@ import os
 import shutil
 import sqlite3
 
-DB_FILENAME = "kthealth_erp.db"
+from app.brand import db_filename
+
+DB_FILENAME = db_filename()
 _DB_SIDECARS = ("-journal", "-wal", "-shm")
 # The launcher reads these from <exe>\data on first boot. Moving them would
 # strand a retry that has not consumed the seed yet.
@@ -168,7 +170,7 @@ def relocate_data_folder(
     if _same_path(dest_db, db_path):
         raise DataFolderError("New location is the same as the current data folder")
     if os.path.exists(dest_db):
-        raise DataFolderError("That folder already contains kthealth_erp.db. Choose an empty folder.")
+        raise DataFolderError(f"That folder already contains {db_filename()}. Choose an empty folder.")
 
     items = _plan_items(data_root)
     for _src, rel in items:

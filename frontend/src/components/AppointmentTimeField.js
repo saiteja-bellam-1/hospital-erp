@@ -50,7 +50,7 @@ export default function AppointmentTimeField({
         />
       )}
       {availabilityChecking && !overrideAvailability && (
-        <p className="text-sm text-blue-600 mt-1">Checking availability...</p>
+        <p className="text-sm text-primary mt-1">Checking availability...</p>
       )}
       {!overrideAvailability && doctorId && appointmentDate && availableSlots.length === 0 && !availabilityChecking && (
         <p className="text-sm text-red-600 mt-1">No available slots for selected date</p>

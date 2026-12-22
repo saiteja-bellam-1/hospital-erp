@@ -25,6 +25,7 @@ from app.services.pharmacy_import import (
     resolve_mapped_rows,
 )
 from app.services.pharmacy_store_service import resolve_store_id
+from app.brand import display_name
 
 SALE_HEADERS = [
     "sale_number", "sale_date", "payment_type", "tax_mode", "store_code",
@@ -140,7 +141,7 @@ def build_sales_template() -> bytes:
             5, "tablet", "", 0, "A",
         ])
         _append_instructions(wb, [
-            "KT HEALTH ERP — Pharmacy Sales Import",
+            f"{display_name()} — Pharmacy Sales Import",
             "",
             "Import historical POS sales into Sales History.",
             "Medicines must already exist (import catalog first).",

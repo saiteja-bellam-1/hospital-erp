@@ -8,6 +8,7 @@ from openpyxl.utils import get_column_letter
 
 from app.services import gst_report_service as reports
 from app.services.gst_classification import MODULE_LABELS
+from app.brand import display_name
 
 
 HEADER_FILL = PatternFill("solid", fgColor="1E3A5F")
@@ -109,7 +110,7 @@ def build_gst_audit_workbook(db, hospital, d_from: date, d_to: date, module=None
     # Cover
     ws = wb.active
     ws.title = "Cover"
-    ws["A1"] = "KT HEALTH ERP — GST audit pack"
+    ws["A1"] = f"{display_name()} — GST audit pack"
     ws["A1"].font = Font(bold=True, size=16)
     meta = [
         ("Hospital", hospital.name),
@@ -340,7 +341,7 @@ def _meta_with_disclaimer(data: dict) -> dict:
 
 def build_gstr1_workbook(data: dict) -> bytes:
     wb = Workbook()
-    _cover_sheet(wb, "KT HEALTH ERP — GSTR-1 working paper", _meta_with_disclaimer(data))
+    _cover_sheet(wb, f"{display_name()} — GSTR-1 working paper", _meta_with_disclaimer(data))
 
     b2b = data.get("b2b") or {}
     s = b2b.get("summary") or {}
@@ -563,7 +564,7 @@ def build_gstr1_workbook(data: dict) -> bytes:
 
 def build_gstr2_workbook(data: dict) -> bytes:
     wb = Workbook()
-    _cover_sheet(wb, "KT HEALTH ERP — GSTR-2 / 2A-2B working paper", _meta_with_disclaimer(data), extra=[
+    _cover_sheet(wb, f"{display_name()} — GSTR-2 / 2A-2B working paper", _meta_with_disclaimer(data), extra=[
         ("Match helper", "Use columns GSTIN + Invoice no. + Total tax to VLOOKUP a portal 2B export."),
     ])
     money = {"taxable", "igst", "cgst", "sgst", "cess", "invoice_value", "total_tax", "note_value"}
@@ -685,7 +686,7 @@ def _write_3b_money_table(ws, title, headers, rows):
 
 def build_gstr3b_workbook(data: dict) -> bytes:
     wb = Workbook()
-    _cover_sheet(wb, "KT HEALTH ERP — Form GSTR-3B working paper", _meta_with_disclaimer(data), extra=[
+    _cover_sheet(wb, f"{display_name()} — Form GSTR-3B working paper", _meta_with_disclaimer(data), extra=[
         ("ITC note", (data.get("table_4") or {}).get("footnote") or ""),
     ])
     t31 = data.get("table_3_1") or {}
@@ -801,7 +802,7 @@ def build_gstr3b_workbook(data: dict) -> bytes:
 
 def build_gstr9_workbook(data: dict) -> bytes:
     wb = Workbook()
-    _cover_sheet(wb, "KT HEALTH ERP — GSTR-9 annual working paper", _meta_with_disclaimer(data))
+    _cover_sheet(wb, f"{display_name()} — GSTR-9 annual working paper", _meta_with_disclaimer(data))
     t4 = data.get("table_4") or {}
     ws = wb.create_sheet("Table 4 Outward")
     def _r(label, block):

@@ -32,6 +32,8 @@ import os
 import traceback
 from typing import Optional
 
+from app.brand import db_filename, db_backup_prefix
+
 log = logging.getLogger("bootstrap_from_seed")
 
 SEED_FILENAME = "install_seed.json"
@@ -203,7 +205,7 @@ def _apply_fresh(seed: dict, password: str) -> None:
 
     data_dir = (seed.get("data_dir") or "").strip() or get_data_dir()
     os.makedirs(data_dir, exist_ok=True)
-    db_path = os.path.join(data_dir, "kthealth_erp.db")
+    db_path = os.path.join(data_dir, db_filename())
 
     backup_locations = _validate_backup_locations(seed.get("backup_locations"))
 
@@ -359,7 +361,7 @@ def _apply_restore(seed: dict) -> None:
         raise ValueError(f"backup file not found: {backup_file}")
 
     os.makedirs(data_dir, exist_ok=True)
-    db_path = os.path.join(data_dir, "kthealth_erp.db")
+    db_path = os.path.join(data_dir, db_filename())
     if os.path.isfile(db_path) and os.path.getsize(db_path) > 0:
         raise ValueError(f"target DB already exists at {db_path} — refusing to overwrite during install")
 
@@ -405,7 +407,7 @@ def _apply_adopt(seed: dict) -> None:
         raise ValueError("adopt_existing seed missing data_dir")
     if not os.path.isdir(data_dir):
         raise ValueError(f"data folder not found: {data_dir}")
-    db_path = os.path.join(data_dir, "kthealth_erp.db")
+    db_path = os.path.join(data_dir, db_filename())
     if not os.path.isfile(db_path):
         raise ValueError(f"existing DB not found at {db_path}")
 

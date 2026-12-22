@@ -425,7 +425,7 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
               />
               <Button
                 onClick={() => printPdfFromUrl(billPdfUrl)}
-                className="flex-1 bg-blue-600 hover:bg-blue-700"
+                className="flex-1 bg-primary hover:bg-primary/90"
                 disabled={!billPdfUrl}
               >
                 <Printer className="h-4 w-4 mr-2" /> Print Bill
@@ -466,7 +466,7 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
           {registerMode === 'register' ? (
             <button
               type="button"
-              className="text-sm text-blue-600 hover:underline"
+              className="text-sm text-primary hover:underline"
               onClick={() => { setRegisterMode('search'); setWizardStep(0); setSelectedPatient(null); }}
             >
               Patient already registered? Search instead
@@ -474,7 +474,7 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
           ) : (
             <button
               type="button"
-              className="text-sm text-blue-600 hover:underline"
+              className="text-sm text-primary hover:underline"
               onClick={() => { setRegisterMode('register'); setWizardStep(0); setSelectedPatient(null); }}
             >
               Register a new patient instead
@@ -609,7 +609,7 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
                         <span>₹{consultFee.toFixed(2)}</span>
                       </div>
                       {regFee > 0 && (
-                        <div className="flex justify-between text-blue-600">
+                        <div className="flex justify-between text-primary">
                           <span>Registration</span>
                           <span>₹{regFee.toFixed(2)}</span>
                         </div>

@@ -1310,7 +1310,7 @@ export default function SalesCounter() {
                       <div key={`pkg-${m.id}`} className="px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm" onClick={() => pickLookupHit(m)}>
                         <div className="font-medium flex items-center justify-between gap-2">
                           <span>{m.name}</span>
-                          <Badge className="text-[10px] shrink-0 bg-blue-100 text-blue-800">Package</Badge>
+                          <Badge className="text-[10px] shrink-0 bg-accent text-primary">Package</Badge>
                         </div>
                         <div className="text-xs text-gray-500">
                           {m.package_code} · {m.item_count} medicines · ₹{Number(m.package_price || 0).toFixed(2)}
@@ -1331,7 +1331,7 @@ export default function SalesCounter() {
                       <div className="text-xs text-gray-500">
                         {m.medicine_code} · {formatRatesHint(m)}
                         {m.matched_as === 'batch' && m.batch_number && (
-                          <span className="text-blue-700"> · Batch {m.batch_number}</span>
+                          <span className="text-primary"> · Batch {m.batch_number}</span>
                         )}
                         {(m.barcode || m.batch_barcode) && (
                           <span> · {m.batch_barcode || m.barcode}</span>
@@ -1344,7 +1344,7 @@ export default function SalesCounter() {
                     )
                   ))}
                   <div className="px-3 py-2 border-t bg-gray-50">
-                    <Button type="button" size="sm" variant="ghost" className="w-full text-blue-700" onClick={openMedicineCreate}>
+                    <Button type="button" size="sm" variant="ghost" className="w-full text-primary" onClick={openMedicineCreate}>
                       <Plus className="h-4 w-4 mr-1.5" /> Add new medicine
                     </Button>
                   </div>
@@ -1401,7 +1401,7 @@ export default function SalesCounter() {
                         <div className="font-medium leading-tight">{ln.medicine.name}</div>
                         <div className="text-xs text-gray-500 mt-0.5">{ln.medicine.medicine_code}</div>
                         {ln.package_name && (
-                          <div className="text-[10px] text-blue-700 mt-0.5">Package: {ln.package_name}</div>
+                          <div className="text-[10px] text-primary mt-0.5">Package: {ln.package_name}</div>
                         )}
                         {!isEditing && (
                           <>
@@ -1422,7 +1422,7 @@ export default function SalesCounter() {
                           <div className="flex items-start gap-1 min-w-0">
                             <button
                               type="button"
-                              className="text-left text-xs leading-tight flex-1 min-w-0 hover:text-blue-700 focus:outline-none focus-visible:underline"
+                              className="text-left text-xs leading-tight flex-1 min-w-0 hover:text-primary focus:outline-none focus-visible:underline"
                               onClick={() => openBatchPick(i)}
                               {...navCellProps(i, 0)}
                             >
@@ -1433,7 +1433,7 @@ export default function SalesCounter() {
                                       ? `Auto · ${batchLabel}`
                                       : (batchLabel || 'Pick batch')}
                                   </span>
-                                  <span className="text-[10px] text-blue-700">{rateLabel}</span>
+                                  <span className="text-[10px] text-primary">{rateLabel}</span>
                                 </span>
                               ) : batchSummary ? (
                                 <span className="flex flex-col items-start gap-0.5 min-w-0">
@@ -1443,12 +1443,12 @@ export default function SalesCounter() {
                                   {batchSummary.meta && (
                                     <span className="text-[10px] text-gray-500 break-words">{batchSummary.meta}</span>
                                   )}
-                                  <span className="text-[10px] text-blue-700">{rateLabel}</span>
+                                  <span className="text-[10px] text-primary">{rateLabel}</span>
                                 </span>
                               ) : (
                                 <span className="flex flex-col items-start gap-0.5 text-gray-700">
                                   <span>{batchLabel ? `Auto · ${batchLabel}` : 'Auto (nearest expiry)'}</span>
-                                  <span className="text-[10px] text-blue-700">{rateLabel}</span>
+                                  <span className="text-[10px] text-primary">{rateLabel}</span>
                                 </span>
                               )}
                             </button>
@@ -1457,7 +1457,7 @@ export default function SalesCounter() {
                                 type="button"
                                 size="sm"
                                 variant="ghost"
-                                className="h-7 w-7 p-0 shrink-0 text-blue-700 hover:text-blue-900"
+                                className="h-7 w-7 p-0 shrink-0 text-primary hover:text-primary"
                                 title="Change rate tier"
                                 onClick={() => openBatchPick(i, { rateOnly: true })}
                               >
@@ -1508,7 +1508,7 @@ export default function SalesCounter() {
                             <div className="text-[10px] text-gray-500 mt-0.5 flex flex-col items-end gap-0.5">
                               <button
                                 type="button"
-                                className="hover:text-blue-700 focus:outline-none focus-visible:underline"
+                                className="hover:text-primary focus:outline-none focus-visible:underline"
                                 title={isRateAdmin ? 'Change rate for this sale' : 'Change rate for this sale (needs admin approval)'}
                                 {...{ [NAV_SKIP_ATTR]: '' }}
                                 onClick={() => setRateEditIndex(i)}
@@ -1580,13 +1580,13 @@ export default function SalesCounter() {
             placeholder="Name, phone, MRN, or admission ID…"
           />
           {selectedPatient && (
-            <div className="rounded-md border bg-blue-50/60 px-2.5 py-2 text-xs">
+            <div className="rounded-md border bg-accent px-2.5 py-2 text-xs">
               {loadingPrescription ? (
-                <span className="text-blue-700">Loading prescription into the counter…</span>
+                <span className="text-primary">Loading prescription into the counter…</span>
               ) : (
                 <div className="space-y-1.5">
                   {activePrescription && (
-                    <p className="text-blue-800">
+                    <p className="text-primary">
                       {activePrescription.prescription_number} is in the cart.
                       Click a batch to choose it, then adjust qty, rate, or discount and save.
                       {activePrescription.admission_id ? ' Inpatient medicines can be added to the admission bill.' : ''}
@@ -1594,7 +1594,7 @@ export default function SalesCounter() {
                   )}
                   {patientPrescriptions.length > 0 && (
                     <>
-                      <div className="font-medium text-blue-900">
+                      <div className="font-medium text-primary">
                         Pending prescription{patientPrescriptions.length > 1 ? 's' : ''}
                       </div>
                       <div className="flex flex-wrap gap-1.5">
@@ -1722,7 +1722,7 @@ export default function SalesCounter() {
             )}
           </div>
           {billingMode === 'inpatient_bill' && selectedPatient?.patient_id && (
-            <p className="text-xs text-blue-700">
+            <p className="text-xs text-primary">
               Stock deducted now; payment on discharge bill.
             </p>
           )}

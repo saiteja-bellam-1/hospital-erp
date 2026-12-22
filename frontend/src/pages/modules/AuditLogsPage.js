@@ -13,7 +13,7 @@ import {
 import { localDateString, localDateStringOffset } from '../../utils/localDate';
 
 const categoryColors = {
-  auth: 'bg-blue-100 text-blue-700',
+  auth: 'bg-accent text-primary',
   patient: 'bg-green-100 text-green-700',
   appointment: 'bg-purple-100 text-purple-700',
   lab: 'bg-cyan-100 text-cyan-700',
@@ -412,7 +412,7 @@ const AuditLogsPage = () => {
                                       setResourceIdFilter(log.resource_id);
                                       setPage(1);
                                     }}
-                                    className="text-[11px] text-blue-600 hover:underline"
+                                    className="text-[11px] text-primary hover:underline"
                                   >
                                     Show all activity for this {log.resource_type.replace(/_/g, ' ')} →
                                   </button>

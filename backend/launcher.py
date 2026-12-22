@@ -16,6 +16,18 @@ import datetime
 import logging
 from logging.handlers import RotatingFileHandler
 
+def _brand():
+    try:
+        from app.brand import get_brand
+        return get_brand()
+    except Exception:
+        return {
+            "display_name": "KT HEALTH ERP",
+            "shortcut_name": "KT HEALTH ERP",
+            "mutex_name": "KTHEALTHERP_SingleInstance",
+            "install_dir": "KTHEALTHERP",
+        }
+
 
 # Embedded build version — single source of truth in app/version.py. Used by the
 # upgrade-in-place detector below: when this differs from data/version.txt we
@@ -200,7 +212,7 @@ def create_desktop_shortcut():
         print(f"Note: Desktop folder not found at {desktop}; skipped shortcut creation")
         return
 
-    shortcut_path = os.path.join(desktop, "KT HEALTH ERP.lnk")
+    shortcut_path = os.path.join(desktop, f"{_brand()['shortcut_name']}.lnk")
 
     # Use PowerShell to create a .lnk shortcut
     icon_path = os.path.join(exe_dir, "assets", "icon.ico")
@@ -212,7 +224,7 @@ def create_desktop_shortcut():
         f'$s = $ws.CreateShortcut("{shortcut_path}"); '
         f'$s.TargetPath = "{exe_path}"; '
         f'$s.WorkingDirectory = "{exe_dir}"; '
-        f'$s.Description = "KT HEALTH ERP - Hospital Management System"; '
+        f'$s.Description = "{_brand()["display_name"]} - Hospital Management System"; '
     )
     if os.path.exists(icon_path):
         ps_script += f'$s.IconLocation = "{icon_path}"; '
@@ -241,7 +253,7 @@ def create_desktop_shortcut():
             f.write("1")
 
         _write_shortcut_status(exe_dir, "created", shortcut_path=shortcut_path)
-        print("Desktop shortcut created: KT HEALTH ERP")
+        print(f"Desktop shortcut created: {_brand()['shortcut_name']}")
     except Exception as e:
         _write_shortcut_status(exe_dir, "failed", error=str(e))
         print(f"Note: Could not create desktop shortcut: {e}")
@@ -317,7 +329,7 @@ def _acquire_single_instance(exe_dir):
         import ctypes
         kernel32 = ctypes.windll.kernel32
         ERROR_ALREADY_EXISTS = 183
-        _instance_mutex = kernel32.CreateMutexW(None, False, "KTHEALTHERP_SingleInstance")
+        _instance_mutex = kernel32.CreateMutexW(None, False, _brand()["mutex_name"])
         if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
             port = 8000
             try:
@@ -364,7 +376,7 @@ def _wait_for_exe_readable(exe_path, timeout_sec=30, log=None):
         "This usually happens right after an upgrade when the file is still locked.\n"
         "Wait 30 seconds and try again, or reboot the PC.\n"
         "If it persists, run the installer again as Administrator or reinstall to "
-        "C:\\Program Files\\KTHEALTHERP."
+        f"C:\\Program Files\\{_brand()['install_dir']}."
     )
     if log:
         log.error(msg)
@@ -373,7 +385,7 @@ def _wait_for_exe_readable(exe_path, timeout_sec=30, log=None):
         try:
             import ctypes
             ctypes.windll.user32.MessageBoxW(
-                None, msg, "KT HEALTH ERP — Startup failed", 0x10,
+                None, msg, f"{_brand()['display_name']} — Startup failed", 0x10,
             )
         except Exception:
             pass
@@ -419,7 +431,7 @@ def main():
         log_file = setup_logging(exe_dir)
         log = logging.getLogger("launcher")
 
-        print(f"KT HEALTH ERP - Bundled Mode (v{APP_VERSION})")
+        print(f"{_brand()['display_name']} - Bundled Mode (v{APP_VERSION})")
         print(f"Data directory: {data_dir}")
         print(f"Log file:       {log_file}")
         log.info("Launcher boot, version=%s", APP_VERSION)
@@ -487,7 +499,7 @@ def main():
         # Dev mode: change to backend directory
         backend_dir = os.path.dirname(os.path.abspath(__file__))
         os.chdir(backend_dir)
-        print("KT HEALTH ERP - Development Mode")
+        print(f"{_brand()['display_name']} - Development Mode")
 
     # Find a free port
     port = find_free_port()
@@ -505,7 +517,7 @@ def main():
 
     print()
     print("=" * 50)
-    print("  KT HEALTH ERP Server")
+    print(f"  {_brand()['display_name']} Server")
     print("=" * 50)
     print(f"  Local:     http://localhost:{port}")
     print(f"  Network:   http://{local_ip}:{port}")
@@ -531,7 +543,7 @@ def main():
             log_level="debug" if debug_mode else "info",
         )
     except KeyboardInterrupt:
-        print("\nShutting down KT HEALTH ERP...")
+        print(f"\nShutting down {_brand()['display_name']}...")
 
 
 if __name__ == "__main__":

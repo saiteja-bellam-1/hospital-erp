@@ -646,7 +646,7 @@ const CatchUpBills = () => {
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-2">
-        <CalendarClock className="h-6 w-6 text-blue-600" />
+        <CalendarClock className="h-6 w-6 text-primary" />
         <div>
           <h2 className="text-2xl font-bold">Catch-up Bills</h2>
           <p className="text-sm text-muted-foreground">
@@ -1355,11 +1355,11 @@ const CatchUpBills = () => {
       )}
 
       {type === 'lab_reports' && (
-        <Card className="border-blue-200">
+        <Card className="border-primary/30">
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle className="text-base flex items-center gap-2">
-                <FileText className="h-4 w-4 text-blue-600" />
+                <FileText className="h-4 w-4 text-primary" />
                 Stored catch-up lab reports
               </CardTitle>
               <Button type="button" size="sm" variant="outline" onClick={loadMeta}>

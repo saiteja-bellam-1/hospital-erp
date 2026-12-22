@@ -723,7 +723,7 @@ export default function PurchaseReturnEntry() {
                             <button
                               type="button"
                               disabled={!editable}
-                              className="text-left text-xs hover:text-blue-700 disabled:opacity-70"
+                              className="text-left text-xs hover:text-primary disabled:opacity-70"
                               onClick={() => openBatchPick(i)}
                             >
                               {batchSummary?.title || ln.batch_number || 'Pick batch'}

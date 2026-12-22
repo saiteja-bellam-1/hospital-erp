@@ -206,7 +206,7 @@ const PatientsModule = () => {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       {patient.mrn && (
-                        <span className="font-mono text-xs px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                        <span className="font-mono text-xs px-2 py-0.5 rounded bg-accent text-primary border border-primary/30">
                           {patient.mrn}
                         </span>
                       )}
@@ -321,7 +321,7 @@ const PatientsModule = () => {
                               <td className="py-1.5 pr-2">{adm.stay_days != null ? adm.stay_days : '-'}</td>
                               <td className="py-1.5 pr-2">
                                 <Badge variant={adm.status === 'admitted' ? 'default' : 'secondary'}
-                                  className={adm.status === 'admitted' ? 'bg-blue-100 text-blue-800' : 'bg-green-100 text-green-800'}>
+                                  className={adm.status === 'admitted' ? 'bg-accent text-primary' : 'bg-green-100 text-green-800'}>
                                   {adm.status === 'admitted' ? 'Active' : 'Discharged'}
                                 </Badge>
                               </td>

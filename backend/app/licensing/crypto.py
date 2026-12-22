@@ -12,8 +12,29 @@ MCowBQYDK2VwAyEAxtFBGBmkF6F6hdfnaC4KSVD1wbJoO5G3dP6U0juNzfs=
 -----END PUBLIC KEY-----"""
 
 
+def _brand_public_key_pem() -> str:
+    from pathlib import Path
+    import sys
+
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "brand_public_key.pem")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "brand_public_key.pem")
+    candidates.append(Path(__file__).resolve().parents[2] / "brand_public_key.pem")
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if "BEGIN PUBLIC KEY" in text:
+            return text
+    return PUBLIC_KEY_PEM
+
+
 def load_public_key(pem_data: str = None) -> Ed25519PublicKey:
-    pem = (pem_data or PUBLIC_KEY_PEM).strip().encode()
+    pem = (pem_data or _brand_public_key_pem()).strip().encode()
     key = serialization.load_pem_public_key(pem)
     if not isinstance(key, Ed25519PublicKey):
         raise ValueError("Invalid key type: expected Ed25519 public key")

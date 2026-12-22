@@ -385,7 +385,7 @@ const ReceptionistDashboard = () => {
 
   const getStatusBadge = (status) => {
     const colors = {
-      'scheduled': 'bg-blue-100 text-blue-800',
+      'scheduled': 'bg-accent text-primary',
       'confirmed': 'bg-green-100 text-green-800',
       'in_progress': 'bg-yellow-100 text-yellow-800',
       'completed': 'bg-gray-100 text-gray-800',
@@ -720,7 +720,7 @@ const ReceptionistDashboard = () => {
                     <Card
                       key={patient.id}
                       className={`cursor-pointer transition-all hover:shadow-md ${
-                        selectedPatient?.id === patient.id ? 'border-blue-500 bg-blue-50' : ''
+                        selectedPatient?.id === patient.id ? 'border-primary bg-accent' : ''
                       }`}
                       onClick={() => setSelectedPatient(patient)}
                     >
@@ -1086,7 +1086,7 @@ const ReceptionistDashboard = () => {
                             Date: {new Date(prescription.prescription_date).toLocaleDateString()}
                           </p>
                           {prescription.diagnosis && (
-                            <p className="text-sm text-blue-700 font-medium">
+                            <p className="text-sm text-primary font-medium">
                               Diagnosis: {prescription.diagnosis}
                             </p>
                           )}
@@ -1124,9 +1124,9 @@ const ReceptionistDashboard = () => {
                       </div>
 
                       {prescription.notes && (
-                        <div className="mt-4 p-3 bg-blue-50 rounded-lg">
-                          <h6 className="font-medium text-sm text-blue-800 mb-1">Notes:</h6>
-                          <p className="text-sm text-blue-700">{prescription.notes}</p>
+                        <div className="mt-4 p-3 bg-accent rounded-lg">
+                          <h6 className="font-medium text-sm text-primary mb-1">Notes:</h6>
+                          <p className="text-sm text-primary">{prescription.notes}</p>
                         </div>
                       )}
                     </CardContent>
@@ -1198,7 +1198,7 @@ const ReceptionistDashboard = () => {
               <Button variant="outline" onClick={closeBillPreview} className="flex-1">
                 Close
               </Button>
-              <Button onClick={printBill} className="flex-1 bg-blue-600 hover:bg-blue-700">
+              <Button onClick={printBill} className="flex-1 bg-primary hover:bg-primary/90">
                 <Printer className="h-4 w-4 mr-2" />
                 Print Bill
               </Button>

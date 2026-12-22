@@ -209,7 +209,7 @@ const DoctorConsultation = ({ consultation, onUpdate }) => {
 
   const getStatusColor = (status) => {
     switch (status) {
-      case 'ordered': return 'bg-blue-100 text-blue-800';
+      case 'ordered': return 'bg-accent text-primary';
       case 'collected': return 'bg-yellow-100 text-yellow-800';
       case 'processing': return 'bg-orange-100 text-orange-800';
       case 'completed': return 'bg-green-100 text-green-800';
@@ -314,7 +314,7 @@ const DoctorConsultation = ({ consultation, onUpdate }) => {
                           key={test.id}
                           className={`p-3 border rounded-lg cursor-pointer transition-colors ${
                             selectedTests.includes(test.id)
-                              ? 'border-blue-500 bg-blue-50'
+                              ? 'border-primary bg-accent'
                               : 'border-gray-200 hover:border-gray-300'
                           }`}
                           onClick={() => {

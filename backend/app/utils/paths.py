@@ -129,8 +129,10 @@ def get_db_path():
     - Dev: backend/kthealth_erp.db
     """
     if get_configured_data_dir():
-        return os.path.join(get_data_dir(), "kthealth_erp.db")
+        from app.brand import db_filename
+        return os.path.join(get_data_dir(), db_filename())
     custom_path = str(_read_config().get("db_path") or "").strip()
     if custom_path and os.path.isdir(os.path.dirname(custom_path)):
         return custom_path
-    return os.path.join(get_data_dir(), "kthealth_erp.db")
+    from app.brand import db_filename
+    return os.path.join(get_data_dir(), db_filename())

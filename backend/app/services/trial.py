@@ -43,9 +43,11 @@ TRIAL_FEATURES = (
 )
 
 # Stops a text editor from extending expires_at. Not secret against a patched exe.
-_HMAC_KEY = b"KT HEALTH ERP trial v1\x00kthealth-trial-record"
+from app.brand import brand_id, brand_value, display_name
 
-_REG_PATH = r"SOFTWARE\KT Health ERP\Trial"
+_HMAC_KEY = f"{display_name()} trial v1\x00{brand_id()}-trial-record".encode("utf-8")
+
+_REG_PATH = str(brand_value("trial_reg_path", r"SOFTWARE\KT Health ERP\Trial"))
 _REG_VALUE = "record"
 _USERS_SID = "*S-1-5-32-545"  # BUILTIN\Users
 
@@ -151,7 +153,7 @@ def _programdata_dir() -> str:
     if _override.directory:
         return _override.directory
     base = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    return os.path.join(base, "KTHealthERP")
+    return os.path.join(base, str(brand_value("trial_data_dir", "KTHealthERP")))
 
 
 def _trial_path() -> str:

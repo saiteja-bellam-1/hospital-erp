@@ -351,7 +351,7 @@ const BillingManager = ({ consultation, onPaymentUpdate }) => {
                       <DialogTitle>Collect Payment</DialogTitle>
                     </DialogHeader>
                     <div className="space-y-4">
-                      <div className="bg-blue-50 p-3 rounded-lg">
+                      <div className="bg-accent p-3 rounded-lg">
                         <p className="text-sm">
                           <span className="font-medium">Balance Due: </span>
                           <span className="text-lg font-bold text-red-600">₹{bill.balance_due}</span>

@@ -397,12 +397,37 @@ MCowBQYDK2VwAyEAxtFBGBmkF6F6hdfnaC4KSVD1wbJoO5G3dP6U0juNzfs=
 -----END PUBLIC KEY-----"""
 
 
+def _license_brand_id() -> str:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "brand.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        brand = str((data or {}).get("id") or "").strip()
+        if brand:
+            return brand
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return "kt"
+
+
+def _read_brand_pem(filename: str, fallback: str) -> str:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read().strip()
+        if "BEGIN " in text:
+            return text
+    except OSError:
+        pass
+    return fallback
+
+
 def sign_license_data(license_data: dict) -> str:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization
 
     private_key = serialization.load_pem_private_key(
-        PRIVATE_KEY_PEM.strip().encode(), password=None
+        _read_brand_pem("brand_private_key.pem", PRIVATE_KEY_PEM).strip().encode(), password=None
     )
     if not isinstance(private_key, Ed25519PrivateKey):
         raise ValueError("Invalid key type: expected Ed25519 private key")
@@ -1336,6 +1361,7 @@ def create_license(data: LicenseCreate, admin: dict = Depends(require_admin)):
         "features": data.features,
         "issued_at": now.isoformat(),
         "expires_at": expires_at.isoformat(),
+        "brand_id": _license_brand_id(),
     }
     _stamp_customer_code(license_data, customer_code)
     _apply_license_contact(license_data, conn, data.seller)
@@ -1415,6 +1441,7 @@ def renew_license(license_id: str, data: LicenseRenew, admin: dict = Depends(req
         "features": new_features,
         "issued_at": now.isoformat(),
         "expires_at": expires_at.isoformat(),
+        "brand_id": _license_brand_id(),
     }
     customer_code = _customer_code_for(conn, row["customer_id"])
     _stamp_customer_code(license_data, customer_code)
@@ -1552,6 +1579,7 @@ async def process_rebind_request(file: UploadFile = File(...), admin: dict = Dep
         "features": features,
         "issued_at": now.isoformat(),
         "expires_at": old_expires.isoformat(),
+        "brand_id": _license_brand_id(),
     }
     customer_code = _customer_code_for(conn, row["customer_id"])
     _stamp_customer_code(license_data, customer_code)
@@ -1661,7 +1689,7 @@ def keys_status(_admin: dict = Depends(require_admin)):
     return {
         "private_key_exists": True,
         "public_key_exists": True,
-        "public_key": PUBLIC_KEY_PEM.strip(),
+        "public_key": _read_brand_pem("brand_public_key.pem", PUBLIC_KEY_PEM).strip(),
     }
 
 

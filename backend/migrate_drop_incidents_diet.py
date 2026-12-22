@@ -7,7 +7,7 @@ existence before acting.
 What it does, in order:
   1. Drop the medication_administrations.incident_id column (if present).
      SQLite >= 3.35 supports ALTER TABLE DROP COLUMN; we use that. If the
-     install is on an older SQLite (very unlikely on a modern KT HEALTH
+     install is on an older SQLite (very unlikely on a modern hospital
      ERP deployment), the FK column is left in place — it's a nullable
      orphan and causes no runtime issue.
   2. DROP TABLE diet_meal_logs (child of diet_orders — drop first).

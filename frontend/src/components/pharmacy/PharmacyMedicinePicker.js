@@ -175,7 +175,7 @@ export default function PharmacyMedicinePicker({
             <button
               key={m.id}
               type="button"
-              className={`w-full text-left px-3 py-2 hover:bg-blue-50 border-b last:border-0 ${wideMenu ? 'text-sm' : 'text-xs'}`}
+              className={`w-full text-left px-3 py-2 hover:bg-accent border-b last:border-0 ${wideMenu ? 'text-sm' : 'text-xs'}`}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => pick(m)}
             >

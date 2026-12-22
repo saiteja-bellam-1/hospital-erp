@@ -1,8 +1,15 @@
 from pydantic_settings import BaseSettings
 from typing import Optional
 
+def _default_app_name() -> str:
+    try:
+        from app.brand import display_name
+        return display_name()
+    except Exception:
+        return "KT HEALTH ERP"
+
 class Settings(BaseSettings):
-    app_name: str = "KT HEALTH ERP"
+    app_name: str = _default_app_name()
     debug: bool = True
     secret_key: str = "hospital-erp-secret-key-change-in-production"
     algorithm: str = "HS256"

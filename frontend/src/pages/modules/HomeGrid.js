@@ -4,6 +4,7 @@ import { BookOpen, Monitor, Headphones, LogOut, LayoutDashboard } from 'lucide-r
 import { useAuth } from '../../contexts/AuthContext';
 import { useBranding } from '../../contexts/BrandingContext';
 import { useNavigationSections } from '../../hooks/useNavigationSections';
+import brand from '../../brand';
 
 const APP_COLORS = [
   '#296DAE',
@@ -59,7 +60,7 @@ const HomeGrid = ({ enabledModules, pwaInstallPrompt, onOpenSupport }) => {
     } else {
       const link = document.createElement('a');
       link.href = '/api/system/desktop-shortcut';
-      link.download = 'KT HEALTH ERP.url';
+      link.download = `${brand.displayName}.url`;
       link.click();
     }
   };
@@ -110,7 +111,7 @@ const HomeGrid = ({ enabledModules, pwaInstallPrompt, onOpenSupport }) => {
           {firstName ? `Welcome, ${firstName}` : 'Welcome'}
         </h1>
         <p className="text-xs font-medium text-primary truncate shrink-0">
-          {hospitalName || 'KT HEALTH ERP'}
+          {hospitalName || brand.displayName}
         </p>
       </div>
 

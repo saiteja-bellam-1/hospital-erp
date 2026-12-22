@@ -119,7 +119,8 @@ def test_resolve_branding_keeps_hospital_and_vendor_separate():
     assert waiting["vendor_logo_url"] == vendor
 
     stock = resolve_branding(Hospital(), customisation_licensed=False, vendor_logo_url=vendor)
-    assert stock["name"] == "KT HEALTH ERP"
+    from app.brand import display_name
+    assert stock["name"] == display_name()
     assert stock["logo_url"] is None
     assert stock["favicon_url"] is None
     assert stock["vendor_logo_url"] == vendor
@@ -162,7 +163,8 @@ def test_public_branding_exposes_vendor_logo_without_customisation(client, db_se
     )
     try:
         data = client.get("/api/hospital/branding/public").json()
-        assert data["name"] == "KT HEALTH ERP"
+        from app.brand import display_name
+        assert data["name"] == display_name()
         assert data["logo_url"] is None
         assert data["favicon_url"] is None
         assert data["customisation_licensed"] is False

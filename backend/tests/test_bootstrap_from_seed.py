@@ -17,6 +17,10 @@ BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
+from app.brand import db_filename
+
+DB_NAME = db_filename()
+
 
 @pytest.fixture
 def fake_install(tmp_path, monkeypatch):
@@ -33,7 +37,7 @@ def fake_install(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "is_bundled", lambda: True)
     monkeypatch.setattr(paths, "get_base_dir", lambda: str(exe_dir))
     monkeypatch.setattr(paths, "get_data_dir", lambda: str(data_dir))
-    monkeypatch.setattr(paths, "get_db_path", lambda: str(data_dir / "kthealth_erp.db"))
+    monkeypatch.setattr(paths, "get_db_path", lambda: str(data_dir / DB_NAME))
     monkeypatch.setattr(paths, "get_uploads_dir", lambda: str(data_dir / "uploads"))
 
     # app.utils.config does `from app.utils.paths import get_base_dir` so it
@@ -87,7 +91,7 @@ def test_fresh_seed_creates_admin_and_hospital(fake_install):
     assert (data / ".bootstrap_status.json").exists()
 
     # DB has the admin user + hospital
-    db = sqlite3.connect(str(data / "kthealth_erp.db"))
+    db = sqlite3.connect(str(data / DB_NAME))
     try:
         users = db.execute("SELECT username, email FROM users").fetchall()
         hospitals = db.execute("SELECT name FROM hospitals").fetchall()
@@ -99,7 +103,7 @@ def test_fresh_seed_creates_admin_and_hospital(fake_install):
     # config.json reflects the chosen DB path + backup locations
     config = json.loads((fake_install / "config.json").read_text())
     assert config["setup_complete"] is True
-    assert config["db_path"] == str(data / "kthealth_erp.db")
+    assert config["db_path"] == str(data / DB_NAME)
     assert config["backup_locations"] == [str(fake_install / "backup")]
 
 
@@ -158,7 +162,7 @@ def test_adopt_existing_rebinds_config(fake_install):
     )
     from app.services.bootstrap_from_seed import consume_seed_if_present
     consume_seed_if_present(str(fake_install))
-    assert (existing / "kthealth_erp.db").exists()
+    assert (existing / DB_NAME).exists()
 
     # Now: adopt scenario — operator points the wizard at the existing folder.
     _write_seed(
@@ -174,7 +178,7 @@ def test_adopt_existing_rebinds_config(fake_install):
     assert status["mode"] == "adopt_existing"
 
     config = json.loads((fake_install / "config.json").read_text())
-    assert config["db_path"] == str(existing / "kthealth_erp.db")
+    assert config["db_path"] == str(existing / DB_NAME)
     assert config["backup_locations"] == [str(fake_install / "newbackup")]
 
 
@@ -222,7 +226,7 @@ def test_fresh_seed_with_users_csv_imports_extra_users(fake_install):
     # CSV is deleted after a successful import.
     assert not csv_path.exists()
 
-    db = sqlite3.connect(str(fake_install / "data" / "kthealth_erp.db"))
+    db = sqlite3.connect(str(fake_install / "data" / DB_NAME))
     try:
         users = dict(db.execute("SELECT username, must_change_password FROM users").fetchall())
     finally:

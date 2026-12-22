@@ -22,6 +22,7 @@ from app.services.onboarding_state import (
 )
 from app.utils.dependencies import get_current_user
 from config.database import get_db
+from app.brand import display_name, setup_templates_filename
 
 
 router = APIRouter()
@@ -333,7 +334,7 @@ def _workbook_bytes(template_key: str) -> bytes:
             )
 
     notes = workbook.create_sheet("Instructions")
-    notes.append([f"KT HEALTH ERP — {template['label']} setup template"])
+    notes.append([f"{display_name()} — {template['label']} setup template"])
     notes["A1"].font = Font(bold=True, size=14)
     notes.append([])
     for instruction in template["instructions"]:
@@ -511,7 +512,7 @@ async def download_all_templates(
     return StreamingResponse(
         output,
         media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="kthealth_setup_templates.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="{setup_templates_filename()}"'},
     )
 
 

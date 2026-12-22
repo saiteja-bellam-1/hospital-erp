@@ -22,7 +22,7 @@ const READY_STATUSES = new Set(['new', 'update', 'merged']);
 
 const STATUS_STYLES = {
   new: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  update: 'bg-blue-50 text-blue-700 border-blue-200',
+  update: 'bg-accent text-primary border-primary/30',
   skip: 'bg-slate-100 text-slate-500 border-slate-200',
   error: 'bg-red-50 text-red-700 border-red-200',
   merged: 'bg-violet-50 text-violet-700 border-violet-200',
@@ -42,7 +42,7 @@ const MATCH_META = {
   name_similar: { label: 'Name similar', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   name_differs: { label: 'Name mismatch', cls: 'bg-red-50 text-red-700 border-red-200' },
   code_only: { label: 'Code only', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
-  name_only: { label: 'Matched by name', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+  name_only: { label: 'Matched by name', cls: 'bg-accent text-primary border-primary/30' },
   code_not_found_name_matched: { label: 'Code unknown · name matched', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   not_found: { label: 'Not in catalog', cls: 'bg-red-50 text-red-700 border-red-200' },
   created: { label: 'New medicine', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
@@ -1203,7 +1203,7 @@ export default function MappedImportDialog({
               {result && (
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                   <SummaryStat label="New" value={result.created} color="text-emerald-600" />
-                  <SummaryStat label="Updated" value={result.updated} color="text-blue-600" />
+                  <SummaryStat label="Updated" value={result.updated} color="text-primary" />
                   <SummaryStat label="Skipped" value={result.skipped} color="text-slate-500" />
                   <SummaryStat label="Errors" value={result.error_count} color="text-red-600" />
                 </div>

@@ -277,7 +277,7 @@ const AvailabilityModule = () => {
             <div className={`text-2xl font-bold ${
               availabilityStatus === 'available' ? 'text-green-600' :
               availabilityStatus === 'busy' ? 'text-yellow-600' :
-              availabilityStatus === 'in_consultation' ? 'text-blue-600' :
+              availabilityStatus === 'in_consultation' ? 'text-primary' :
               availabilityStatus === 'on_break' ? 'text-orange-600' :
               'text-red-600'
             }`}>
@@ -302,7 +302,7 @@ const AvailabilityModule = () => {
               <div className={`h-3 w-3 rounded-full ${
                 availabilityStatus === 'available' ? 'bg-green-500' :
                 availabilityStatus === 'busy' ? 'bg-yellow-500' :
-                availabilityStatus === 'in_consultation' ? 'bg-blue-500' :
+                availabilityStatus === 'in_consultation' ? 'bg-primary' :
                 availabilityStatus === 'on_break' ? 'bg-orange-500' :
                 'bg-red-500'
               }`}></div>
@@ -607,7 +607,7 @@ const AvailabilityModule = () => {
             </div>
 
             {specialScheduleForm.schedule_type === 'modified_hours' && (
-              <div className="grid grid-cols-2 gap-2 p-3 bg-blue-50 rounded-lg">
+              <div className="grid grid-cols-2 gap-2 p-3 bg-accent rounded-lg">
                 <div>
                   <Label className="text-sm font-medium">
                     Start Time <span className="text-red-500">*</span>

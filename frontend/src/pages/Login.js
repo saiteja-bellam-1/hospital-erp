@@ -8,6 +8,7 @@ import { Label } from '../components/ui/label';
 import { useToast } from '../hooks/use-toast';
 import axios from 'axios';
 import HospitalLogo from '../components/HospitalLogo';
+import brand from '../brand';
 import {
   BedDouble,
   FlaskConical,
@@ -81,7 +82,7 @@ const Login = () => {
       <div className="flex-1 grid lg:grid-cols-2 min-h-0">
         <section className="hidden lg:flex flex-col justify-center px-12 xl:px-20 bg-white">
           <p className="text-sm font-semibold tracking-wide text-primary">
-            {hospitalInfo?.name || 'KT HEALTH ERP'}
+            {hospitalInfo?.name || brand.displayName}
           </p>
           <h1 className="mt-4 text-5xl xl:text-[3.4rem] font-bold tracking-tight text-gray-900 leading-[1.08]">
             All your hospital,

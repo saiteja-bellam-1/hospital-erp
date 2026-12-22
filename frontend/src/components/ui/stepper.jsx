@@ -16,14 +16,14 @@ export function Stepper({ steps, activeIndex = 0, onStepClick }) {
               className={cn(
                 'flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium transition-colors',
                 done && 'border-emerald-200 bg-emerald-50 text-emerald-700',
-                active && !done && 'border-blue-300 bg-blue-50 text-blue-700',
+                active && !done && 'border-primary/40 bg-accent text-primary',
                 !active && !done && 'border-slate-200 bg-white text-slate-500',
               )}
               aria-current={active ? 'step' : undefined}
             >
               <span className={cn(
                 'flex h-5 w-5 items-center justify-center rounded-full text-[11px]',
-                done ? 'bg-emerald-600 text-white' : active ? 'bg-blue-600 text-white' : 'bg-slate-100',
+                done ? 'bg-emerald-600 text-white' : active ? 'bg-primary text-white' : 'bg-slate-100',
               )}>
                 {done ? <Check className="h-3 w-3" /> : index + 1}
               </span>

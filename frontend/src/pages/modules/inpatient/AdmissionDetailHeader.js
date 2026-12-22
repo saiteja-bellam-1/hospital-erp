@@ -376,9 +376,9 @@ const AdmissionDetailHeader = ({
         <div className="flex items-center gap-2">
           <span className="text-xs text-gray-500">Payer:</span>
           {admission.payer_scheme_name ? (
-            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-blue-50 border border-blue-200 text-xs">
-              <SchemeIcon type={admission.payer_type} className="h-3.5 w-3.5 text-blue-600" />
-              <span className="font-medium text-blue-900">{admission.payer_scheme_name}</span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-accent border border-primary/30 text-xs">
+              <SchemeIcon type={admission.payer_type} className="h-3.5 w-3.5 text-primary" />
+              <span className="font-medium text-primary">{admission.payer_scheme_name}</span>
               {admission.scheme_approval_status && admission.scheme_approval_status !== 'none' && (
                 <Badge className={`text-[10px] h-4 px-1 ml-1 ${
                   admission.scheme_approval_status === 'approved' ? 'bg-green-100 text-green-800' :
@@ -390,7 +390,7 @@ const AdmissionDetailHeader = ({
                 </Badge>
               )}
               {admission.scheme_approval_amount != null && (
-                <span className="text-blue-700 ml-1">
+                <span className="text-primary ml-1">
                   ₹{Number(admission.scheme_approval_amount).toFixed(0)}
                 </span>
               )}
@@ -480,7 +480,7 @@ const AdmissionDetailHeader = ({
                       <Button type="button" size="sm" variant="ghost" className="h-6 w-6 p-0"
                               title={a.document_name || 'Download'}
                               onClick={() => downloadApprovalDoc(a)}>
-                        <Download className="h-3.5 w-3.5 text-blue-600" />
+                        <Download className="h-3.5 w-3.5 text-primary" />
                       </Button>
                     )}
                     {canConvertPayer && a.status === 'approved' && (
@@ -510,7 +510,7 @@ const AdmissionDetailHeader = ({
           ) : (
             <ul className="space-y-1">
               {history.map(h => (
-                <li key={h.id} className="border-l-2 border-blue-300 pl-2">
+                <li key={h.id} className="border-l-2 border-primary/40 pl-2">
                   <div>
                     <b>{h.changed_at ? new Date(h.changed_at).toLocaleString() : ''}</b>
                     {' — '}
@@ -612,10 +612,10 @@ const AdmissionDetailHeader = ({
                       <button key={s.id} type="button"
                               className={'border-2 rounded p-2 text-left flex flex-col gap-0.5 transition ' +
                                 (selected
-                                  ? 'border-blue-500 bg-blue-50'
+                                  ? 'border-primary bg-accent'
                                   : 'border-gray-200 hover:border-gray-400')}
                               onClick={() => setPayerForm(p => ({ ...p, payer_scheme_id: String(s.id) }))}>
-                        <I className={'h-4 w-4 ' + (selected ? 'text-blue-600' : 'text-gray-500')} />
+                        <I className={'h-4 w-4 ' + (selected ? 'text-primary' : 'text-gray-500')} />
                         <span className="text-xs font-medium">{s.name}</span>
                       </button>
                     );
@@ -665,7 +665,7 @@ const AdmissionDetailHeader = ({
                         onChange={e => setPayerForm(p => ({ ...p, reason: e.target.value }))}
                         placeholder="e.g. Aarogyasri approval rejected — switching to private insurance." />
             </div>
-            <div className="text-xs text-gray-600 bg-blue-50 border border-blue-200 rounded p-2">
+            <div className="text-xs text-gray-600 bg-accent border border-primary/30 rounded p-2">
               ℹ Future charges go to the new payer.
               Already-finalised bill splits remain on the previous payer.
             </div>

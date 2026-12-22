@@ -82,7 +82,7 @@ export const AdminRowActions = ({
       {onEdit && (
         <Button
           type="button" variant="ghost" size={size} title={`${editLabel} (admin)`}
-          className="h-7 px-2 text-blue-700 hover:text-blue-800"
+          className="h-7 px-2 text-primary hover:text-primary"
           onClick={(e) => { e.stopPropagation(); onEdit(); }}
         >
           <Pencil className="h-3.5 w-3.5" />
@@ -145,7 +145,7 @@ export const AdminReasonDialog = ({
       <DialogContent className={`${maxWidth} max-h-[90vh] overflow-y-auto`}>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <ShieldAlert className={`h-4 w-4 ${isDelete ? 'text-red-600' : 'text-blue-600'}`} />
+            <ShieldAlert className={`h-4 w-4 ${isDelete ? 'text-red-600' : 'text-primary'}`} />
             {title || (isDelete ? 'Delete record' : 'Edit record')}
           </DialogTitle>
           <DialogDescription>

@@ -158,13 +158,13 @@ const BillDetailDialog = ({ open, onClose, admission, onFinalized }) => {
           <div className="space-y-4">
             {/* Existing bill status */}
             {hasFinalBill ? (
-              <div className="flex items-start gap-2 bg-blue-50 border border-blue-200 rounded p-2 text-xs">
-                <CheckCircle2 className="h-4 w-4 text-blue-700 mt-0.5" />
+              <div className="flex items-start gap-2 bg-accent border border-primary/30 rounded p-2 text-xs">
+                <CheckCircle2 className="h-4 w-4 text-primary mt-0.5" />
                 <div className="flex-1">
-                  <p className="font-medium text-blue-900">
+                  <p className="font-medium text-primary">
                     Final bill already generated — {latestFinal.bill_number}
                   </p>
-                  <p className="text-blue-800">
+                  <p className="text-primary">
                     ₹{fmt(latestFinal.total_amount)} on{' '}
                     {latestFinal.bill_date
                       ? new Date(latestFinal.bill_date).toLocaleString()

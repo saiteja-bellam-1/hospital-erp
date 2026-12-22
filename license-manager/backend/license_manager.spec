@@ -1,5 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
+import json
 import os
+
+def _brand():
+    if os.path.isfile('brand.json'):
+        with open('brand.json', encoding='utf-8') as handle:
+            return json.load(handle)
+    return {'license_manager_exe': 'KTLicenseManager'}
+
+BRAND = _brand()
 
 block_cipher = None
 frontend_build = os.path.join('..', 'frontend', 'build')
@@ -30,7 +39,7 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
     pyz, a.scripts, a.binaries, a.zipfiles, a.datas, [],
-    name='KTLicenseManager',
+    name=BRAND.get('license_manager_exe', 'KTLicenseManager'),
     debug=False,
     strip=False,
     upx=True,

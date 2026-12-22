@@ -198,7 +198,7 @@ const EditBillDialog = ({ open, bill, onClose, onSaved, formatCurrency }) => {
       <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Pencil className="h-5 w-5 text-blue-600" />
+            <Pencil className="h-5 w-5 text-primary" />
             Edit Bill
           </DialogTitle>
         </DialogHeader>

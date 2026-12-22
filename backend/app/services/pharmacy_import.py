@@ -32,6 +32,7 @@ from app.models.pharmacy import (
 )
 from app.models.user import User
 from app.services.pharmacy_store_service import get_master_store_id, resolve_store_id
+from app.brand import display_name
 from app.utils.pharmacy_pricing import (
     apply_cost_pcs_from_mrp,
     apply_medicine_price_rounding,
@@ -1212,7 +1213,7 @@ def build_medicines_template() -> bytes:
             "", "Sun Pharma", "R-B2", "Amoxicillin", "CAP", "30041010", 6, 6,
         ])
         _append_instructions(wb, [
-            "KT HEALTH ERP — Medicine Import Template",
+            f"{display_name()} — Medicine Import Template",
             "",
             "Required: medicine_code, name, category",
             "Upsert key: medicine_code (per hospital)",
@@ -1364,7 +1365,7 @@ def build_suppliers_template() -> bytes:
             "", "", "", "allow_all", "mobile", "normal", "Hyderabad", "bill_by_bill",
         ])
         _append_instructions(wb, [
-            "KT HEALTH ERP — Supplier Import Template",
+            f"{display_name()} — Supplier Import Template",
             "",
             "Required: name",
             "Upsert key: name (case-insensitive, active suppliers only)",
@@ -1767,7 +1768,7 @@ def build_masters_template() -> bytes:
             for sample in samples.get(sheet_name, []):
                 ws.append(sample)
         _append_instructions(wb, [
-            "KT HEALTH ERP — Pharmacy Masters Import",
+            f"{display_name()} — Pharmacy Masters Import",
             "",
             "Sheets: Categories, Companies, Salts, Racks, UoMs, HSN, Stores",
             "Each sheet upserts independently; total_rows counts all sheets",
@@ -2643,7 +2644,7 @@ def build_opening_stock_template() -> bytes:
             "Initial stock",
         ])
         _append_instructions(wb, [
-            "KT HEALTH ERP — Opening Stock Import",
+            f"{display_name()} — Opening Stock Import",
             "",
             "Required: batch_number, expiry_date (YYYY-MM-DD), quantity (>0), and medicine_code and/or medicine_name",
             "Fill BOTH medicine_code and medicine_name — every row is cross-checked and the review shows the match status",
@@ -4804,7 +4805,7 @@ def build_purchases_template() -> bytes:
             20, 0, 77.20, 58.82, 77.20, 77.20, 1, 0, "5*1", "30049029",
         ])
         _append_instructions(wb, [
-            "KT HEALTH ERP — Purchase Import",
+            f"{display_name()} — Purchase Import",
             "",
             "Loads lines into the New Purchase form (Save / Submit there).",
             "Supplier must already exist (chosen in the import wizard).",

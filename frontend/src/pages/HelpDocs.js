@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import HospitalLogo from '../components/HospitalLogo';
 import { useBranding } from '../contexts/BrandingContext';
+import brand from '../brand';
 
 // ─── Documentation Content ────────────────────────────────────────────────────
 
@@ -36,7 +37,7 @@ const docs = {
         content: `
 # Overview
 
-**KT Health Soft** is a comprehensive KT HEALTH ERP (Enterprise Resource Planning) system designed for managing all aspects of hospital operations — from patient registration and appointments to lab diagnostics, prescriptions, and administration.
+**${brand.publisher}** is a comprehensive ${brand.displayName} (Enterprise Resource Planning) system designed for managing all aspects of hospital operations — from patient registration and appointments to lab diagnostics, prescriptions, and administration.
 
 ## Key Features
 
@@ -1467,7 +1468,7 @@ The application stores all data in a local SQLite database. Regular backups prot
         content: `
 # Roles Overview
 
-KT HEALTH ERP ships with **12 system roles**, all seeded automatically on the first run and re-checked on every backend startup. You can also create custom non-system roles from the Role Permissions screen.
+${brand.displayName} ships with **12 system roles**, all seeded automatically on the first run and re-checked on every backend startup. You can also create custom non-system roles from the Role Permissions screen.
 
 ## System roles
 
@@ -1881,7 +1882,7 @@ System roles (the 12 seeded by the application) cannot be deleted, only re-grant
 - **Check credentials** — Verify username and password are correct
 - **Check license** — An expired license may block login
 - **Clear browser cache** — Press Ctrl+Shift+Delete and clear cached data
-- **Check server** — Ensure the application (KTHEALTHERP.exe) is running
+- **Check server** — Ensure the application (${brand.displayName}) is running
 
 ### Application Won't Start
 - **Port conflict** — Another application may be using port 8000. The launcher will try ports 8001, 8002, etc.
@@ -2067,9 +2068,9 @@ const HelpDocs = () => {
     const flushBlockquote = () => {
       if (blockquoteLines.length > 0) {
         elements.push(
-          <div key={`bq-${elements.length}`} className="border-l-4 border-blue-400 bg-blue-50 px-4 py-3 my-4 rounded-r-lg">
+          <div key={`bq-${elements.length}`} className="border-l-4 border-blue-400 bg-accent px-4 py-3 my-4 rounded-r-lg">
             {blockquoteLines.map((line, idx) => (
-              <p key={idx} className="text-[13.5px] text-blue-800" dangerouslySetInnerHTML={{ __html: inlineFormat(line) }} />
+              <p key={idx} className="text-[13.5px] text-primary" dangerouslySetInnerHTML={{ __html: inlineFormat(line) }} />
             ))}
           </div>
         );

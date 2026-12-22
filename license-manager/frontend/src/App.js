@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import ktLogo from './assets/Final Logo KT (1).jpg';
+import ktLogo from './assets/brand-logo.jpg';
+import brand from './brand';
 
 const API = '/api';
 const AUTH_KEY = 'kt_license_manager_auth';
@@ -1100,10 +1101,10 @@ function App() {
         <div className="w-full max-w-md bg-slate-925 border border-slate-800/50 rounded-2xl p-8 shadow-2xl">
           <div className="flex items-center gap-3 mb-8">
             <div className="w-11 h-11 bg-white rounded-lg overflow-hidden">
-              <img src={ktLogo} alt="KT Health" className="w-full h-full object-contain" />
+              <img src={ktLogo} alt={brand.publisher} className="w-full h-full object-contain" />
             </div>
             <div>
-              <h1 className="text-lg font-bold text-white">KT License Manager</h1>
+              <h1 className="text-lg font-bold text-white">{brand.licenseManagerTitle}</h1>
               <p className="text-xs text-slate-500 uppercase tracking-widest">Sign in</p>
             </div>
           </div>
@@ -1136,10 +1137,10 @@ function App() {
         <div className="p-5 border-b border-slate-800/50">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 bg-white rounded-lg flex items-center justify-center overflow-hidden">
-              <img src={ktLogo} alt="KT Health" className="w-full h-full object-contain" />
+              <img src={ktLogo} alt={brand.publisher} className="w-full h-full object-contain" />
             </div>
             <div>
-              <h1 className="text-sm font-bold text-white tracking-tight">KT License</h1>
+              <h1 className="text-sm font-bold text-white tracking-tight">{brand.licenseManagerTitle}</h1>
               <p className="text-[10px] text-slate-500 font-medium tracking-widest uppercase">Manager</p>
             </div>
           </div>

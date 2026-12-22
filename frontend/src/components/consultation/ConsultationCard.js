@@ -21,7 +21,7 @@ const ConsultationCard = ({ consultation, userRole = 'doctor' }) => {
 
   const getStatusColor = (status) => {
     switch (status) {
-      case 'ongoing': return 'bg-blue-100 text-blue-800';
+      case 'ongoing': return 'bg-accent text-primary';
       case 'completed': return 'bg-green-100 text-green-800';
       case 'cancelled': return 'bg-red-100 text-red-800';
       default: return 'bg-gray-100 text-gray-800';

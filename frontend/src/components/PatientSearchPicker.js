@@ -169,7 +169,7 @@ export default function PatientSearchPicker({
                       <button
                         key={patient.patient_id || patient.id}
                         type="button"
-                        className="w-full text-left px-4 py-2.5 hover:bg-blue-50 border-b last:border-b-0"
+                        className="w-full text-left px-4 py-2.5 hover:bg-accent border-b last:border-b-0"
                         onClick={() => selectPatient(patient)}
                       >
                         <div className="flex justify-between items-center gap-2">
@@ -194,7 +194,7 @@ export default function PatientSearchPicker({
                   })}
                   {allowRegister && (
                     <div className="px-3 py-2 border-t bg-gray-50">
-                      <Button type="button" size="sm" variant="ghost" className="w-full text-blue-700" onClick={openRegister}>
+                      <Button type="button" size="sm" variant="ghost" className="w-full text-primary" onClick={openRegister}>
                         <UserPlus className="h-4 w-4 mr-1.5" />
                         Add new patient
                       </Button>

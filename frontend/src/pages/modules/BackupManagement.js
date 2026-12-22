@@ -347,7 +347,7 @@ const BackupManagement = () => {
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between">
                 <CardTitle className="flex items-center gap-2 text-base">
-                  <Database className="w-4 h-4 text-blue-600" /> Database
+                  <Database className="w-4 h-4 text-primary" /> Database
                 </CardTitle>
                 <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { setMigratePath(''); setShowMigrateDialog(true); }}>
                   <MapPin className="w-3 h-3 mr-1" /> Move Folder
@@ -464,7 +464,7 @@ const BackupManagement = () => {
                                 <span>{t.type} <span className="text-gray-400">({t.file_count})</span></span>
                                 <span className="tabular-nums">{formatBytes(t.bytes)}</span>
                               </div>
-                              <div className="h-1 bg-gray-100 rounded"><div className="h-1 bg-blue-500 rounded" style={{ width: `${Math.min(100, pct)}%` }} /></div>
+                              <div className="h-1 bg-gray-100 rounded"><div className="h-1 bg-primary rounded" style={{ width: `${Math.min(100, pct)}%` }} /></div>
                             </div>
                           );
                         })}
@@ -562,7 +562,7 @@ const BackupManagement = () => {
                       {file.used_by && file.used_by.length > 0 ? (
                         <div className="flex flex-wrap gap-1 mt-1">
                           {file.used_by.map((usage, j) => (
-                            <span key={j} className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded-full font-medium">{usage}</span>
+                            <span key={j} className="text-[9px] bg-accent text-primary px-1.5 py-0.5 rounded-full font-medium">{usage}</span>
                           ))}
                         </div>
                       ) : (
@@ -589,7 +589,7 @@ const BackupManagement = () => {
                 <Timer className={`w-4 h-4 ${snapshotStatus.running ? 'text-blue-500' : 'text-gray-400'}`} />
                 Scheduled Snapshots
               </CardTitle>
-              <Badge className={`text-[10px] ${snapshotStatus.running ? 'bg-blue-100 text-blue-700' : 'bg-gray-100 text-gray-600'}`}>
+              <Badge className={`text-[10px] ${snapshotStatus.running ? 'bg-accent text-primary' : 'bg-gray-100 text-gray-600'}`}>
                 {snapshotStatus.running ? 'Active' : 'Stopped'}
               </Badge>
             </div>
@@ -703,7 +703,7 @@ const BackupManagement = () => {
             </CardTitle>
             <div className="flex items-center gap-2">
               {gdriveStatus?.running && (
-                <Badge className="text-[10px] bg-blue-100 text-blue-700">Thread active</Badge>
+                <Badge className="text-[10px] bg-accent text-primary">Thread active</Badge>
               )}
               <Badge className={`text-[10px] ${
                 !gdriveStatus?.enabled
@@ -830,7 +830,7 @@ const BackupManagement = () => {
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="flex items-center gap-2 text-base">
-              <Play className="w-4 h-4 text-blue-600" /> Manual Backup
+              <Play className="w-4 h-4 text-primary" /> Manual Backup
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -914,7 +914,7 @@ const BackupManagement = () => {
                 <div key={i} className="flex items-center justify-between bg-gray-50 rounded-lg px-3 py-2 border text-xs">
                   <div className="flex items-center gap-2 min-w-0 flex-1">
                     <Badge className={`text-[9px] shrink-0 ${
-                      rp.type === 'manual' ? 'bg-blue-100 text-blue-700' :
+                      rp.type === 'manual' ? 'bg-accent text-primary' :
                       rp.type === 'snapshot' ? 'bg-purple-100 text-purple-700' :
                       'bg-green-100 text-green-700'
                     }`}>{rp.type}</Badge>
@@ -954,7 +954,7 @@ const BackupManagement = () => {
                 <div className="flex justify-between">
                   <span className="text-gray-500">Source</span>
                   <Badge className={`text-[10px] ${
-                    selectedRestore.type === 'manual' ? 'bg-blue-100 text-blue-700' :
+                    selectedRestore.type === 'manual' ? 'bg-accent text-primary' :
                     selectedRestore.type === 'snapshot' ? 'bg-purple-100 text-purple-700' :
                     'bg-green-100 text-green-700'
                   }`}>{selectedRestore.type} backup</Badge>

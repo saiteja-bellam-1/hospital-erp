@@ -454,7 +454,7 @@ const ReceptionDashboard = () => {
 
   const getLabStatusColor = (status) => {
     const colors = {
-      'ordered': 'bg-blue-100 text-blue-800',
+      'ordered': 'bg-accent text-primary',
       'collected': 'bg-yellow-100 text-yellow-800',
       'processing': 'bg-orange-100 text-orange-800',
       'completed': 'bg-green-100 text-green-800',
@@ -606,7 +606,7 @@ const ReceptionDashboard = () => {
 
   const getStatusBadge = (status) => {
     const colors = {
-      'scheduled': 'bg-blue-100 text-blue-800',
+      'scheduled': 'bg-accent text-primary',
       'confirmed': 'bg-green-100 text-green-800',
       'in_progress': 'bg-yellow-100 text-yellow-800',
       'completed': 'bg-gray-100 text-gray-800',
@@ -1373,7 +1373,7 @@ const ReceptionDashboard = () => {
                     setTimeout(() => document.body.removeChild(iframe), 1000);
                   };
                 }
-              }} className="flex-1 bg-blue-600 hover:bg-blue-700">
+              }} className="flex-1 bg-primary hover:bg-primary/90">
                 <Printer className="h-4 w-4 mr-2" /> Print Bill
               </Button>
             </div>

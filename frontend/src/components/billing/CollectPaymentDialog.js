@@ -134,7 +134,7 @@ export default function CollectPaymentDialog({
         {loading && <p className="py-4 text-center text-sm text-gray-500">Loading…</p>}
         {!loading && info && (
           <div className="space-y-4">
-            <div className="rounded-lg bg-blue-50 p-3 text-sm">
+            <div className="rounded-lg bg-accent p-3 text-sm">
               {subtitle && <p className="mb-1 font-medium">{subtitle}</p>}
               <div className="grid grid-cols-3 gap-2">
                 <div><p className="text-xs text-gray-500">Total</p><p className="font-semibold">{money(info.total_amount)}</p></div>

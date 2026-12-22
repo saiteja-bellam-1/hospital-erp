@@ -138,7 +138,7 @@ const DischargeWorklist = ({ onPick, refreshKey = 0 }) => {
       return <span className="text-xs text-amber-700"><FileText className="h-3 w-3 inline mr-1" /> Doctor summary pending</span>;
     }
     if (bucket === 'checkout') {
-      return <span className="text-xs text-blue-700"><CheckCircle2 className="h-3 w-3 inline mr-1" /> Bill settled — discharge patient</span>;
+      return <span className="text-xs text-primary"><CheckCircle2 className="h-3 w-3 inline mr-1" /> Bill settled — discharge patient</span>;
     }
     if (bucket === 'ready') {
       return <span className="text-xs text-green-700"><CheckCircle2 className="h-3 w-3 inline mr-1" /> Summary ready — open checkout</span>;
@@ -215,8 +215,8 @@ const DischargeWorklist = ({ onPick, refreshKey = 0 }) => {
             className={
               'px-2.5 py-1 rounded-full text-xs border transition ' +
               (filter === f.id
-                ? 'bg-blue-600 text-white border-blue-600'
-                : 'bg-white text-gray-600 border-gray-200 hover:border-blue-300')
+                ? 'bg-primary text-white border-blue-600'
+                : 'bg-white text-gray-600 border-gray-200 hover:border-primary/40')
             }
           >
             {f.label}
@@ -260,7 +260,7 @@ const DischargeWorklist = ({ onPick, refreshKey = 0 }) => {
                     <td className="py-2 px-3">{statusBadge(a)}</td>
                     <td className="py-2 px-3 text-right">
                       {owes ? <span className="text-red-600 font-medium">{rupee(a.owes)}</span>
-                        : credit ? <span className="text-blue-600">credit {rupee(Math.abs(a.owes))}</span>
+                        : credit ? <span className="text-primary">credit {rupee(Math.abs(a.owes))}</span>
                           : <span className="text-green-600">{rupee(0)}</span>}
                     </td>
                     <td className="py-2 px-3">{needsLabel(a, bucket)}</td>

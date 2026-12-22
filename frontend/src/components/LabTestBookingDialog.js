@@ -228,7 +228,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
                 blobUrl={billPdfUrl}
                 filename="lab-invoice.pdf"
               />
-              <Button onClick={handlePrintBill} className="flex-1 bg-blue-600 hover:bg-blue-700">
+              <Button onClick={handlePrintBill} className="flex-1 bg-primary hover:bg-primary/90">
                 <Printer className="h-4 w-4 mr-2" /> Print Bill
               </Button>
             </div>
@@ -251,7 +251,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
           {/* ── Left: patient + test picker ─────────────────────────── */}
           <div className="flex min-h-0 flex-col gap-3">
             {patient ? (
-              <div className="shrink-0 rounded-lg bg-blue-50 px-3 py-2">
+              <div className="shrink-0 rounded-lg bg-accent px-3 py-2">
                 <p className="text-sm font-semibold">{selectedPatient?.first_name} {selectedPatient?.last_name}</p>
                 <p className="text-xs text-gray-500">{selectedPatient?.primary_phone} | {selectedPatient?.gender} | {selectedPatient?.mrn ? 'MRN' : 'ID'}: {selectedPatient?.mrn || selectedPatient?.patient_id}</p>
               </div>
@@ -288,7 +288,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
                   const isSelected = selectedTests.some(t => t.id === test.id);
                   return (
                     <div key={test.id}
-                      className={`flex items-center justify-between px-2.5 py-2 cursor-pointer transition-colors ${isSelected ? 'bg-blue-50' : 'hover:bg-gray-50'}`}
+                      className={`flex items-center justify-between px-2.5 py-2 cursor-pointer transition-colors ${isSelected ? 'bg-accent' : 'hover:bg-gray-50'}`}
                       onClick={() => toggleTest(test)}>
                       <div className="flex min-w-0 items-center gap-2">
                         <input type="checkbox" checked={isSelected} readOnly className="w-4 h-4 rounded shrink-0" />

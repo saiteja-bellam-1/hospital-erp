@@ -272,7 +272,7 @@ const ReceptionPackagesPage = () => {
                   )}
                   <div className="flex justify-between font-bold text-lg mt-1">
                     <span>Package Price</span>
-                    <span className="text-blue-600">Rs. {pkg.package_price}</span>
+                    <span className="text-primary">Rs. {pkg.package_price}</span>
                   </div>
                   {showLabRates && pkg.discount_percentage > 0 && (
                     <p className="text-xs text-green-600 mt-1">
@@ -300,7 +300,7 @@ const ReceptionPackagesPage = () => {
           {selectedPackage && (
             <div className="space-y-4">
               {/* Package summary */}
-              <div className="bg-blue-50 rounded-lg p-3">
+              <div className="bg-accent rounded-lg p-3">
                 <div className="flex justify-between items-center">
                   <div>
                     <p className="font-semibold">{selectedPackage.name}</p>
@@ -310,7 +310,7 @@ const ReceptionPackagesPage = () => {
                     {showLabRates && (
                       <p className="text-xs text-gray-400 line-through">Rs. {selectedPackage.actual_price}</p>
                     )}
-                    <p className="text-lg font-bold text-blue-600">Rs. {selectedPackage.package_price}</p>
+                    <p className="text-lg font-bold text-primary">Rs. {selectedPackage.package_price}</p>
                   </div>
                 </div>
               </div>
@@ -478,7 +478,7 @@ const ReceptionPackagesPage = () => {
                     setTimeout(() => document.body.removeChild(iframe), 1000);
                   };
                 }
-              }} className="flex-1 bg-blue-600 hover:bg-blue-700">
+              }} className="flex-1 bg-primary hover:bg-primary/90">
                 <Printer className="h-4 w-4 mr-2" /> Print Bill
               </Button>
             </div>

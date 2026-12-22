@@ -1033,7 +1033,7 @@ const ReceptionAppointmentsPage = () => {
 
   const getStatusBadge = (status) => {
     const colors = {
-      'scheduled': 'bg-blue-100 text-blue-800',
+      'scheduled': 'bg-accent text-primary',
       'confirmed': 'bg-green-100 text-green-800',
       'in_progress': 'bg-yellow-100 text-yellow-800',
       'completed': 'bg-gray-100 text-gray-800',
@@ -1369,7 +1369,7 @@ const ReceptionAppointmentsPage = () => {
                           <div>
                             <p className="font-semibold text-green-700">₹{appointment.final_amount}</p>
                             {appointment.registration_fee > 0 && (
-                              <p className="text-xs text-blue-600">incl. reg. ₹{appointment.registration_fee}</p>
+                              <p className="text-xs text-primary">incl. reg. ₹{appointment.registration_fee}</p>
                             )}
                             <Badge variant={appointment.payment_status === 'paid' ? 'success' : 'secondary'} className="mt-0.5">
                               {appointment.payment_status}
@@ -1427,7 +1427,7 @@ const ReceptionAppointmentsPage = () => {
                       </Button>
                     )}
                     {appointment.checked_in_at && appointment.status === 'confirmed' && (
-                      <Button size="sm" className="h-7 px-3 text-xs bg-blue-600 hover:bg-blue-700 text-white" onClick={() => handleStartConsultation(appointment.id)}>
+                      <Button size="sm" className="h-7 px-3 text-xs bg-primary hover:bg-primary/90 text-white" onClick={() => handleStartConsultation(appointment.id)}>
                         Start Consultation
                       </Button>
                     )}
@@ -1619,7 +1619,7 @@ const ReceptionAppointmentsPage = () => {
                               <span>₹{consultFee.toFixed(2)}</span>
                             </div>
                             {patientFeeInfo.is_new_patient && (
-                              <div className={`flex justify-between ${regFee > 0 ? 'text-blue-600' : 'text-gray-400'}`}>
+                              <div className={`flex justify-between ${regFee > 0 ? 'text-primary' : 'text-gray-400'}`}>
                                 <span>Registration</span>
                                 <span>₹{regFee.toFixed(2)}</span>
                               </div>
@@ -2174,7 +2174,7 @@ const ReceptionAppointmentsPage = () => {
               <Button variant="outline" onClick={closeBillPreview} className="flex-1">
                 Close
               </Button>
-              <Button onClick={printBill} className="flex-1 bg-blue-600 hover:bg-blue-700">
+              <Button onClick={printBill} className="flex-1 bg-primary hover:bg-primary/90">
                 <Printer className="h-4 w-4 mr-2" />
                 Print Bill
               </Button>
@@ -2304,7 +2304,7 @@ const ReceptionAppointmentsPage = () => {
                     setTimeout(() => document.body.removeChild(iframe), 1000);
                   };
                 }
-              }} className="flex-1 bg-blue-600 hover:bg-blue-700">
+              }} className="flex-1 bg-primary hover:bg-primary/90">
                 <Printer className="h-4 w-4 mr-2" /> Print Bill
               </Button>
             </div>

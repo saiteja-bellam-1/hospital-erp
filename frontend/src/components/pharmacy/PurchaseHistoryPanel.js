@@ -116,7 +116,7 @@ export default function PurchaseHistoryPanel({
                     tabIndex={0}
                     className={[
                       'border-b cursor-pointer transition-colors',
-                      isSelected ? 'bg-blue-100/70 border-l-2 border-l-blue-500' : 'hover:bg-blue-50/60',
+                      isSelected ? 'bg-accent/70 border-l-2 border-l-blue-500' : 'hover:bg-accent',
                       zeroStock && !isSelected ? 'text-gray-400' : '',
                     ].filter(Boolean).join(' ')}
                     onClick={() => onSelectRow?.(row)}

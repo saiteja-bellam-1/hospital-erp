@@ -1066,7 +1066,7 @@ const DoctorDashboard = () => {
   // --- Status helpers ---
   const getStatusColor = (status) => {
     const colors = {
-      scheduled: 'bg-blue-100 text-blue-800',
+      scheduled: 'bg-accent text-primary',
       confirmed: 'bg-green-100 text-green-800',
       in_progress: 'bg-yellow-100 text-yellow-800',
       completed: 'bg-gray-100 text-gray-800',
@@ -1085,7 +1085,7 @@ const DoctorDashboard = () => {
   };
 
   const getPriorityColor = (priority) => {
-    const colors = { normal: 'bg-blue-100 text-blue-800', urgent: 'bg-orange-100 text-orange-800', emergency: 'bg-red-100 text-red-800' };
+    const colors = { normal: 'bg-accent text-primary', urgent: 'bg-orange-100 text-orange-800', emergency: 'bg-red-100 text-red-800' };
     return colors[priority] || 'bg-gray-100 text-gray-800';
   };
 
@@ -1319,10 +1319,10 @@ const DoctorDashboard = () => {
               <>
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-3">
-                    <Hash className="h-5 w-5 text-blue-600" />
+                    <Hash className="h-5 w-5 text-primary" />
                     <div>
                       {queueData.current_patient ? (
-                        <span className="font-medium text-blue-700">
+                        <span className="font-medium text-primary">
                           Token #{queueData.current_patient.token_number} - {queueData.current_patient.patient_name}
                         </span>
                       ) : (
@@ -1360,7 +1360,7 @@ const DoctorDashboard = () => {
             <h3 className="text-sm font-semibold text-gray-500 mb-2">LAB ORDERS STATUS</h3>
             <div className="flex items-center justify-between">
               <div className="flex gap-4 text-sm">
-                <span><span className="font-bold text-blue-600">{labStats.ordered}</span> <span className="text-gray-500">Pending</span></span>
+                <span><span className="font-bold text-primary">{labStats.ordered}</span> <span className="text-gray-500">Pending</span></span>
                 <span><span className="font-bold text-yellow-600">{labStats.processing}</span> <span className="text-gray-500">Processing</span></span>
                 <span><span className="font-bold text-green-600">{labStats.withReport}</span> <span className="text-gray-500">Reports Ready</span></span>
               </div>
@@ -1411,7 +1411,7 @@ const DoctorDashboard = () => {
             <TabsTrigger value="inpatients">
               Inpatient
               {doctorAdmissions.length > 0 && (
-                <Badge className="ml-1.5 bg-blue-500 text-white text-xs px-1.5">{doctorAdmissions.length}</Badge>
+                <Badge className="ml-1.5 bg-primary text-white text-xs px-1.5">{doctorAdmissions.length}</Badge>
               )}
             </TabsTrigger>
           )}
@@ -1474,7 +1474,7 @@ const DoctorDashboard = () => {
                             <div className="space-y-2 flex-1">
                               <div className="flex items-center gap-2 flex-wrap">
                                 {appointment.token_number && (
-                                  <Badge variant="outline" className="bg-blue-50 text-blue-700 font-mono">
+                                  <Badge variant="outline" className="bg-accent text-primary font-mono">
                                     <Hash className="h-3 w-3 mr-1" />#{appointment.token_number}
                                   </Badge>
                                 )}
@@ -1717,7 +1717,7 @@ const DoctorDashboard = () => {
                             <Badge className={
                               order.status === 'processing' ? 'bg-purple-100 text-purple-700' :
                               order.status === 'collected' ? 'bg-yellow-100 text-yellow-700' :
-                              'bg-blue-100 text-blue-700'
+                              'bg-accent text-primary'
                             }>{order.status}</Badge>
                           </div>
                         ))}
@@ -2524,7 +2524,7 @@ const DoctorDashboard = () => {
           </DialogHeader>
           {historyLoading ? (
             <div className="text-center py-8">
-              <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-blue-600" />
+              <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-primary" />
               <p className="text-gray-600">Loading history...</p>
             </div>
           ) : patientHistory?.appointments?.length > 0 ? (
@@ -2693,7 +2693,7 @@ const DoctorDashboard = () => {
                 </table>
                 <div className="px-3 py-2 bg-gray-50 border-t">
                   <button type="button" onClick={addMedication}
-                    className="text-xs text-blue-600 hover:text-blue-800 font-medium">
+                    className="text-xs text-primary hover:text-primary font-medium">
                     + Add Medicine
                   </button>
                 </div>
@@ -2761,8 +2761,8 @@ const DoctorDashboard = () => {
             </div>
 
             {(selectedLabTests.length > 0 || customLabTests.length > 0) && (
-              <div className="bg-blue-50 p-2 rounded-lg">
-                <p className="text-sm text-blue-700 font-medium mb-1">
+              <div className="bg-accent p-2 rounded-lg">
+                <p className="text-sm text-primary font-medium mb-1">
                   {selectedLabTests.length + customLabTests.length} test(s) selected
                 </p>
                 <div className="flex flex-wrap gap-1">
@@ -2791,7 +2791,7 @@ const DoctorDashboard = () => {
                 filteredLabTests.map(test => (
                   <div key={test.id}
                     className={`flex items-center justify-between p-3 border-b last:border-0 cursor-pointer hover:bg-gray-50 ${
-                      selectedLabTests.includes(test.id) ? 'bg-blue-50' : ''
+                      selectedLabTests.includes(test.id) ? 'bg-accent' : ''
                     }`}
                     onClick={() => toggleLabTestSelection(test.id)}>
                     <div>

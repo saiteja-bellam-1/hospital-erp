@@ -140,12 +140,12 @@ const Stepper = ({ step }) => {
               <span className={
                 'h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold ' +
                 (done ? 'bg-green-600 text-white' :
-                 active ? 'bg-blue-600 text-white' :
+                 active ? 'bg-primary text-white' :
                  'bg-gray-200 text-gray-600')
               }>
                 {done ? '✓' : i + 1}
               </span>
-              <span className={active ? 'font-semibold text-blue-700' :
+              <span className={active ? 'font-semibold text-primary' :
                                   done ? 'text-green-700' : 'text-gray-500'}>
                 {label}
               </span>
@@ -168,12 +168,12 @@ const PayerCard = ({ scheme, selected, onSelect }) => {
       className={
         'border-2 rounded-lg p-3 text-left transition flex flex-col items-start gap-1 min-h-[72px] ' +
         (selected
-          ? 'border-blue-500 bg-blue-50'
+          ? 'border-primary bg-accent'
           : 'border-gray-200 hover:border-gray-400 bg-white')
       }
     >
-      <Icon className={'h-5 w-5 ' + (selected ? 'text-blue-600' : 'text-gray-500')} />
-      <span className={'text-sm font-medium ' + (selected ? 'text-blue-700' : 'text-gray-800')}>
+      <Icon className={'h-5 w-5 ' + (selected ? 'text-primary' : 'text-gray-500')} />
+      <span className={'text-sm font-medium ' + (selected ? 'text-primary' : 'text-gray-800')}>
         {scheme.name}
       </span>
       <span className="text-[10px] uppercase tracking-wide text-gray-400">
@@ -1322,7 +1322,7 @@ const AdmitPatientWizard = ({
         {step === 4 && (
           <div className="space-y-4">
             {draft.admission_number && (
-              <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
+              <div className="rounded-lg border border-primary/30 bg-accent px-3 py-2 text-sm text-primary">
                 Admission No: <span className="font-semibold">{draft.admission_number}</span>
               </div>
             )}
@@ -1349,7 +1349,7 @@ const AdmitPatientWizard = ({
         {step === 5 && (
           <div className="space-y-4">
             {draft.admission_number && (
-              <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
+              <div className="rounded-lg border border-primary/30 bg-accent px-3 py-2 text-sm text-primary">
                 Admission No: <span className="font-semibold">{draft.admission_number}</span>
                 {' '}— printed forms will include this number.
               </div>
@@ -1718,9 +1718,9 @@ const DeclarationCard = ({
         </Badge>
       )}
       {docNumber ? (
-        <div className="mt-2 rounded bg-blue-50 border border-blue-200 px-2 py-1 text-xs text-blue-800">
+        <div className="mt-2 rounded bg-accent border border-primary/30 px-2 py-1 text-xs text-primary">
           <span className="font-semibold">Doc No: {docNumber}</span>
-          <span className="ml-1 text-blue-600">— write this on your physical form if you're not printing ours</span>
+          <span className="ml-1 text-primary">— write this on your physical form if you're not printing ours</span>
         </div>
       ) : (
         <div className="mt-2 text-xs text-gray-400 italic">

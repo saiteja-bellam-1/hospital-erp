@@ -64,8 +64,8 @@
     --popover: 222 25% 12%;
     --popover-foreground: 210 40% 95%;
 
-    --primary: 209 70% 55%;
-    --primary-foreground: 222 30% 8%;
+    --primary: 209 62% 42%;
+    --primary-foreground: 0 0% 100%;
 
     --secondary: 220 20% 18%;
     --secondary-foreground: 210 40% 95%;
@@ -73,15 +73,15 @@
     --muted: 220 20% 18%;
     --muted-foreground: 215 15% 60%;
 
-    --accent: 209 50% 18%;
-    --accent-foreground: 209 70% 70%;
+    --accent: 209 62% 95%;
+    --accent-foreground: 209 62% 32%;
 
     --destructive: 0 62% 40%;
     --destructive-foreground: 210 40% 95%;
 
     --border: 220 20% 18%;
     --input: 220 20% 18%;
-    --ring: 209 70% 55%;
+    --ring: 209 62% 42%;
   }
 }
 

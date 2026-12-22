@@ -200,7 +200,7 @@ const PayerSchemesAdmin = () => {
                         <Button size="sm" variant="ghost" className="h-7 w-7 p-0"
                                 title="Edit"
                                 onClick={() => openEdit(s)}>
-                          <Edit className="h-4 w-4 text-blue-600" />
+                          <Edit className="h-4 w-4 text-primary" />
                         </Button>
                         <Button size="sm" variant="ghost" className="h-7 w-7 p-0"
                                 title="Deactivate (soft delete)"

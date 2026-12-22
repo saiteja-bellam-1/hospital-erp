@@ -228,7 +228,7 @@ export default function PharmacyBatchSelectDialog({
 
   const rowClass = (idx) => (
     `border-b last:border-b-0 transition-colors cursor-pointer ${
-      highlight === idx ? 'bg-blue-50' : 'hover:bg-gray-50'
+      highlight === idx ? 'bg-accent' : 'hover:bg-gray-50'
     }`
   );
 
@@ -282,7 +282,7 @@ export default function PharmacyBatchSelectDialog({
                   type="button"
                   className={`rounded-md border px-3 py-3 text-left transition-colors ${
                     rateTier === tier
-                      ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-200'
+                      ? 'border-primary bg-accent ring-1 ring-blue-200'
                       : 'hover:bg-gray-50'
                   }`}
                   onClick={() => setRateTier(tier)}
@@ -436,7 +436,7 @@ export default function PharmacyBatchSelectDialog({
                           onClick={() => onNewBatch?.()}
                         >
                           <td className={cellPad} colSpan={7}>
-                            <div className="flex items-center gap-2 font-medium text-blue-700">
+                            <div className="flex items-center gap-2 font-medium text-primary">
                               <Plus className="h-4 w-4 shrink-0" />
                               Enter new batch
                             </div>

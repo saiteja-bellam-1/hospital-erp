@@ -17,6 +17,7 @@ import { getEnabledModules } from '../utils/enabledModules';
 import { phoneTel } from '../utils/supportContact';
 import { useAuth } from '../contexts/AuthContext';
 import { useBranding } from '../contexts/BrandingContext';
+import brand from '../brand';
 import {
   LayoutPreferencesProvider,
   useLayoutPreferences,
@@ -515,7 +516,7 @@ const DashboardShell = () => {
                 <span>{licenseStatus.status === 'trial' || licenseStatus.status === 'trial_expired' ? 'Trial:' : 'License:'}</span>
                 <span className={`font-semibold ${
                   licenseStatus.status === 'trial_expired' ? 'text-amber-700' :
-                  licenseStatus.status === 'trial' ? 'text-blue-700' :
+                  licenseStatus.status === 'trial' ? 'text-primary' :
                   licenseStatus.days_remaining > 30 ? 'text-green-600' :
                   licenseStatus.days_remaining > 0 ? 'text-amber-600' :
                   'text-red-600'
@@ -649,7 +650,7 @@ const DashboardShell = () => {
 
                 {appVersion && (
                   <p className="text-center text-[10px] text-gray-400 pt-2 border-t border-gray-100">
-                    KT HEALTH ERP v{appVersion}
+                    {brand.displayName} v{appVersion}
                   </p>
                 )}
               </div>

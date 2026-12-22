@@ -711,7 +711,7 @@ const LabTestParametersPage = () => {
                                 <td className="py-2 px-3 text-slate-500 text-xs">{param.unit || <span className="text-slate-300">-</span>}</td>
                                 <td className="py-2 px-3">
                                   <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded ${
-                                    param.field_type === 'numeric' ? 'bg-blue-50 text-blue-600' :
+                                    param.field_type === 'numeric' ? 'bg-accent text-primary' :
                                     param.field_type === 'tiered_numeric' ? 'bg-violet-50 text-violet-600' :
                                     param.field_type === 'select' ? 'bg-amber-50 text-amber-600' :
                                     'bg-slate-100 text-slate-500'

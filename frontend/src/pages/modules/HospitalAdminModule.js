@@ -524,7 +524,7 @@ const HospitalAdminModule = () => {
               {doctors.length === 0 ? (
                 <p className="text-gray-500 text-center py-4">
                   No doctors found. Create doctor accounts from{' '}
-                  <Link to="/dashboard/admin/users" className="text-blue-600 hover:underline">Users</Link>.
+                  <Link to="/dashboard/admin/users" className="text-primary hover:underline">Users</Link>.
                 </p>
               ) : (
                 <div className="overflow-x-auto">

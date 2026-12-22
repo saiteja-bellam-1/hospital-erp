@@ -58,11 +58,11 @@ const Stepper = ({ step, totalSteps = 3, labels }) => (
             <span className={
               'h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold ' +
               (done ? 'bg-green-600 text-white' :
-                active ? 'bg-blue-600 text-white' : 'bg-gray-200 text-gray-600')
+                active ? 'bg-primary text-white' : 'bg-gray-200 text-gray-600')
             }>
               {done ? '✓' : i + 1}
             </span>
-            <span className={active ? 'font-semibold text-blue-700' :
+            <span className={active ? 'font-semibold text-primary' :
                               done ? 'text-green-700' : 'text-gray-500'}>
               {label}
             </span>
@@ -466,7 +466,7 @@ const DischargeWizard = ({
             </h3>
 
             {isDeath ? (
-              <div className="bg-blue-50 border border-blue-200 rounded p-3 text-sm">
+              <div className="bg-accent border border-primary/30 rounded p-3 text-sm">
                 <b>Death discharge:</b> no on-screen declarations here.
                 After submitting, you will be prompted to fill the mortality
                 details (cause of death, MLC, body handover).
@@ -666,8 +666,8 @@ const BillingSummary = ({ loading, billing, balance, onSettle }) => {
   const usingPreview = billedFromBills <= 0.01 && billedFromCompute > 0.01;
 
   return (
-    <section className="border-2 border-blue-200 bg-blue-50/40 rounded-lg p-3 space-y-2">
-      <h3 className="font-semibold text-sm text-blue-900 flex items-center gap-2">
+    <section className="border-2 border-primary/30 bg-accent/40 rounded-lg p-3 space-y-2">
+      <h3 className="font-semibold text-sm text-primary flex items-center gap-2">
         <FileSignature className="h-4 w-4" /> Billing summary
       </h3>
 

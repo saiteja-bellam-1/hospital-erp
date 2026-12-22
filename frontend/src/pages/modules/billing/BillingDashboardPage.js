@@ -257,7 +257,7 @@ export default function BillingDashboardPage() {
                     </div>
                     <div className="h-2 rounded-full bg-gray-100 overflow-hidden">
                       <div
-                        className="h-full rounded-full bg-blue-500"
+                        className="h-full rounded-full bg-primary"
                         style={{ width: `${Math.max(4, (Number(row.billed || 0) / maxModule) * 100)}%` }}
                       />
                     </div>
@@ -282,7 +282,7 @@ export default function BillingDashboardPage() {
           ) : (
             <>
               <div className="flex gap-4 text-xs text-gray-500 mb-3">
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-blue-500" /> Billed</span>
+                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-primary" /> Billed</span>
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-emerald-500" /> Collected</span>
               </div>
               <div className="flex items-end gap-2 overflow-x-auto pb-1">
@@ -290,7 +290,7 @@ export default function BillingDashboardPage() {
                   <div key={row.date} className="flex flex-col items-center min-w-[42px] flex-1" title={`${row.date}: billed ${formatInr(row.billed)}, collected ${formatInr(row.collected)}`}>
                     <div className="h-28 w-full flex items-end justify-center gap-0.5">
                       <div
-                        className="w-2.5 bg-blue-500 rounded-t"
+                        className="w-2.5 bg-primary rounded-t"
                         style={{ height: `${Math.max(2, (Number(row.billed || 0) / maxTrend) * 100)}%` }}
                       />
                       <div

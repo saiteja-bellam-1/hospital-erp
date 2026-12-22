@@ -199,7 +199,7 @@ function Choice({ value, onChange, options }) {
             key={opt.value}
             type="button"
             onClick={() => onChange(opt.value)}
-            className={`rounded-md border px-3 py-2 text-left ${selected ? 'border-blue-600 bg-blue-50 ring-1 ring-blue-600' : 'border-gray-200 hover:bg-gray-50'}`}
+            className={`rounded-md border px-3 py-2 text-left ${selected ? 'border-blue-600 bg-accent ring-1 ring-blue-600' : 'border-gray-200 hover:bg-gray-50'}`}
           >
             <span className="block text-sm font-medium text-gray-900">{opt.label}</span>
             {opt.hint && <span className="mt-0.5 block text-xs text-gray-500">{opt.hint}</span>}
@@ -267,7 +267,7 @@ function BoardPage() {
                   <div className="flex shrink-0 items-center gap-2">
                     {row.status === 'waiting' && <Button variant="outline" size="sm" onClick={() => setQueue(row, 'called')}>Call in</Button>}
                     {row.status === 'called' && <Button variant="outline" size="sm" onClick={() => setQueue(row, 'done')}>Seen</Button>}
-                    <Link className="text-sm text-blue-700" to={`/dashboard/art/cases/${row.case_id}`}>Open case</Link>
+                    <Link className="text-sm text-primary" to={`/dashboard/art/cases/${row.case_id}`}>Open case</Link>
                   </div>
                 </div>
               ))}
@@ -288,7 +288,7 @@ function BoardPage() {
                   </div>
                   <div className="flex items-center gap-3">
                     <Badge variant="outline">{plain(row.status)}</Badge>
-                    <Link className="text-sm text-blue-700" to={`/dashboard/art/cases/${row.case_id}`}>Open case</Link>
+                    <Link className="text-sm text-primary" to={`/dashboard/art/cases/${row.case_id}`}>Open case</Link>
                   </div>
                 </div>
               ))}
@@ -2484,7 +2484,7 @@ function CryoPage() {
                       <td className="py-2 pr-3">{plain(r.sample_type)}</td>
                       <td className="py-2 pr-3">
                         {r.kind === 'patient'
-                          ? <Link className="text-blue-700" to={`/dashboard/art/cases/${r.case_id}`}>{r.name} · {r.case_number}</Link>
+                          ? <Link className="text-primary" to={`/dashboard/art/cases/${r.case_id}`}>{r.name} · {r.case_number}</Link>
                           : `Bank · donor ${r.donor_code}`}
                       </td>
                       <td className="py-2 pr-3">{[r.tank, r.canister, r.cane, r.position].map((x) => x || '—').join(' / ')}</td>

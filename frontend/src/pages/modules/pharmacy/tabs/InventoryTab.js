@@ -818,7 +818,7 @@ function TableForView({
             const free = Number(b.free_quantity) || 0;
             const selected = selectedBatchIds.includes(b.id);
             return (
-              <tr key={b.id} className={`border-b hover:bg-gray-50 ${selected ? 'bg-blue-50/40' : ''}`}>
+              <tr key={b.id} className={`border-b hover:bg-gray-50 ${selected ? 'bg-accent/40' : ''}`}>
                 {onToggleBatch ? (
                   <td className="py-2 pr-2">
                     <input type="checkbox" checked={selected} onChange={() => onToggleBatch(b.id)} />

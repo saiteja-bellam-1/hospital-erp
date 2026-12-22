@@ -40,7 +40,7 @@ const fmt = (n) => `₹${Number(n || 0).toFixed(2)}`;
 const todayISO = () => new Date().toISOString().slice(0, 10);
 
 const STATUS_BADGE = {
-  scheduled: 'bg-blue-100 text-blue-800',
+  scheduled: 'bg-accent text-primary',
   checked_in: 'bg-amber-100 text-amber-800',
   in_progress: 'bg-purple-100 text-purple-800',
   completed: 'bg-green-100 text-green-800',

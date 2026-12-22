@@ -461,7 +461,7 @@ export default function BarcodeLabelPrintDialog({
               <Download className="h-4 w-4 mr-1" /> Download PDF
             </Button>
             {!isThermal && (
-              <Button size="sm" className="bg-blue-600 hover:bg-blue-700" onClick={handlePrintPdf} disabled={(!path && !pdfUrl) || loading || savingDefault}>
+              <Button size="sm" className="bg-primary hover:bg-primary/90" onClick={handlePrintPdf} disabled={(!path && !pdfUrl) || loading || savingDefault}>
                 {(loading || savingDefault) ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Printer className="h-4 w-4 mr-1" />}
                 Print PDF
               </Button>
@@ -471,7 +471,7 @@ export default function BarcodeLabelPrintDialog({
                 Print PDF
               </Button>
             )}
-            <Button size="sm" className="bg-blue-600 hover:bg-blue-700" onClick={handlePrint} disabled={(!path && !pdfUrl) || loading || savingDefault}>
+            <Button size="sm" className="bg-primary hover:bg-primary/90" onClick={handlePrint} disabled={(!path && !pdfUrl) || loading || savingDefault}>
               {(loading || savingDefault) ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Printer className="h-4 w-4 mr-1" />}
               Print
             </Button>

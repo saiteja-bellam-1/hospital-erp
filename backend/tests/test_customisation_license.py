@@ -30,7 +30,8 @@ def test_unlicensed_branding_ignores_stored_custom_name(client, db_session, seed
     res = client.get("/api/hospital/branding/public")
     assert res.status_code == 200
     data = res.json()
-    assert data["name"] == "KT HEALTH ERP"
+    from app.brand import display_name
+    assert data["name"] == display_name()
     assert data["logo_url"] is None
     assert data["favicon_url"] is None
     assert data["customisation_licensed"] is False

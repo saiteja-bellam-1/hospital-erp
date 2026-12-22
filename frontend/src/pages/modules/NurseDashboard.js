@@ -183,7 +183,7 @@ const NurseDashboard = () => {
 
   const getStatusBadge = (status) => {
     const colors = {
-      'scheduled': 'bg-blue-100 text-blue-800',
+      'scheduled': 'bg-accent text-primary',
       'confirmed': 'bg-green-100 text-green-800',
       'in_progress': 'bg-yellow-100 text-yellow-800',
       'completed': 'bg-gray-100 text-gray-800',
@@ -267,7 +267,7 @@ const NurseDashboard = () => {
                         <Card
                           key={patient.id}
                           className={`cursor-pointer transition-all hover:shadow-md ${
-                            selectedPatient?.id === patient.id ? 'border-blue-500 bg-blue-50' : ''
+                            selectedPatient?.id === patient.id ? 'border-primary bg-accent' : ''
                           }`}
                           onClick={() => setSelectedPatient(patient)}
                         >
@@ -497,7 +497,7 @@ const NurseDashboard = () => {
                               </td>
                               <td className="py-2 text-sm">{mp.room_number} <span className="text-xs text-gray-500">({mp.room_type})</span></td>
                               <td className="py-2 text-sm"><Badge variant="outline" className="text-xs">{mp.shift}</Badge></td>
-                              <td className="py-2 text-sm">{mp.is_primary ? <Badge className="text-xs bg-blue-100 text-blue-800">Primary</Badge> : '—'}</td>
+                              <td className="py-2 text-sm">{mp.is_primary ? <Badge className="text-xs bg-accent text-primary">Primary</Badge> : '—'}</td>
                               <td className="py-2 text-sm text-gray-600">{mp.assignment_notes || '—'}</td>
                               <td className="py-2">
                                 <div className="flex gap-1">

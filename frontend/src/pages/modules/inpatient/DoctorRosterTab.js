@@ -20,7 +20,7 @@ const toIso = (d) => localDateString(d);
 const SHIFT_LABELS = { morning: 'M', afternoon: 'A', night: 'N' };
 const STATUS_CLASSES = {
   working: 'bg-green-100 text-green-800',
-  on_call: 'bg-blue-100 text-blue-800',
+  on_call: 'bg-accent text-primary',
   leave:   'bg-orange-100 text-orange-800',
   off:     'bg-gray-200 text-gray-700',
 };
@@ -250,7 +250,7 @@ const DoctorRosterTab = ({
                     <React.Fragment key={d.toISOString()}>
                       {['morning', 'afternoon', 'night'].map(shift => {
                         const cell = cells[doctor.id]?.[toIso(d)]?.[shift];
-                        const cellClass = cell ? STATUS_CLASSES[cell.status] : 'hover:bg-blue-50';
+                        const cellClass = cell ? STATUS_CLASSES[cell.status] : 'hover:bg-accent';
                         return (
                           <td
                             key={shift}
@@ -437,7 +437,7 @@ export const OnDutyNowPanel = () => {
                       <li key={d.doctor_id} className="flex items-center justify-between">
                         <span>{d.doctor_name}{d.ward ? ` · ${d.ward}` : ''}</span>
                         {d.status === 'on_call' &&
-                          <Badge className="bg-blue-100 text-blue-700 text-[10px]">on-call</Badge>}
+                          <Badge className="bg-accent text-primary text-[10px]">on-call</Badge>}
                       </li>
                     ))}
                   </ul>
@@ -453,7 +453,7 @@ export const OnDutyNowPanel = () => {
                       <li key={n.nurse_id} className="flex items-center justify-between">
                         <span>{n.nurse_name}{n.ward ? ` · ${n.ward}` : ''}</span>
                         {n.status === 'on_call' &&
-                          <Badge className="bg-blue-100 text-blue-700 text-[10px]">on-call</Badge>}
+                          <Badge className="bg-accent text-primary text-[10px]">on-call</Badge>}
                       </li>
                     ))}
                   </ul>

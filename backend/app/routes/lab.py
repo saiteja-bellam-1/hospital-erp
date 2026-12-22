@@ -566,6 +566,7 @@ def _delete_or_deactivate_lab_test(db: Session, test: LabTest) -> dict:
     }
 
 from app.utils.patient_age import format_patient_age, patient_age_years_float, patient_age_years_int
+from app.brand import display_name
 
 
 def _patient_age(patient):
@@ -4840,7 +4841,7 @@ async def download_import_template(
 
     ws3 = wb.create_sheet("Instructions")
     notes = [
-        ["KT HEALTH ERP — Lab Test Import Template"],
+        [f"{display_name()} — Lab Test Import Template"],
         [""],
         ["Fill the 'Tests' sheet — one row per test."],
         ["  Required columns: test_code, name, category, cost."],

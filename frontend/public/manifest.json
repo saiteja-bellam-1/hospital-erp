@@ -27,7 +27,7 @@
   ],
   "start_url": ".",
   "display": "standalone",
-  "theme_color": "#1e40af",
+  "theme_color": "#245f99",
   "background_color": "#ffffff",
   "description": "Hospital Management System - Appointments, Lab, Billing, EHR"
 }

@@ -74,13 +74,13 @@ const SuperAdminDashboard = () => {
     active: 'bg-green-100 text-green-700',
     expiring_soon: 'bg-yellow-100 text-yellow-700',
     expired: 'bg-red-100 text-red-700',
-    trial: 'bg-blue-100 text-blue-700',
+    trial: 'bg-accent text-primary',
     trial_expired: 'bg-amber-100 text-amber-800',
     no_license: 'bg-gray-100 text-gray-600',
   };
 
   const categoryColors = {
-    auth: 'bg-blue-100 text-blue-700', patient: 'bg-green-100 text-green-700',
+    auth: 'bg-accent text-primary', patient: 'bg-green-100 text-green-700',
     appointment: 'bg-purple-100 text-purple-700', lab: 'bg-cyan-100 text-cyan-700',
     admin: 'bg-red-100 text-red-700', billing: 'bg-orange-100 text-orange-700',
     referral: 'bg-indigo-100 text-indigo-700', prescription: 'bg-pink-100 text-pink-700',
@@ -269,7 +269,7 @@ const SuperAdminDashboard = () => {
                   <span className="text-sm capitalize text-gray-600">{role.replace(/_/g, ' ')}</span>
                   <div className="flex items-center gap-2">
                     <div className="w-24 h-2 bg-gray-100 rounded-full overflow-hidden">
-                      <div className="h-full bg-blue-500 rounded-full" style={{ width: `${(count / Math.max(data.users.active, 1)) * 100}%` }} />
+                      <div className="h-full bg-primary rounded-full" style={{ width: `${(count / Math.max(data.users.active, 1)) * 100}%` }} />
                     </div>
                     <span className="text-sm font-bold text-gray-700 w-6 text-right">{count}</span>
                   </div>
@@ -290,8 +290,8 @@ const SuperAdminDashboard = () => {
               {(data.audit.daily_activity || []).map((d, i) => (
                 <div key={i} className="flex-1 flex flex-col items-center gap-1">
                   <span className="text-[10px] font-bold text-gray-600">{d.count}</span>
-                  <div className="w-full bg-blue-100 rounded-t" style={{ height: `${Math.max((d.count / maxActivity) * 100, 4)}%` }}>
-                    <div className="w-full h-full bg-blue-500 rounded-t opacity-80" />
+                  <div className="w-full bg-accent rounded-t" style={{ height: `${Math.max((d.count / maxActivity) * 100, 4)}%` }}>
+                    <div className="w-full h-full bg-primary rounded-t opacity-80" />
                   </div>
                   <span className="text-[10px] text-gray-400">{d.day}</span>
                 </div>
@@ -346,7 +346,7 @@ const SuperAdminDashboard = () => {
                 {data.recent_logins.map((login, i) => (
                   <div key={i} className="flex items-center justify-between py-1.5 border-b border-gray-50 last:border-0">
                     <div className="flex items-center gap-2">
-                      <div className="w-7 h-7 rounded-full bg-blue-100 flex items-center justify-center text-xs font-bold text-blue-600">
+                      <div className="w-7 h-7 rounded-full bg-accent flex items-center justify-center text-xs font-bold text-primary">
                         {login.user_name?.charAt(0)}
                       </div>
                       <div>

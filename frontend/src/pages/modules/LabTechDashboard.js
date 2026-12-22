@@ -581,7 +581,7 @@ const LabTechDashboard = () => {
 
   const getStatusColor = (status) => {
     switch (status) {
-      case 'ordered': return 'bg-blue-100 text-blue-700';
+      case 'ordered': return 'bg-accent text-primary';
       case 'collected': return 'bg-yellow-100 text-yellow-700';
       case 'processing': return 'bg-purple-100 text-purple-700';
       case 'completed': return 'bg-green-100 text-green-700';
@@ -1151,16 +1151,16 @@ const LabTechDashboard = () => {
   const renderCompletedTab = () => (
     <div className="space-y-4">
       {selectedReportIds.size > 0 && (
-        <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 shadow-sm">
-          <p className="text-sm text-blue-900">
+        <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-accent px-4 py-3 shadow-sm">
+          <p className="text-sm text-primary">
             <strong>{selectedReportIds.size}</strong> report{selectedReportIds.size === 1 ? '' : 's'} selected
-            <span className="text-blue-700"> — same patient only; packed onto shared pages to save paper</span>
+            <span className="text-primary"> — same patient only; packed onto shared pages to save paper</span>
           </p>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" onClick={() => setSelectedReportIds(new Set())}>
               Clear
             </Button>
-            <Button size="sm" className="bg-blue-600 hover:bg-blue-700" onClick={printSelectedReports}>
+            <Button size="sm" className="bg-primary hover:bg-primary/90" onClick={printSelectedReports}>
               <Printer className="h-3.5 w-3.5 mr-1" />
               Print selected ({selectedReportIds.size})
             </Button>
@@ -1308,7 +1308,7 @@ const LabTechDashboard = () => {
                       <div className="flex items-center gap-1">
                         <div className="flex border rounded-md overflow-hidden h-8">
                           <button type="button"
-                            className={`px-1.5 text-xs font-bold border-r ${value.toString().startsWith('<') ? 'bg-blue-100 text-blue-700' : 'bg-gray-50 text-gray-400 hover:bg-gray-100'}`}
+                            className={`px-1.5 text-xs font-bold border-r ${value.toString().startsWith('<') ? 'bg-accent text-primary' : 'bg-gray-50 text-gray-400 hover:bg-gray-100'}`}
                             onClick={() => { const c = value.toString().replace(/^[<>]/, ''); setEntryValues({ ...entryValues, [param.id]: value.toString().startsWith('<') ? c : `<${c}` }); }}
                           >&lt;</button>
                           <input type="text" inputMode="decimal"
@@ -1317,7 +1317,7 @@ const LabTechDashboard = () => {
                             className={`w-[100px] h-full px-2 text-sm outline-none ${abnormal ? 'text-red-600 font-bold' : ''}`}
                             placeholder="Value" />
                           <button type="button"
-                            className={`px-1.5 text-xs font-bold border-l ${value.toString().startsWith('>') ? 'bg-blue-100 text-blue-700' : 'bg-gray-50 text-gray-400 hover:bg-gray-100'}`}
+                            className={`px-1.5 text-xs font-bold border-l ${value.toString().startsWith('>') ? 'bg-accent text-primary' : 'bg-gray-50 text-gray-400 hover:bg-gray-100'}`}
                             onClick={() => { const c = value.toString().replace(/^[<>]/, ''); setEntryValues({ ...entryValues, [param.id]: value.toString().startsWith('>') ? c : `>${c}` }); }}
                           >&gt;</button>
                         </div>

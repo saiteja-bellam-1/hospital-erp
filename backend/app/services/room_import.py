@@ -13,6 +13,7 @@ import openpyxl
 from sqlalchemy.orm import Session
 
 from app.models.inpatient import Bed, RoomManagement
+from app.brand import display_name
 from app.services.onboarding_import import (
     AMENITY_OPTIONS,
     ROOM_TYPES,
@@ -302,7 +303,7 @@ def build_rooms_template() -> bytes:
 
         notes = wb.create_sheet("Instructions")
         for line in [
-            "KT HEALTH ERP — Room Import Template",
+            f"{display_name()} — Room Import Template",
             "",
             "Fill the Rooms sheet — one row per room.",
             "  Required: room_number, room_type, room_charge_per_day.",

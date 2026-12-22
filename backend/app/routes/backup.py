@@ -9,6 +9,7 @@ import os
 import tempfile
 from app.models.user import User
 from app.utils.dependencies import get_current_user
+from app.brand import db_filename, db_backup_prefix
 
 router = APIRouter()
 
@@ -557,10 +558,10 @@ def list_restore_points(current_user: User = Depends(get_current_user)):
     restore_points = []
 
     for location in backup_locations:
-        # Manual backups: kthealth_erp_backup_{timestamp}/kthealth_erp.db
+        # Manual backups: {db_backup_prefix()}_backup_{timestamp}/{db_filename()}
         for entry in sorted(os.listdir(location), reverse=True) if os.path.isdir(location) else []:
-            if entry.startswith("kthealth_erp_backup_"):
-                db_file = os.path.join(location, entry, "kthealth_erp.db")
+            if entry.startswith(f"{db_backup_prefix()}_backup_"):
+                db_file = os.path.join(location, entry, db_filename())
                 if os.path.isfile(db_file) and os.path.abspath(db_file) != current_db:
                     has_uploads = os.path.isdir(os.path.join(location, entry, "uploads"))
                     stat = os.stat(db_file)
@@ -574,7 +575,7 @@ def list_restore_points(current_user: User = Depends(get_current_user)):
                         "has_uploads": has_uploads,
                     })
 
-        # Snapshots: kthealth_erp_snapshots/snapshot_{timestamp}.db
+        # Snapshots: {db_backup_prefix()}_snapshots/snapshot_{timestamp}.db
         snap_dir = os.path.join(location, SNAPSHOT_FOLDER)
         if os.path.isdir(snap_dir):
             for fname in sorted(os.listdir(snap_dir), reverse=True):
@@ -592,16 +593,16 @@ def list_restore_points(current_user: User = Depends(get_current_user)):
                             "has_uploads": False,
                         })
 
-        # Mirror: kthealth_erp_mirror/kthealth_erp.db
-        mirror_db = os.path.join(location, "kthealth_erp_mirror", "kthealth_erp.db")
+        # Mirror: {db_backup_prefix()}_mirror/{db_filename()}
+        mirror_db = os.path.join(location, f"{db_backup_prefix()}_mirror", db_filename())
         if os.path.isfile(mirror_db) and os.path.abspath(mirror_db) != current_db:
-            has_uploads = os.path.isdir(os.path.join(location, "kthealth_erp_mirror", "uploads"))
+            has_uploads = os.path.isdir(os.path.join(location, f"{db_backup_prefix()}_mirror", "uploads"))
             stat = os.stat(mirror_db)
             restore_points.append({
                 "type": "mirror",
                 "path": mirror_db,
-                "folder": os.path.join(location, "kthealth_erp_mirror"),
-                "filename": "kthealth_erp.db (mirror)",
+                "folder": os.path.join(location, f"{db_backup_prefix()}_mirror"),
+                "filename": f"{db_filename()} (mirror)",
                 "size_mb": round(stat.st_size / (1024 * 1024), 2),
                 "created": dt.datetime.fromtimestamp(stat.st_mtime).isoformat(),
                 "has_uploads": has_uploads,
@@ -754,7 +755,7 @@ def _run_restore_from_path(backup_path: str, backup_type: str, current_user: Use
     pre_restore_path: Optional[str] = None
     pre_restore_saved = False
     if backup_locations and os.path.isfile(current_db):
-        pre_restore_dir = os.path.join(backup_locations[0], "kthealth_erp_pre_restore")
+        pre_restore_dir = os.path.join(backup_locations[0], f"{db_backup_prefix()}_pre_restore")
         try:
             os.makedirs(pre_restore_dir, exist_ok=True)
             pre_restore_path = os.path.join(pre_restore_dir, pre_restore_name)
@@ -1309,7 +1310,7 @@ def run_test_restore(current_user: User = Depends(get_current_user)):
 
     candidates: list = []
     for location in backup_locations:
-        mirror_db = os.path.join(location, "kthealth_erp_mirror", "kthealth_erp.db")
+        mirror_db = os.path.join(location, f"{db_backup_prefix()}_mirror", db_filename())
         if os.path.isfile(mirror_db):
             candidates.append(("mirror", mirror_db))
         snap_root = os.path.join(location, SNAPSHOT_FOLDER)
@@ -1321,7 +1322,7 @@ def run_test_restore(current_user: User = Depends(get_current_user)):
             for entry in entries:
                 entry_path = os.path.join(snap_root, entry)
                 if os.path.isdir(entry_path):
-                    snap_db = os.path.join(entry_path, "kthealth_erp.db")
+                    snap_db = os.path.join(entry_path, db_filename())
                     if os.path.isfile(snap_db):
                         candidates.append(("snapshot", snap_db))
                         break

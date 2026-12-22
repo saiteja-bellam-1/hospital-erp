@@ -4,8 +4,18 @@ PyInstaller spec file for KT HEALTH ERP.
 Build with: pyinstaller hospital_erp.spec --clean
 """
 
+import json
 import os
 from PyInstaller.utils.hooks import collect_all
+
+def _brand():
+    for path in ('brand.json', os.path.join('..', 'brands', 'kt', 'brand.json')):
+        if os.path.isfile(path):
+            with open(path, encoding='utf-8') as handle:
+                return json.load(handle)
+    return {'exe_name': 'KTHEALTHERP'}
+
+BRAND = _brand()
 
 block_cipher = None
 
@@ -34,6 +44,8 @@ a = Analysis(
         # Bundle the app icon
         ('assets/icon.ico', 'assets'),
         ('assets/icon.png', 'assets'),
+        ('brand.json', '.'),
+    ] + ([('brand_public_key.pem', '.')] if os.path.isfile('brand_public_key.pem') else []) + [
     ] + reportlab_datas,
     hiddenimports=[
         # Uvicorn internals
@@ -153,7 +165,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='KTHEALTHERP',
+    name=BRAND.get('exe_name', 'KTHEALTHERP'),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

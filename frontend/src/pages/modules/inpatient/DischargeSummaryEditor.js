@@ -103,7 +103,7 @@ const SummaryStepper = ({ step, onStepClick, locked }) => (
             onClick={() => clickable && onStepClick(s.id)}
             className={
               'flex items-center gap-1.5 rounded-full px-2 py-1 transition ' +
-              (active ? 'bg-blue-600 text-white' :
+              (active ? 'bg-primary text-white' :
                 done ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-600') +
               (clickable && !active ? ' hover:ring-1 hover:ring-blue-300 cursor-pointer' : '')
             }
@@ -679,7 +679,7 @@ const DischargeSummaryEditor = ({
             </div>
           )}
           {form.discharge_type === 'transfer' && (
-            <div className="text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded p-3 space-y-1">
+            <div className="text-xs text-primary bg-accent border border-primary/30 rounded p-3 space-y-1">
               <p className="font-semibold">Transfer</p>
               <p>
                 The printed summary is titled Transfer Summary. On Advice &amp; Review you must record the receiving hospital and the reason for transfer. The clinical advice goes with the patient to that hospital.
@@ -826,9 +826,9 @@ const DischargeSummaryEditor = ({
           </div>
         )}
         {form.discharge_type === 'transfer' && (
-          <div className="border-2 border-blue-300 rounded p-3 bg-blue-50 space-y-3 text-sm">
-            <p className="font-semibold text-blue-900">Transfer to another hospital</p>
-            <p className="text-xs text-blue-900">
+          <div className="border-2 border-primary/40 rounded p-3 bg-accent space-y-3 text-sm">
+            <p className="font-semibold text-primary">Transfer to another hospital</p>
+            <p className="text-xs text-primary">
               These fields print only on a transfer summary.
             </p>
             <div>

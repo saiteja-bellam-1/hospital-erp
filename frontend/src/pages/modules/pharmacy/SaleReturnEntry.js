@@ -853,13 +853,13 @@ export default function SaleReturnEntry() {
                           <td className="py-2 pr-2">
                             <div className="font-medium leading-tight">{ln.medicine?.name}</div>
                             <div className="text-xs text-gray-500">{ln.medicine?.medicine_code}</div>
-                            <div className="text-[10px] text-blue-700">{ratesHint}</div>
+                            <div className="text-[10px] text-primary">{ratesHint}</div>
                           </td>
                           <td className="py-2 pr-2">
                             <button
                               type="button"
                               disabled={!editable}
-                              className="text-left text-xs hover:text-blue-700 disabled:opacity-70"
+                              className="text-left text-xs hover:text-primary disabled:opacity-70"
                               onClick={() => openBatchPick(i)}
                             >
                               {batchSummary?.title || ln.batch_number || 'Pick batch'}

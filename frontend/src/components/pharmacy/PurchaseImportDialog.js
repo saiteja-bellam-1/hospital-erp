@@ -23,7 +23,7 @@ const PREVIEW_LIMIT = 100;
 
 const STATUS_STYLES = {
   new: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  update: 'bg-blue-50 text-blue-700 border-blue-200',
+  update: 'bg-accent text-primary border-primary/30',
   skip: 'bg-slate-100 text-slate-500 border-slate-200',
   error: 'bg-red-50 text-red-700 border-red-200',
 };

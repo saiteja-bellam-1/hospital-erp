@@ -31,6 +31,12 @@ build/
 **/private_key.pem
 !backend/tools/private_key.pem
 license-tools/license_log.json
+brands/*/private_key.pem
+backend/brand_public_key.pem
+license-manager/backend/brand_public_key.pem
+license-manager/backend/brand_private_key.pem
+partner-export/
+dist-brand/
 
 # Local runtime / machine config
 backend/config.json

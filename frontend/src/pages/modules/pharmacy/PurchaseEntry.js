@@ -1191,7 +1191,7 @@ export default function PurchaseEntry() {
                                 type="button"
                                 size="sm"
                                 variant="outline"
-                                className="h-7 px-1.5 text-blue-700 border-blue-200"
+                                className="h-7 px-1.5 text-primary border-primary/30"
                                 onClick={() => openBatchDialog(i)}
                               >
                                 <Plus className="h-3.5 w-3.5 mr-1" /> Batch
@@ -1470,8 +1470,8 @@ export default function PurchaseEntry() {
                 ) : null}
 
                 {selectedMed && (
-                  <div className="mt-auto rounded-md border border-blue-100 bg-blue-50/60 px-4 py-3">
-                    <div className="font-medium text-blue-900 text-base mb-3">Catalog</div>
+                  <div className="mt-auto rounded-md border border-primary/20 bg-accent px-4 py-3">
+                    <div className="font-medium text-primary text-base mb-3">Catalog</div>
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-4 gap-y-3 text-sm">
                       {[
                         { label: 'Name', value: selectedMed.name || '—' },
@@ -1487,7 +1487,7 @@ export default function PurchaseEntry() {
                         { label: 'Rate B', value: `₹${Number(selectedMed.rate_b || 0).toFixed(2)}` },
                       ].map((row) => (
                         <div key={row.label} className="min-w-0">
-                          <div className="text-xs text-blue-700/80 mb-0.5">{row.label}</div>
+                          <div className="text-xs text-primary/80 mb-0.5">{row.label}</div>
                           <div className="text-blue-950 font-medium truncate" title={String(row.value)}>{row.value}</div>
                         </div>
                       ))}

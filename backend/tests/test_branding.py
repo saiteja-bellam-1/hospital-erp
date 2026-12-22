@@ -16,7 +16,8 @@ class TestBrandingApi:
         res = client.get("/api/hospital/branding/public")
         assert res.status_code == 200
         data = res.json()
-        assert data["name"] == "KT HEALTH ERP"
+        from app.brand import display_name
+        assert data["name"] == display_name()
         assert data["logo_url"] is None
         assert data["favicon_url"] is None
         assert data["customisation_licensed"] is False
@@ -24,7 +25,8 @@ class TestBrandingApi:
     def test_branding_get_authenticated(self, client, auth_headers, seed_data):
         res = client.get("/api/hospital/branding", headers=auth_headers)
         assert res.status_code == 200
-        assert res.json()["name"] == "KT HEALTH ERP"
+        from app.brand import display_name
+        assert res.json()["name"] == display_name()
         assert res.json()["customisation_licensed"] is False
 
     def test_branding_put_requires_license(self, client, auth_headers, seed_data):
