@@ -91,6 +91,7 @@ a = Analysis(
         'app.utils.config',
         'app.routes.backup',
         'app.services.db_seed',
+        'app.services.db_repair',
         'app.services.system_modules',
         'app.models.physiotherapy',
         'app.routes.physiotherapy',

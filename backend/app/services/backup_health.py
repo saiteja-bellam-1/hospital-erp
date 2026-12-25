@@ -119,6 +119,12 @@ def compute_backup_health() -> dict:
         denom = len(locations) + (1 if gdrive.get("enabled") else 0)
         message = f"{n}/{denom} location(s) backing up successfully."
 
+    from app.services.db_repair import get_notice
+    notice = get_notice()
+    if notice:
+        # Outranks backup state: admins must see that data may be missing.
+        status, message = notice["status"], notice["message"]
+
     return {
         "status": status,
         "message": message,

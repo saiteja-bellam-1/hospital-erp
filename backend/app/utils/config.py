@@ -40,6 +40,50 @@ def copy_sqlite_db(src_path: str, dest_path: str) -> None:
         source_conn.close()
 
 
+def _remove_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def replace_db_copy_verified(src_path: str, dest_path: str) -> dict:
+    """Refresh an existing DB copy without ever risking the last good one.
+
+    The backup API copies damaged pages as-is, so writing straight over
+    dest_path would destroy a good copy as soon as the live DB is corrupt.
+    Write beside it, verify, and swap in only a copy that passed. Raises
+    (leaving dest_path untouched) otherwise.
+    """
+    from app.utils.backup_verify import SIDECAR_SUFFIX, verify_backup_artifact
+
+    partial = dest_path + ".partial"
+    leftovers = [partial + s for s in ("", "-journal", "-wal", "-shm", SIDECAR_SUFFIX)]
+    for path in leftovers:
+        _remove_if_exists(path)
+    try:
+        copy_sqlite_db(src_path, partial)
+        verify = verify_backup_artifact(partial, full_check=False, source_db_path=src_path)
+        if not verify["ok"]:
+            from app.services.db_repair import flag_for_check
+            flag_for_check()
+            raise RuntimeError(f"Mirror verification failed: {verify.get('error') or verify.get('integrity')}")
+        # A journal left by an interrupted copy would be replayed into the new
+        # file on next open and corrupt it.
+        for suffix in ("-journal", "-wal", "-shm"):
+            _remove_if_exists(dest_path + suffix)
+        os.replace(partial, dest_path)
+        if os.path.isfile(partial + SIDECAR_SUFFIX):
+            os.replace(partial + SIDECAR_SUFFIX, dest_path + SIDECAR_SUFFIX)
+        return verify
+    finally:
+        for path in leftovers:
+            try:
+                _remove_if_exists(path)
+            except OSError:
+                pass
+
+
 def _copy_if_changed(src, dst, *, follow_symlinks=True):
     """copy_function for shutil.copytree: skip files whose size and mtime
     already match the destination (copy2 preserves mtime), so re-syncing an
@@ -249,7 +293,6 @@ def run_mirror_sync():
         return
 
     mirror_db_name = "kthealth_erp.db"
-    from app.utils.backup_verify import verify_backup_artifact
     from app.services.backup_audit import record_location_transition
 
     db_sig = _db_change_signature(db_path)
@@ -282,17 +325,14 @@ def run_mirror_sync():
                 loc_status["last_success"] = now
                 continue
 
-            copy_sqlite_db(db_path, dest_db)
-
+            # Uploads first: they must keep syncing even if the DB copy fails.
             if os.path.isdir(uploads_dir):
                 dest_uploads = os.path.join(mirror_dir, "uploads")
                 sync_tree(uploads_dir, dest_uploads)
 
             # Mirror runs every 60s — quick_check (header+structure) instead
             # of full table scan keeps the per-tick cost bounded.
-            verify = verify_backup_artifact(dest_db, full_check=False, source_db_path=db_path)
-            if not verify["ok"]:
-                raise RuntimeError(f"Mirror verification failed: {verify.get('error') or verify.get('integrity')}")
+            verify = replace_db_copy_verified(db_path, dest_db)
 
             now = datetime.datetime.now().isoformat()
             _last_mirror_sync = now
@@ -446,6 +486,8 @@ def run_snapshot():
                 # Snapshot is broken — wipe it so it can't be picked as a
                 # restore point and the next tick has a clean slate.
                 shutil.rmtree(snap_dir, ignore_errors=True)
+                from app.services.db_repair import flag_for_check
+                flag_for_check()
                 raise RuntimeError(f"Snapshot verification failed: {verify.get('error') or verify.get('integrity')}")
 
             _cleanup_snapshots(snap_root, retention_days)

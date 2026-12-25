@@ -772,8 +772,23 @@ def _run_restore_from_path(backup_path: str, backup_type: str, current_user: Use
             pre_restore_saved = True
             _cleanup_old_pre_restore(pre_restore_dir, keep=5)
         except Exception as e:
-            disable_maintenance_mode()
-            raise HTTPException(status_code=500, detail=f"Failed to create pre-restore backup: {e}")
+            # A corrupt live DB can never produce a verified safety copy, and
+            # it is exactly when a restore is needed: keep the raw files and
+            # carry on. Any other failure still stops the restore.
+            try:
+                from app.services.db_repair import find_damage, preserve_damaged_copy
+                live_is_damaged = find_damage(current_db) is not None
+                if live_is_damaged:
+                    preserve_damaged_copy(current_db)
+            except Exception:
+                live_is_damaged = False
+            if not live_is_damaged:
+                disable_maintenance_mode()
+                if mirror_was_running:
+                    start_mirror_backup(interval_seconds=60)
+                if snapshot_was_running:
+                    start_snapshot_backup(interval_minutes=load_config().get("snapshot_interval_minutes", 30))
+                raise HTTPException(status_code=500, detail=f"Failed to create pre-restore backup: {e}")
 
     # --- Swap ---
     try:

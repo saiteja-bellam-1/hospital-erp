@@ -233,7 +233,27 @@ async def startup_event():
 
     # Schema bootstrap is unconditional. setup_complete only gates operational
     # seeds/backup threads — never column migrations.
-    _run_schema_bootstrap()
+    from app.services.db_repair import is_corruption_error, repair_database, repair_if_flagged
+    repair_if_flagged()
+    corrupt = False
+    try:
+        _run_schema_bootstrap()
+    except Exception as e:
+        if not is_corruption_error(e):
+            raise
+        corrupt = True
+    if corrupt:
+        # Outside the except block, so the traceback no longer holds a
+        # connection to the file that is about to be replaced.
+        try:
+            repair_database()
+        except Exception as e:
+            raise RuntimeError(
+                f"DATABASE FILE IS CORRUPT and could not be repaired automatically: {e}. "
+                "Restarting or reinstalling will not fix it. Keep the data folder as it is "
+                "(including the -wal file) and contact support."
+            ) from e
+        _run_schema_bootstrap()
 
     # Module catalog heal is also unconditional. Software Update upgrades
     # replace the .exe without writing install_seed.json; if we only seeded

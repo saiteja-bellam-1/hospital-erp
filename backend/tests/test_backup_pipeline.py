@@ -53,6 +53,9 @@ def stub_install(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(cfg, "get_configured_db_path", lambda: str(db_path))
     monkeypatch.setattr(paths, "get_uploads_dir", lambda: str(uploads_dir))
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(paths, "get_state_dir", lambda: str(state_dir))
     # Reset module-level mirror tracking so each test starts clean.
     monkeypatch.setattr(cfg, "_per_location_mirror_status", {})
 
@@ -231,3 +234,49 @@ def test_validate_backup_db_file_allows_machine_mismatch_when_acknowledged(tmp_p
         str(db), "/nonexistent/current.db",
         allow_same_path=True, allow_machine_mismatch=True,
     )
+
+
+def _corrupt(path):
+    """Fill the table, then overwrite pages in the middle of the file."""
+    conn = sqlite3.connect(path)
+    conn.executemany("INSERT INTO users (name) VALUES (?)", [("x" * 500,)] * 2000)
+    conn.commit()
+    conn.close()
+    with open(path, "r+b") as f:
+        f.seek(4096 * 20)
+        f.write(b"\xff" * 4096 * 5)
+
+
+def test_corrupt_live_db_does_not_overwrite_good_mirror(stub_install):
+    from app.utils import config as cfg
+    from app.utils.backup_verify import read_sidecar
+
+    cfg.run_mirror_sync()
+    mirror_dir = os.path.join(stub_install["backup_loc"], "kthealth_erp_mirror")
+    mirror_db = os.path.join(mirror_dir, "kthealth_erp.db")
+
+    _corrupt(stub_install["db_path"])
+    cfg.run_mirror_sync()
+
+    assert cfg._per_location_mirror_status[stub_install["backup_loc"]]["last_error"]
+    conn = sqlite3.connect(mirror_db)
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert conn.execute("SELECT name FROM users").fetchall() == [("alice",)]
+    conn.close()
+    assert read_sidecar(mirror_db)["ok"] is True
+    assert not [n for n in os.listdir(mirror_dir) if ".partial" in n]
+
+
+def test_mirror_picks_up_new_rows(stub_install):
+    from app.utils import config as cfg
+
+    cfg.run_mirror_sync()
+    conn = sqlite3.connect(stub_install["db_path"])
+    conn.execute("INSERT INTO users (name) VALUES ('bob')")
+    conn.commit()
+    conn.close()
+    cfg.run_mirror_sync()
+
+    conn = sqlite3.connect(os.path.join(stub_install["backup_loc"], "kthealth_erp_mirror", "kthealth_erp.db"))
+    assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 2
+    conn.close()
