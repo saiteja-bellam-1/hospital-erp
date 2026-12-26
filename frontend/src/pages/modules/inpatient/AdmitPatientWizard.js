@@ -28,7 +28,33 @@ import {
   CheckCircle2, AlertTriangle, FileText, X, Printer, Download
 } from 'lucide-react';
 
+// Unsaved new admission, restored by "Admit Patient". Once the admission exists
+// on the server it belongs to the Drafts tab: its unsaved entries are kept per
+// admission for this browser tab and only restored when that draft is resumed.
 const DRAFT_KEY = 'kt_admit_wizard_draft_v3';
+const resumeKey = (admissionId) => `kt_admit_wizard_resume_${admissionId}`;
+
+const persistDraft = (draft) => {
+  try {
+    if (draft.admission_id) {
+      sessionStorage.setItem(resumeKey(draft.admission_id), JSON.stringify(draft));
+    } else if (draft.patient_id) {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+    }
+  } catch { /* storage unavailable: the draft is just not remembered */ }
+};
+
+const readResumeEntries = (admissionId) => {
+  try { return JSON.parse(sessionStorage.getItem(resumeKey(admissionId))) || null; } catch { return null; }
+};
+
+const clearResumeEntries = (admissionId) => {
+  try { sessionStorage.removeItem(resumeKey(admissionId)); } catch { /* ignore */ }
+};
+
+const clearNewDraft = () => {
+  try { localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
+};
 
 const localDateTimeValue = (d = new Date()) => {
   const pad = (n) => String(n).padStart(2, '0');
@@ -292,6 +318,7 @@ const AdmitPatientWizard = ({
         const res = await axios.get(`/api/inpatient/admissions/${admissionId}`);
         const adm = res.data;
         if (adm.status !== 'draft') {
+          clearResumeEntries(admissionId);
           toast({
             variant: 'destructive',
             title: 'Not a draft',
@@ -306,6 +333,14 @@ const AdmitPatientWizard = ({
           ...admissionToDraft(adm),
           deposit_received_at: localDateTimeValue(),
         });
+        // Case sheet / declaration entries typed before the wizard was closed.
+        const entries = merged.activated ? readResumeEntries(admissionId) : null;
+        if (entries) {
+          [
+            ...Object.keys(EMPTY_CASE_SHEET), 'case_sheet_handoff', 'face_sheet_signed',
+            'case_sheet_signed', 'case_sheet_printed', 'deposit_id',
+          ].forEach((key) => { if (entries[key]) merged[key] = entries[key]; });
+        }
         setDraft(merged);
         setSelectedPatient({
           id: adm.patient_id,
@@ -314,7 +349,7 @@ const AdmitPatientWizard = ({
           patient_id: adm.patient_id,
           primary_phone: '',
         });
-        if (merged.activated) setStep(4); // Case Sheet (clinical)
+        if (merged.activated) setStep(merged.case_sheet_handoff ? 5 : 4); // Declarations / Case Sheet
         else if (merged.admitting_doctor_id) setStep(3);
         else if (merged.room_id) setStep(2);
         else setStep(1);
@@ -344,14 +379,16 @@ const AdmitPatientWizard = ({
       const raw = localStorage.getItem(DRAFT_KEY);
       if (raw) {
         const saved = JSON.parse(raw);
-        const merged = freshDraft(saved);
-        setDraft(merged);
-        setSelectedPatient(patientFromDraftLabel(saved));
-        if (merged.activated || merged.admission_id) {
-          setStep(merged.activated ? 4 : 3);
+        if (saved.admission_id) {
+          // Left by an older version: already on the server (Drafts tab, or admitted).
+          clearNewDraft();
+          setDraft(freshDraft());
+          setSelectedPatient(null);
         } else {
-          setStep(1);
+          setDraft(freshDraft(saved));
+          setSelectedPatient(patientFromDraftLabel(saved));
         }
+        setStep(1);
       } else {
         setDraft(freshDraft());
         setSelectedPatient(null);
@@ -364,11 +401,20 @@ const AdmitPatientWizard = ({
     }
   }, [open, resumeAdmissionId, initialPatient, toast]);
 
-  // persist draft as user edits
+  // Forget the previous patient on close, so it cannot show up in (or be saved
+  // back by) the next opening.
   useEffect(() => {
-    if (!open) return;
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch {}
-  }, [draft, open]);
+    if (open) return;
+    setDraft(freshDraft());
+    setSelectedPatient(null);
+    setStep(1);
+  }, [open]);
+
+  // persist draft as user edits (step 6: already admitted, nothing to resume)
+  useEffect(() => {
+    if (!open || step === 6) return;
+    persistDraft(draft);
+  }, [draft, open, step]);
 
   // load rooms + schemes + consent templates once when dialog opens
   useEffect(() => {
@@ -572,7 +618,22 @@ const AdmitPatientWizard = ({
   };
 
   const closeAndClear = () => {
-    try { localStorage.removeItem(DRAFT_KEY); } catch {}
+    if (draft.admission_id) clearResumeEntries(draft.admission_id);
+    else clearNewDraft();
+    if (draft.admission_id && step !== 6) onDraftSaved?.();
+    onClose?.();
+  };
+
+  // X / Escape / click outside: keep the work, and say where to find it.
+  const dismiss = () => {
+    if (saving) return;
+    if (draft.admission_id && step !== 6) {
+      toast({
+        title: 'Admission not completed',
+        description: `${draft.admission_number || 'This admission'} is in the Drafts tab — resume it from there.`,
+      });
+      onDraftSaved?.();
+    }
     onClose?.();
   };
 
@@ -583,7 +644,7 @@ const AdmitPatientWizard = ({
       return;
     }
     if (!draft.admitting_doctor_id) {
-      try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch {}
+      persistDraft(draft);
       toast({
         title: 'Draft saved locally',
         description: 'Complete Doctors & Payer to save to the server drafts list.',
@@ -618,7 +679,7 @@ const AdmitPatientWizard = ({
           admission_number: adm.admission_number || '',
         });
       }
-      try { localStorage.removeItem(DRAFT_KEY); } catch {}
+      clearNewDraft();
       toast({
         title: 'Draft saved',
         description: `${adm.admission_number} — resume from the Drafts tab.`,
@@ -656,6 +717,7 @@ const AdmitPatientWizard = ({
         });
         admissionId = admRes.data.id;
         admissionNumber = admRes.data.admission_number || '';
+        clearNewDraft();
         update({
           admission_id: String(admissionId),
           admission_number: admissionNumber,
@@ -689,7 +751,7 @@ const AdmitPatientWizard = ({
       });
       toast({
         title: 'Bed assigned',
-        description: `${admissionNumber} — fill the case sheet now, or hand off so a doctor / nurse can complete it from Drafts.`,
+        description: `${admissionNumber} — fill the case sheet now, or hand off so a doctor / nurse can fill it after admission.`,
       });
       setStep(4);
     } catch (err) {
@@ -700,6 +762,7 @@ const AdmitPatientWizard = ({
       } else if (detail?.code === 'draft_exists') {
         msg = detail.message || 'A draft already exists for this patient. Resume or cancel it from the Drafts tab.';
         if (detail.admission_id) {
+          clearNewDraft();
           update({
             admission_id: String(detail.admission_id),
             admission_number: detail.admission_number || draft.admission_number,
@@ -851,7 +914,7 @@ const AdmitPatientWizard = ({
         case_sheet_handoff: handoff,
       });
 
-      try { localStorage.removeItem(DRAFT_KEY); } catch {}
+      clearResumeEntries(admissionId);
       update({
         face_consent_id: faceConsent?.id ? String(faceConsent.id) : '',
         case_consent_id: caseConsent?.id ? String(caseConsent.id) : '',
@@ -880,7 +943,7 @@ const AdmitPatientWizard = ({
   };
 
   return (
-    <Dialog open={open} onOpenChange={v => !v && onClose?.()}>
+    <Dialog open={open} onOpenChange={v => !v && dismiss()}>
       <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center justify-between">
