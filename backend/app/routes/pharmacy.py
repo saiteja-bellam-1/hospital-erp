@@ -54,6 +54,7 @@ _LABEL_HTML_HEADERS = {
 from app.models.user import User
 from datetime import date, datetime, timedelta
 
+from app.services import pharmacy_margin as _margin
 from app.services import service_payments as _svc_pay
 from app.services.service_payments import ServicePaymentIn
 from app.models.pharmacy import (
@@ -73,14 +74,15 @@ from app.models.pharmacy import (
     PharmacySale,
     PharmacySaleItem,
     PharmacySaleReturn,
-    PharmacySaleReturnItem,
     PharmacyStore,
     PharmacyTransferItem,
     Prescription,
     PrescriptionItem,
 )
 from app.utils.auth import Modules
-from app.utils.dependencies import get_current_user, require_feature_permission, require_feature_permission_any
+from app.utils.dependencies import (
+    get_current_user, require_feature_permission, require_feature_permission_any, user_has_feature_permission,
+)
 from app.services.audit_service import log_action
 from app.services.pharmacy_store_service import (
     resolve_store_id,
@@ -93,6 +95,10 @@ from app.services.pharmacy_stock import (
     net_sold_qty_for_batch,
     credit_batch_stock,
     sale_has_sale_ledger_rows,
+)
+from app.utils.supplier_account_groups import (
+    DEFAULT_ACCOUNT_GROUP, MAX_ACCOUNT_GROUP_LENGTH, STANDARD_ACCOUNT_GROUPS,
+    account_group_key, normalize_account_group,
 )
 from app.utils.purchase_gst import (
     GST_NONE, normalized_line_pcts, purchase_line_gst, purchase_treatment, supplier_gst_treatment,
@@ -126,6 +132,9 @@ router.include_router(_import_router)
 
 from app.routes.pharmacy_returns import router as _returns_router  # noqa: E402
 router.include_router(_returns_router)
+
+from app.routes.pharmacy_h1_register import router as _h1_register_router  # noqa: E402
+router.include_router(_h1_register_router)
 
 from app.routes.pharmacy_rate_adjust import (  # noqa: E402
     router as _rate_adjust_router,
@@ -566,7 +575,7 @@ class SupplierIn(BaseModel):
 
     # Accounting
     station: Optional[str] = None
-    account_group: str = "Sundry Creditors"
+    account_group: str = Field(DEFAULT_ACCOUNT_GROUP, max_length=MAX_ACCOUNT_GROUP_LENGTH)
     balancing_method: str = "bill_by_bill"
     opening_balance: float = 0.0
     opening_balance_dr_cr: str = Field("Dr", pattern="^(Dr|Cr)$")
@@ -622,10 +631,22 @@ class SupplierIn(BaseModel):
     is_hidden: bool = False
     is_active: bool = True
 
+    @field_validator("account_group", mode="before")
+    @classmethod
+    def _normalize_account_group(cls, v):
+        return normalize_account_group(v) if v is None or isinstance(v, str) else v
+
 
 class SupplierOut(SupplierIn):
     id: int
+    account_group: str = DEFAULT_ACCOUNT_GROUP  # no length limit when reading old rows
     class Config: from_attributes = True
+
+
+class SupplierAccountGroupOut(BaseModel):
+    name: str
+    is_standard: bool
+    supplier_count: int
 
 
 class SaltIn(BaseModel):
@@ -736,6 +757,33 @@ _register_master_crud(
     perm_key="manage_suppliers", label="pharmacy_supplier",
     order_col=PharmacySupplier.name,
 )
+
+
+@router.get("/suppliers/account-groups", response_model=List[SupplierAccountGroupOut])
+def list_supplier_account_groups(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_catalog")),
+):
+    """Standard account groups plus any custom ones in use, with active supplier counts."""
+    groups = {
+        account_group_key(name): {"name": name, "is_standard": True, "supplier_count": 0}
+        for name in STANDARD_ACCOUNT_GROUPS
+    }
+    rows = db.query(PharmacySupplier.account_group, PharmacySupplier.is_active).filter(
+        PharmacySupplier.hospital_id == current_user.hospital_id,
+    ).order_by(PharmacySupplier.id).all()
+    for raw, is_active in rows:
+        entry = groups.setdefault(account_group_key(raw), {
+            "name": normalize_account_group(raw), "is_standard": False, "supplier_count": 0,
+        })
+        if is_active:
+            entry["supplier_count"] += 1
+    # Standard groups keep their fixed order; custom ones follow alphabetically.
+    standard = [g for g in groups.values() if g["is_standard"]]
+    custom = sorted((g for g in groups.values() if not g["is_standard"]), key=lambda g: g["name"].casefold())
+    return standard + custom
+
+
 _register_master_crud(
     path="/salts", model=PharmacySalt,
     schema_in=SaltIn, schema_out=SaltOut,
@@ -4073,6 +4121,10 @@ class SaleOut(BaseModel):
     amount_paid: float = 0.0
     balance_due: float = 0.0
     payment_state: str = "paid"
+    # Excl. GST, as sold. Only filled for users who may see cost (view_reports).
+    margin_amount: Optional[float] = None
+    margin_pct: Optional[float] = None
+    margin_cost_missing: bool = False
     items: List[SaleItemOut] = Field(default_factory=list)
     created_at: datetime
 
@@ -4390,6 +4442,16 @@ def _shape_sale(s: PharmacySale, db: Session, ctx: Optional[dict] = None) -> Sal
         balance_due=_svc_pay.balance_due(_svc_pay.PHARMACY_SALE, s),
         payment_state=_svc_pay.payment_state(_svc_pay.PHARMACY_SALE, s),
     )
+
+
+def _with_margins(db: Session, current_user: User, sales: list, shaped: List[SaleOut]) -> List[SaleOut]:
+    """Fill the margin fields. Cost is sensitive, so only for users with view_reports."""
+    if sales and user_has_feature_permission(db, current_user, Modules.PHARMACY, "view_reports"):
+        costs = _margin.batch_costs(db, sales)
+        for sale, out in zip(sales, shaped):
+            for key, value in (_margin.sale_margin(sale, costs) or {}).items():
+                setattr(out, key, value)
+    return shaped
 
 
 def _resolve_sale_admission(
@@ -5338,7 +5400,7 @@ def list_sales(
         .order_by(PharmacySale.sale_date.desc()).limit(limit).all()
     )
     ctx = _build_sale_shape_ctx(db, sales)
-    return [_shape_sale(s, db, ctx) for s in sales]
+    return _with_margins(db, current_user, sales, [_shape_sale(s, db, ctx) for s in sales])
 
 
 @router.get("/sales/{sid}", response_model=SaleOut)
@@ -5359,7 +5421,7 @@ def get_sale(
         s = q.filter(PharmacySale.sale_number == key).first()
     if not s:
         raise HTTPException(status_code=404, detail="Sale not found")
-    return _shape_sale(s, db)
+    return _with_margins(db, current_user, [s], [_shape_sale(s, db)])[0]
 
 
 class VoidIn(BaseModel):
@@ -6221,6 +6283,10 @@ class DashboardSummaryOut(BaseModel):
     already_expired_count: int = 0
     today_sale_returns_count: int = 0
     unmapped_medicines_count: int = 0
+    # Today's row of the Sales report: excl. GST, after returns and discounts.
+    today_margin_amount: float = 0.0
+    today_margin_pct: float = 0.0
+    today_cost_missing_items: int = 0
 
 
 def _sale_totals_today(
@@ -6314,6 +6380,11 @@ def dashboard_summary(
         purchases_filter = purchases_filter.filter(PharmacyPurchase.store_id == report_store)
     purchases_q = purchases_filter.one()
 
+    margin_row = next(iter(sales_report(
+        date_from=date.today(), date_to=date.today(), group_by="day",
+        store_id=store_id, db=db, current_user=current_user,
+    )), None)
+
     # Low-stock count — same rule as list_inventory(low_only=True) (min_qty > 0 and
     # store stock <= min_qty) but computed as a single COUNT instead of building
     # a full per-medicine inventory list (with supplier group_concat) in Python.
@@ -6396,6 +6467,9 @@ def dashboard_summary(
         expiring_soon_count=int(expiring_soon),
         already_expired_count=int(already_expired),
         today_sale_returns_count=int(today_sale_returns),
+        today_margin_amount=margin_row.margin if margin_row else 0.0,
+        today_margin_pct=margin_row.margin_pct if margin_row else 0.0,
+        today_cost_missing_items=margin_row.cost_missing_items if margin_row else 0,
         unmapped_medicines_count=int(unmapped),
     )
 
@@ -6414,6 +6488,12 @@ class SalesReportRow(BaseModel):
     returns_total: float = 0.0
     returns_tax_total: float = 0.0
     net_total: float = 0.0
+    # Margin after returns and discounts, excluding GST (see pharmacy_margin).
+    net_revenue: float = 0.0
+    net_cost: float = 0.0
+    margin: float = 0.0
+    margin_pct: float = 0.0
+    cost_missing_items: int = 0   # sold lines whose batch has no cost price
 
 
 SALES_REPORT_GROUP_PATTERN = "^(day|medicine|doctor|payment_type|patient|manufacturer|category|store)$"
@@ -6561,10 +6641,24 @@ def sales_report(
 
     def _new_bucket():
         return {"sales": set(), "items": 0, "sub": 0.0, "disc": 0.0, "tax": 0.0, "grand": 0.0,
-                "rets": set(), "ret": 0.0, "ret_tax": 0.0}
+                "rets": set(), "ret": 0.0, "ret_tax": 0.0,
+                "rev": 0.0, "cost": 0.0, "no_cost": 0}
+
+    costs = _margin.batch_costs(db, [*sales, *returns])
+    ratios = _margin.linked_sale_ratios(db, returns)
+
+    def _add_margin(lines, header_key, sign):
+        for ln in lines:
+            key = (dim_map.get(ln.item.medicine_id) or f"#{ln.item.medicine_id}") if item_level else header_key
+            b = buckets.setdefault(key, _new_bucket())
+            b["rev"] += sign * ln.revenue
+            b["cost"] += sign * ln.cost
+            if sign > 0 and ln.cost_missing:
+                b["no_cost"] += 1
 
     buckets: dict = {}
     for s in sales:
+        _add_margin(_margin.sale_lines(s, costs), None if item_level else _header_key(s, is_return=False), 1)
         if item_level:
             # explode by item
             for it in s.items:
@@ -6589,6 +6683,7 @@ def sales_report(
         b["grand"] += s.grand_total or 0
 
     for r in returns:
+        _add_margin(_margin.return_lines(r, costs, ratios), None if item_level else _header_key(r, is_return=True), -1)
         if item_level:
             for it in r.items:
                 k = dim_map.get(it.medicine_id) or f"#{it.medicine_id}"
@@ -6611,6 +6706,10 @@ def sales_report(
             returns_count=len(v["rets"]), returns_total=round(v["ret"], 2),
             returns_tax_total=round(v["ret_tax"], 2),
             net_total=round(v["grand"] - v["ret"], 2),
+            net_revenue=round(v["rev"], 2), net_cost=round(v["cost"], 2),
+            margin=round(v["rev"] - v["cost"], 2),
+            margin_pct=_margin.margin_pct(v["rev"] - v["cost"], v["rev"]),
+            cost_missing_items=v["no_cost"],
         ))
     out.sort(key=lambda r: r.bucket)
     return out
@@ -7037,18 +7136,19 @@ def daily_closeout_report(
 class MarginRow(BaseModel):
     bucket: str             # day (YYYY-MM-DD) or medicine name
     units_sold: float       # GROSS units sold (before returns)
-    revenue: float          # GROSS post-discount line revenue (before returns)
-    cost: float             # GROSS cost: sum of quantity * batch.cost_price
+    revenue: float          # GROSS revenue (before returns): excl. GST, after line + bill discounts
+    cost: float             # GROSS cost: (sold + free qty) * batch.cost_price
     # Confirmed sale returns dated in the period (same bucket dimension).
     returned_units: float = 0.0
     returns_revenue: float = 0.0
-    returns_cost: float = 0.0   # returned qty * batch.cost_price (cost reversed)
+    returns_cost: float = 0.0   # restocked returned qty * batch.cost_price (cost reversed)
     net_units: float = 0.0
     net_revenue: float = 0.0
     net_cost: float = 0.0
     gross_margin: float = 0.0   # revenue - cost (before returns)
     margin: float               # NET margin: net_revenue - net_cost
     margin_pct: float           # margin / net_revenue (0 if net_revenue <= 0)
+    cost_missing_items: int = 0  # sold lines whose batch has no cost price
 
 
 @router.get("/reports/margin", response_model=List[MarginRow])
@@ -7062,20 +7162,15 @@ def margin_report(
 ):
     """Realized margin per medicine or per day, net of sale returns.
 
-    revenue = sum(quantity * rate * (1 - discount_pct/100))
-    cost    = sum(quantity * batch.cost_price)
-    Confirmed sale returns dated in the period reverse both revenue (same
-    formula on the return line) and cost (returned qty * batch cost).
-    margin  = net_revenue - net_cost; margin_pct = margin / net_revenue.
+    Same basis as the Sales report and medicine Insights (see pharmacy_margin):
+    revenue excludes GST and is after line and bill discounts; cost includes
+    free quantity. Confirmed returns dated in the period reverse revenue, and
+    cost too when the goods went back into stock.
 
     Voided sales are excluded.
     """
     report_store = resolve_report_store_filter(db, current_user, store_id)
-    q = db.query(PharmacySaleItem, PharmacySale, PharmacyInventory).join(
-        PharmacySale, PharmacySale.id == PharmacySaleItem.sale_id,
-    ).outerjoin(
-        PharmacyInventory, PharmacyInventory.id == PharmacySaleItem.batch_id,
-    ).filter(
+    q = db.query(PharmacySale).filter(
         PharmacySale.hospital_id == current_user.hospital_id,
         PharmacySale.status == "completed",
     )
@@ -7086,27 +7181,12 @@ def margin_report(
         q = q.filter(PharmacySale.sale_date >= start)
     if end:
         q = q.filter(PharmacySale.sale_date <= end)
+    sales = q.options(selectinload(PharmacySale.items)).all()
+    returns = _confirmed_sale_returns(db, current_user.hospital_id, report_store, date_from, date_to)
+    costs = _margin.batch_costs(db, [*sales, *returns])
+    ratios = _margin.linked_sale_ratios(db, returns)
 
-    rows_raw = q.all()
-
-    rq = db.query(PharmacySaleReturnItem, PharmacySaleReturn, PharmacyInventory).join(
-        PharmacySaleReturn, PharmacySaleReturn.id == PharmacySaleReturnItem.sale_return_id,
-    ).outerjoin(
-        PharmacyInventory, PharmacyInventory.id == PharmacySaleReturnItem.batch_id,
-    ).filter(
-        PharmacySaleReturn.hospital_id == current_user.hospital_id,
-        PharmacySaleReturn.status == "confirmed",
-    )
-    if report_store is not None:
-        rq = rq.filter(PharmacySaleReturn.store_id == report_store)
-    if date_from:
-        rq = rq.filter(PharmacySaleReturn.return_date >= date_from)
-    if date_to:
-        rq = rq.filter(PharmacySaleReturn.return_date <= date_to)
-    ret_raw = rq.all()
-
-    med_ids = {it.medicine_id for it, _, _ in rows_raw}
-    med_ids |= {it.medicine_id for it, _, _ in ret_raw}
+    med_ids = {it.medicine_id for doc in (*sales, *returns) for it in doc.items}
     med_names: dict = {}
     if med_ids:
         for mid, name in db.query(Medicine.id, Medicine.name).filter(
@@ -7115,43 +7195,33 @@ def margin_report(
             med_names[mid] = name
 
     def _new_margin_bucket():
-        return {"qty": 0.0, "rev": 0.0, "cost": 0.0, "r_qty": 0.0, "r_rev": 0.0, "r_cost": 0.0}
+        return {"qty": 0.0, "rev": 0.0, "cost": 0.0, "r_qty": 0.0, "r_rev": 0.0, "r_cost": 0.0,
+                "no_cost": 0}
 
     buckets: dict = {}
-    for it, s, batch in rows_raw:
-        qty = float(it.quantity or 0)
-        base = qty * float(it.rate or 0)
-        revenue = base * (1 - float(it.discount_pct or 0) / 100.0)
-        cost = qty * float((batch.cost_price if batch else 0) or 0)
-        if group_by == "day":
-            key = s.sale_date.date().isoformat() if s.sale_date else "?"
-        else:
-            key = med_names.get(it.medicine_id) or f"#{it.medicine_id}"
-        b = buckets.setdefault(key, _new_margin_bucket())
-        b["qty"] += qty
-        b["rev"] += revenue
-        b["cost"] += cost
+    def _add(lines, day, prefix=""):
+        for ln in lines:
+            if group_by == "day":
+                key = day.isoformat() if day else "?"
+            else:
+                key = med_names.get(ln.item.medicine_id) or f"#{ln.item.medicine_id}"
+            b = buckets.setdefault(key, _new_margin_bucket())
+            b[prefix + "qty"] += float(ln.item.quantity or 0)
+            b[prefix + "rev"] += ln.revenue
+            b[prefix + "cost"] += ln.cost
+            if not prefix and ln.cost_missing:
+                b["no_cost"] += 1
 
-    for it, r, batch in ret_raw:
-        qty = float(it.quantity or 0)
-        base = qty * float(it.rate or 0)
-        revenue = base * (1 - float(it.discount_pct or 0) / 100.0)
-        cost = qty * float((batch.cost_price if batch else 0) or 0)
-        if group_by == "day":
-            key = r.return_date.isoformat() if r.return_date else "?"
-        else:
-            key = med_names.get(it.medicine_id) or f"#{it.medicine_id}"
-        b = buckets.setdefault(key, _new_margin_bucket())
-        b["r_qty"] += qty
-        b["r_rev"] += revenue
-        b["r_cost"] += cost
+    for s in sales:
+        _add(_margin.sale_lines(s, costs), s.sale_date.date() if s.sale_date else None)
+    for r in returns:
+        _add(_margin.return_lines(r, costs, ratios), r.return_date, "r_")
 
     out: List[MarginRow] = []
     for k, v in buckets.items():
         net_rev = v["rev"] - v["r_rev"]
         net_cost = v["cost"] - v["r_cost"]
         margin = net_rev - net_cost
-        pct = (margin / net_rev * 100.0) if net_rev > 0 else 0.0
         out.append(MarginRow(
             bucket=k, units_sold=round(v["qty"], 3),
             revenue=round(v["rev"], 2), cost=round(v["cost"], 2),
@@ -7160,7 +7230,8 @@ def margin_report(
             net_units=round(v["qty"] - v["r_qty"], 3),
             net_revenue=round(net_rev, 2), net_cost=round(net_cost, 2),
             gross_margin=round(v["rev"] - v["cost"], 2),
-            margin=round(margin, 2), margin_pct=round(pct, 2),
+            margin=round(margin, 2), margin_pct=_margin.margin_pct(margin, net_rev),
+            cost_missing_items=v["no_cost"],
         ))
     out.sort(key=lambda r: r.bucket)
     return out
@@ -7845,17 +7916,27 @@ def sales_report_pdf(
         {"key": "discount_total", "label": "Discount", "align": "RIGHT", "width": 1.5},
         {"key": "tax_total", "label": "Tax", "align": "RIGHT", "width": 1.3},
         {"key": "grand_total", "label": "Gross Sales", "align": "RIGHT", "width": 1.6},
-        {"key": "returns_count", "label": "Returns", "align": "RIGHT", "width": 0.9},
-        {"key": "returns_total", "label": "Returns Amt", "align": "RIGHT", "width": 1.5},
+        {"key": "returns_count", "label": "Returns", "align": "RIGHT", "width": 1.15},
+        {"key": "returns_total", "label": "Returns Amt", "align": "RIGHT", "width": 1.6},
         {"key": "net_total", "label": "Net Sales", "align": "RIGHT", "width": 1.6},
+        {"key": "net_revenue", "label": "Net excl. GST", "align": "RIGHT", "width": 1.6},
+        {"key": "net_cost", "label": "Cost", "align": "RIGHT", "width": 1.5},
+        {"key": "margin", "label": "Margin", "align": "RIGHT", "width": 1.5},
+        {"key": "margin_pct", "label": "Margin %", "align": "RIGHT", "width": 1.3},
     ]
     row_dicts = [r.model_dump() for r in rows]
+    missing = sum(r["cost_missing_items"] for r in row_dicts)
+    pdf_meta = {"Group by": group_by}
+    if missing:
+        pdf_meta["Items without cost price (margin overstated)"] = missing
     if row_dicts:
         tot = {"bucket": "TOTAL"}
         for k in ("sales_count", "items_count", "returns_count"):
             tot[k] = sum(int(r[k] or 0) for r in row_dicts)
-        for k in ("subtotal", "discount_total", "tax_total", "grand_total", "returns_total", "net_total"):
+        for k in ("subtotal", "discount_total", "tax_total", "grand_total", "returns_total", "net_total",
+                  "net_revenue", "net_cost", "margin"):
             tot[k] = round(sum(float(r[k] or 0) for r in row_dicts), 2)
+        tot["margin_pct"] = _margin.margin_pct(tot["margin"], tot["net_revenue"])
         if group_by in _SALES_ITEM_LEVEL_GROUPS:
             # one sale spans several item buckets — a summed count would overstate
             tot["sales_count"] = None
@@ -7865,7 +7946,7 @@ def sales_report_pdf(
         title="SALES REPORT", period=_report_period(date_from, date_to),
         columns=cols, rows=row_dicts,
         hospital_info=hi, **pdf_gen_kwargs(db, current_user.hospital_id, 'pharmacy_report'),
-        meta=_report_pdf_meta(db, current_user, store_id, {"Group by": group_by}),
+        meta=_report_pdf_meta(db, current_user, store_id, pdf_meta),
     )
     return _pdf_response(buf, "pharmacy_sales.pdf")
 
@@ -8028,11 +8109,15 @@ def margin_report_pdf(
         {"key": "margin", "label": "Net Margin", "align": "RIGHT", "width": 1.4},
         {"key": "margin_pct", "label": "Margin %", "align": "RIGHT", "width": 1},
     ]
+    pdf_meta = {"Group by": group_by, "Revenue": "excl. GST"}
+    missing = sum(r.cost_missing_items for r in rows)
+    if missing:
+        pdf_meta["Items without cost price (margin overstated)"] = missing
     buf = pdf_service.generate_pharmacy_report_pdf(
         title="PROFIT / MARGIN", period=_report_period(date_from, date_to),
         columns=cols, rows=[r.model_dump() for r in rows],
         hospital_info=hi, **pdf_gen_kwargs(db, current_user.hospital_id, 'pharmacy_report'),
-        meta=_report_pdf_meta(db, current_user, store_id, {"Group by": group_by}),
+        meta=_report_pdf_meta(db, current_user, store_id, pdf_meta),
     )
     return _pdf_response(buf, "pharmacy_margin.pdf")
 

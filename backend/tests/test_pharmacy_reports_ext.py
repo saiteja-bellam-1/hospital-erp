@@ -39,6 +39,8 @@ def _return(client, headers, setup, sale, *, qty=2, confirm=True, method="cash")
             "sale_item_id": it["id"], "medicine_id": setup["medicine_id"],
             "batch_id": it["batch_id"], "quantity": qty, "rate": it["rate"],
             "discount_pct": it.get("discount_pct") or 0, "restock": True,
+            # the return screen copies the sale line's GST
+            "sgst_pct": it.get("sgst_pct") or 0, "cgst_pct": it.get("cgst_pct") or 0,
         }],
     })
     assert d.status_code == 201, d.text
@@ -103,18 +105,18 @@ def test_margin_report_reverses_returned_cost(client, auth_headers, reports_setu
     rows = client.get("/api/pharmacy/reports/margin", headers=H,
                       params={"group_by": "medicine"}).json()
     row = next(r for r in rows if r["bucket"] == name)
-    # gross fields keep their meaning
-    assert abs(row["revenue"] - 150.0) < 0.01
+    # gross fields are before returns; revenue excludes the 12% GST in the price
+    assert abs(row["revenue"] - 150.0 / 1.12) < 0.01
     assert abs(row["units_sold"] - 5) < 0.001
     cost_unit = row["cost"] / 5
     assert cost_unit > 0
     assert abs(row["returned_units"] - 2) < 0.001
-    assert abs(row["returns_revenue"] - 60.0) < 0.01
+    assert abs(row["returns_revenue"] - 60.0 / 1.12) < 0.01
     assert abs(row["returns_cost"] - 2 * cost_unit) < 0.01
-    assert abs(row["net_revenue"] - 90.0) < 0.01
+    assert abs(row["net_revenue"] - 90.0 / 1.12) < 0.01
     assert abs(row["net_cost"] - 3 * cost_unit) < 0.01
-    assert abs(row["margin"] - (90.0 - 3 * cost_unit)) < 0.01
-    assert abs(row["gross_margin"] - (150.0 - 5 * cost_unit)) < 0.01
+    assert abs(row["margin"] - (90.0 / 1.12 - 3 * cost_unit)) < 0.01
+    assert abs(row["gross_margin"] - (150.0 / 1.12 - 5 * cost_unit)) < 0.01
 
 
 def test_daily_closeout_shows_refunds_and_net_cash(client, auth_headers, reports_setup):

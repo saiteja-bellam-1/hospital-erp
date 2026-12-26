@@ -371,7 +371,7 @@ def _ledger_entries(
         if skip is not None and skip(obj):
             continue
         add(pay.payment_date, pay.received_by_id, normalize_method(pay.payment_method),
-            pay.amount, module, source_type, pay.id)
+            pay.amount, module, source_type, pay.id, record=obj, payment=pay)
 
     if primary is None or not hasattr(model, "payment_status"):
         return
@@ -392,7 +392,7 @@ def _ledger_entries(
         if short > sp.EPS:
             when = getattr(obj, primary.key, None) or getattr(obj, fallback.key, None)
             add(when, legacy_user(obj) if legacy_user else None,
-                normalize_method(obj.payment_method), short, module, source_type, None)
+                normalize_method(obj.payment_method), short, module, source_type, None, record=obj)
 
 
 def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
@@ -400,12 +400,14 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
     """Every receipt / refund in the range with the user who handled it.
 
     Uses the same tills and skip rules as ``collection_by_method`` so the sum
-    of ``amount`` equals the Daily collection net for the same sources.
+    of ``amount`` equals the Daily collection net for the same sources, except
+    insurer receipts, which are not a till and are left out here. ``record`` is
+    the invoice row and ``payment`` the receipt row, when there is one.
     """
     active = frozenset(sources) if sources is not None else sources_for()
     out: list = []
 
-    def add(when, user_id, method, amount, module, source, ref_id):
+    def add(when, user_id, method, amount, module, source, ref_id, record=None, payment=None):
         if method is None or when is None:
             return
         amt = float(amount or 0)
@@ -414,6 +416,7 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
         out.append({
             "when": when, "user_id": user_id, "method": method,
             "amount": amt, "module": module, "source": source, "ref_id": ref_id,
+            "record": record, "payment": payment,
         })
 
     bill_types = []
@@ -432,7 +435,8 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
         )
         for pay, bill in q.all():
             add(pay.payment_date, pay.received_by_id, _method_for_payment(pay, bill),
-                pay.amount_paid, module_for_bill_type(bill.bill_type), "payment", pay.id)
+                pay.amount_paid, module_for_bill_type(bill.bill_type), "payment", pay.id,
+                record=bill, payment=pay)
 
     if "opd" in active:
         linked = _linked_reference_ids(db, hospital_id, "consultation")
@@ -454,7 +458,7 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
             if apt.id in linked:
                 continue
             add(apt.payment_date or apt.created_at, apt.booked_by_id,
-                normalize_method(apt.payment_method), apt.final_amount, "opd", sp.APPOINTMENT, None)
+                normalize_method(apt.payment_method), apt.final_amount, "opd", sp.APPOINTMENT, None, record=apt)
 
     if "lab" in active:
         linked_ids = _linked_reference_ids(db, hospital_id, "lab")
@@ -490,7 +494,7 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
             if _skip_lab(o):
                 continue
             add(o.payment_date or o.order_date, None, normalize_method(o.payment_method),
-                o.amount, "lab", sp.LAB_ORDER, None)
+                o.amount, "lab", sp.LAB_ORDER, None, record=o)
 
     if "pharmacy" in active:
         linked = _linked_reference_ids(db, hospital_id, "pharmacy")
@@ -509,7 +513,7 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
             if s_.id in linked:
                 continue
             add(s_.sale_date, s_.created_by, normalize_method(s_.payment_type),
-                s_.grand_total, "pharmacy", sp.PHARMACY_SALE, None)
+                s_.grand_total, "pharmacy", sp.PHARMACY_SALE, None, record=s_)
 
     if "canteen" in active:
         linked = _linked_reference_ids(db, hospital_id, "canteen")
@@ -525,7 +529,7 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
             if s_.id in linked:
                 continue
             add(s_.sale_date, s_.created_by_id, normalize_method(s_.payment_type),
-                s_.grand_total, "canteen", sp.CANTEEN_SALE, None)
+                s_.grand_total, "canteen", sp.CANTEEN_SALE, None, record=s_)
 
     if "inpatient" in active:
         q = (
@@ -542,7 +546,7 @@ def collection_entries(db: Session, hospital_id: int, d_from: date, d_to: date,
             if (d.deposit_type or "") == "refund":
                 amt = -abs(amt)
             add(d.received_at, d.received_by_id, normalize_method(d.payment_method),
-                amt, "inpatient", "deposit", d.id)
+                amt, "inpatient", "deposit", d.id, record=d, payment=d)
     return out
 
 

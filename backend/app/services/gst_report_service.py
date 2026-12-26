@@ -26,6 +26,7 @@ from app.models.pharmacy import (
     PharmacyPurchaseReturn, PharmacyPurchaseReturnItem,
 )
 from app.models.canteen import CanteenSale
+from app.utils.supplier_account_groups import normalize_account_group
 from app.services.gst_classification import (
     MODULE_LABELS, ALL_MODULES, SAC_HEALTHCARE, TAX_EXEMPT, TAX_TAXABLE,
     module_for_bill_type, is_pharmacy_sourced_item, split_gst_amounts,
@@ -680,6 +681,7 @@ def purchase_summary(db: Session, hospital_id: int, d_from: date, d_to: date,
             "invoice_number": p.invoice_number or "",
             "supplier": name,
             "gstin": gstin,
+            "account_group": normalize_account_group(supplier.account_group if supplier else None),
             "taxable": _money(taxable),
             "sgst": _money(sgst),
             "cgst": _money(cgst),
@@ -724,6 +726,7 @@ def purchase_summary(db: Session, hospital_id: int, d_from: date, d_to: date,
             "invoice_number": "",
             "supplier": name,
             "gstin": gstin,
+            "account_group": normalize_account_group(supplier.account_group if supplier else None),
             "taxable": _money(-taxable),
             "sgst": _money(-sgst),
             "cgst": _money(-cgst),

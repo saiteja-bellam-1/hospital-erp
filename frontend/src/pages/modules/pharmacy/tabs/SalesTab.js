@@ -23,6 +23,7 @@ export default function SalesTab() {
   const [searchParams] = useSearchParams();
   const { storeParams } = usePharmacyStore();
   const { hasPerm } = usePharmacyPermissions();
+  const showMargin = hasPerm('view_reports');
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
@@ -102,7 +103,11 @@ export default function SalesTab() {
                 <th className="py-2 pr-4">Sale #</th><th className="py-2 pr-4">Date</th>
                 <th className="py-2 pr-4">Patient</th><th className="py-2 pr-4">Doctor</th>
                 <th className="py-2 pr-4">Payment</th><th className="py-2 pr-4">Items</th>
-                <th className="py-2 pr-4">Total</th><th className="py-2 pr-4">Status</th>
+                <th className="py-2 pr-4">Total</th>
+                {showMargin && (
+                  <th className="py-2 pr-4 text-right" title="Sale value excluding GST, less cost, before any later return">Margin</th>
+                )}
+                <th className="py-2 pr-4">Status</th>
                 <th className="py-2 text-right">Actions</th>
               </tr></thead>
               <tbody>
@@ -125,6 +130,20 @@ export default function SalesTab() {
                         <p className="text-[10px] font-normal text-amber-700">Due ₹{Number(s.balance_due).toFixed(2)}</p>
                       )}
                     </td>
+                    {showMargin && (
+                      <td className="py-2 pr-4 text-right whitespace-nowrap tabular-nums">
+                        {s.margin_amount == null ? '—' : s.margin_cost_missing ? (
+                          <span className="text-xs text-amber-700" title="A batch on this bill has no cost price, so its margin cannot be worked out">
+                            Cost missing
+                          </span>
+                        ) : (
+                          <div className={s.margin_amount < 0 ? 'text-red-600' : 'text-green-700'}>
+                            ₹{Number(s.margin_amount).toFixed(2)}
+                            <div className="text-xs">{Number(s.margin_pct).toFixed(2)}%</div>
+                          </div>
+                        )}
+                      </td>
+                    )}
                     <td className="py-2 pr-4">
                       <Badge variant="outline" className={`text-xs ${s.status==='voided' ? 'text-red-600' : 'text-green-700'}`}>
                         {s.status}

@@ -70,6 +70,7 @@ from app.utils.auth import Modules
 from app.utils.dependencies import require_feature_permission
 from app.utils.pdf_service import pdf_service
 from app.utils.pdf_settings import pdf_gen_kwargs
+from app.utils.supplier_account_groups import account_group_key, normalize_account_group
 
 router = APIRouter()
 
@@ -1274,9 +1275,13 @@ def _supplier_entries(db: Session, hid: int, supplier_ids: Optional[set]) -> Dic
     return out
 
 
+_LEDGER_AMOUNT_KEYS = ("opening_balance", "purchases", "payments", "debit_notes", "closing_balance")
+
+
 @router.get("/reports/supplier-ledger")
 def supplier_ledger_report(
     supplier_id: Optional[int] = Query(None, description="Omit for an all-supplier summary"),
+    account_group: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     db: Session = Depends(get_db),
@@ -1285,7 +1290,9 @@ def supplier_ledger_report(
     """Running supplier statement. Balance = amount payable to the supplier
     (opening master balance + purchases − payments − debit notes). Cash
     purchases appear as a purchase plus an equal 'paid at purchase' line.
-    Without `supplier_id` returns one summary row per supplier."""
+    Without `supplier_id` returns one summary row per supplier plus `groups`,
+    the same totals per account group; `account_group` limits both to one group
+    (ignored when `supplier_id` is given)."""
     hid = current_user.hospital_id
     sq = db.query(PharmacySupplier).filter(PharmacySupplier.hospital_id == hid)
     if supplier_id:
@@ -1293,7 +1300,11 @@ def supplier_ledger_report(
     suppliers = sq.order_by(PharmacySupplier.name.asc()).all()
     if supplier_id and not suppliers:
         raise HTTPException(status_code=404, detail="Supplier not found")
-    entries = _supplier_entries(db, hid, {s.id for s in suppliers} if supplier_id else None)
+    by_group = bool(account_group and account_group.strip()) and not supplier_id
+    if by_group:
+        wanted = account_group_key(account_group)
+        suppliers = [s for s in suppliers if account_group_key(s.account_group) == wanted]
+    entries = _supplier_entries(db, hid, {s.id for s in suppliers} if supplier_id or by_group else None)
 
     def _in_range(d):
         if d is None:
@@ -1332,6 +1343,7 @@ def supplier_ledger_report(
         srow = {
             "supplier_id": sup.id,
             "supplier_name": sup.name,
+            "account_group": normalize_account_group(sup.account_group),
             "opening_balance": _r2(opening),
             "purchases": _r2(purchases),
             "payments": _r2(payments),
@@ -1349,29 +1361,34 @@ def supplier_ledger_report(
             "summary": detail["supplier"],
             "rows": detail["rows"],
         }
+
+    def _totals(rows):
+        return {"suppliers": len(rows),
+                **{k: _r2(sum(r[k] for r in rows)) for k in _LEDGER_AMOUNT_KEYS}}
+
+    grouped: Dict[str, list] = defaultdict(list)
+    for r in summary_rows:
+        grouped[account_group_key(r["account_group"])].append(r)
     return {
         "date_from": date_from, "date_to": date_to,
-        "summary": {
-            "suppliers": len(summary_rows),
-            "opening_balance": _r2(sum(r["opening_balance"] for r in summary_rows)),
-            "purchases": _r2(sum(r["purchases"] for r in summary_rows)),
-            "payments": _r2(sum(r["payments"] for r in summary_rows)),
-            "debit_notes": _r2(sum(r["debit_notes"] for r in summary_rows)),
-            "closing_balance": _r2(sum(r["closing_balance"] for r in summary_rows)),
-        },
+        "summary": _totals(summary_rows),
         "rows": summary_rows,
+        "groups": [{"account_group": rows[0]["account_group"], **_totals(rows)}
+                   for _, rows in sorted(grouped.items())],
     }
 
 
 @router.get("/reports/supplier-ledger/pdf")
 def supplier_ledger_pdf(
     supplier_id: Optional[int] = None,
+    account_group: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(_PERM),
 ):
-    data = supplier_ledger_report(supplier_id=supplier_id, date_from=date_from, date_to=date_to,
+    data = supplier_ledger_report(supplier_id=supplier_id, account_group=account_group,
+                                  date_from=date_from, date_to=date_to,
                                   db=db, current_user=current_user)
     s = data["summary"]
     if supplier_id:
@@ -1402,10 +1419,19 @@ def supplier_ledger_pdf(
             {"key": "debit_notes", "label": "Debit Notes", "align": "RIGHT", "width": 1.3, "formatter": _fmt_num},
             {"key": "closing_balance", "label": "Closing", "align": "RIGHT", "width": 1.3, "formatter": _fmt_num},
         ]
-        rows = data["rows"] + ([{"supplier_name": "TOTAL", **{k: s[k] for k in (
-            "opening_balance", "purchases", "payments", "debit_notes", "closing_balance")}}] if data["rows"] else [])
+        # One block per account group, each closed by its own subtotal.
+        rows = []
+        for g in data["groups"]:
+            key = account_group_key(g["account_group"])
+            rows += [r for r in data["rows"] if account_group_key(r["account_group"]) == key]
+            rows.append({"supplier_name": f"Subtotal: {g['account_group']}",
+                         **{k: g[k] for k in _LEDGER_AMOUNT_KEYS}})
+        if rows:
+            rows.append({"supplier_name": "TOTAL", **{k: s[k] for k in _LEDGER_AMOUNT_KEYS}})
         title = "SUPPLIER LEDGER — SUMMARY"
         meta = {"Suppliers": s["suppliers"]}
+        if account_group and account_group.strip():
+            meta["Account group"] = normalize_account_group(account_group)
     meta["Balance"] = "payable to supplier"
     return _render_pdf(db, current_user, title=title, filename="pharmacy_supplier_ledger.pdf",
                        period=_period(date_from, date_to), columns=cols, rows=rows, meta=meta,

@@ -485,6 +485,7 @@ def generate_print_preview_pdf(
     report_footer_overrides: dict[str, str] | None = None,
     footer_gap_mm: float = 0.0,
     pdf_layout: dict | None = None,
+    blank_rx_sections: dict | None = None,
 ):
     if report_type not in VALID_REPORT_KEYS:
         report_type = "opd_bill"
@@ -550,7 +551,11 @@ def generate_print_preview_pdf(
     hi = _hospital_info(db, hospital_id)
 
     if report_type == "prescription":
-        return pdf_service.generate_prescription_pdf(_sample_prescription(), hi, **kwargs)
+        sample = _sample_prescription()
+        if blank_rx_sections is not None:
+            sample["vitals"] = None
+            kwargs.update(blank_mode=True, blank_sections=blank_rx_sections)
+        return pdf_service.generate_prescription_pdf(sample, hi, **kwargs)
 
     if report_type in _LAB_REPORT_TYPES:
         return pdf_service.generate_lab_report_pdf(

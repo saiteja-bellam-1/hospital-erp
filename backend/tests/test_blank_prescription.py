@@ -6,6 +6,8 @@ from datetime import datetime, time
 
 import uuid
 
+import pytest
+
 from app.models.lab import LabTest, LabTestCategory, PatientLabOrder
 from app.models.outpatient import Appointment
 from app.models.patient import Patient
@@ -258,7 +260,7 @@ def test_blank_prescription_ignores_lab_orders_and_status(
     assert "Tests Ordered" not in text
     assert "Processing" not in text
     assert "Completed" not in text
-    assert "Lab Tests" in text
+    assert "Lab Tests" not in text
 
 
 def test_issue_blank_prescription_requires_doctor(client, auth_headers, db_session, seed_data):
@@ -353,3 +355,90 @@ def test_download_blank_prescription_by_id(client, auth_headers, db_session, see
     assert blank_download.status_code == 200
     assert blank_download.headers["content-type"] == "application/pdf"
     assert blank_download.content[:4] == b"%PDF"
+
+
+# ---------------------------------------------------------------------------
+# Blank Rx formats
+# ---------------------------------------------------------------------------
+
+SETTINGS_URL = "/api/hospital/print-settings"
+
+
+@pytest.fixture
+def restore_blank_rx_formats(db_session):
+    """Print settings live in the shared test DB; drop what a test saved."""
+    from app.models.permissions import HospitalSettings
+    from app.utils.pdf_settings import PRINT_BLANK_RX_FORMATS_KEY
+    yield
+    db_session.query(HospitalSettings).filter(
+        HospitalSettings.setting_key == PRINT_BLANK_RX_FORMATS_KEY
+    ).delete()
+    db_session.commit()
+
+
+def _blank_text(client, headers, appointment, **params):
+    r = client.get("/api/prescriptions-simple/blank/download", headers=headers,
+                   params={"appointment_id": appointment.id, **params})
+    assert r.status_code == 200, r.text
+    return _extract_pdf_text(r.content), r.headers["x-prescription-id"]
+
+
+def test_default_formats_full_and_header_only(client, auth_headers, db_session, seed_data):
+    formats = client.get(SETTINGS_URL, headers=auth_headers).json()["blank_rx_formats"]
+    assert [f["id"] for f in formats] == ["full", "header_only"]
+    apt = _create_appointment(db_session, seed_data)
+
+    default, rx_id = _blank_text(client, auth_headers, apt)
+    full, _ = _blank_text(client, auth_headers, apt, format_id="full")
+    for text in (default, full):
+        assert all(word in text for word in ("Vitals", "Medicines", "Diagnosis"))
+        assert "Lab Tests" not in text  # off unless a hospital switches it on
+
+    header, header_rx_id = _blank_text(client, auth_headers, apt, format_id="header_only")
+    assert header_rx_id == rx_id  # both formats print the same prescription
+    assert rx_id in header and apt.appointment_number in header
+    assert not any(word in header for word in ("Vitals", "Lab Tests", "Medicines", "Diagnosis", "Height", "Generated on"))
+    assert "Generated on" in full
+
+
+def test_unknown_format_is_rejected_without_creating_a_record(client, auth_headers, db_session, seed_data):
+    apt = _create_appointment(db_session, seed_data)
+    r = client.post("/api/prescriptions-simple/blank", headers=auth_headers,
+                    json={"appointment_id": apt.id, "format_id": "gone"})
+    assert r.status_code == 400
+    assert db_session.query(SimplePrescription).filter(
+        SimplePrescription.appointment_id == apt.id).count() == 0
+
+
+def test_custom_formats_are_saved_and_printed(
+    client, auth_headers, db_session, seed_data, restore_blank_rx_formats,
+):
+    r = client.put(SETTINGS_URL, headers=auth_headers, json={"blank_rx_formats": [
+        {"id": "labs", "name": " Labs  only ", "sections": {"lab_tests": True, "bogus": True}},
+        {"id": "labs", "name": "Medicines", "sections": {"patient_details": True, "medicines": True}},
+    ]})
+    assert r.status_code == 200, r.text
+    first, second = client.get(SETTINGS_URL, headers=auth_headers).json()["blank_rx_formats"]
+    assert first["name"] == "Labs only" and "bogus" not in first["sections"]
+    assert second["id"] != "labs"  # duplicate ids are replaced
+
+    apt = _create_appointment(db_session, seed_data)
+    labs, _ = _blank_text(client, auth_headers, apt)  # first format is the default
+    assert "Lab Tests" in labs
+    assert not any(word in labs for word in ("Vitals", "Medicines", "Diagnosis", "Prescribed By"))
+    meds, _ = _blank_text(client, auth_headers, apt, format_id=second["id"])
+    assert "Medicines" in meds and "Prescribed By" in meds
+    assert not any(word in meds for word in ("Vitals", "Lab Tests", "Diagnosis"))
+
+    assert client.put(SETTINGS_URL, headers=auth_headers, json={"blank_rx_formats": []}).status_code == 422
+
+
+def test_blank_format_preview_uses_unsaved_sections(client, auth_headers):
+    def preview(sections):
+        r = client.post(f"{SETTINGS_URL}/preview", headers=auth_headers,
+                        json={"report_type": "prescription", "blank_rx_sections": sections})
+        assert r.status_code == 200, r.text
+        return _extract_pdf_text(r.content)
+    text = preview({"patient_details": True, "vitals": True})
+    assert "Vitals" in text and "Medicines" not in text
+    assert "Sample Medicine" in preview(None)  # normal prescription preview is unchanged

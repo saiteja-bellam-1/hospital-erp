@@ -34,6 +34,8 @@ import ReceptionPatientsPage from './modules/reception/ReceptionPatientsPage';
 import ReceptionAppointmentsPage from './modules/reception/ReceptionAppointmentsPage';
 import DoctorAvailabilityPage from './modules/reception/DoctorAvailabilityPage';
 import ReceptionReportsPage from './modules/reception/ReceptionReportsPage';
+import DayBookPage from './modules/reception/DayBookPage';
+import H1ReportPage from './modules/reception/H1ReportPage';
 import FrontDeskExpensesPage from './modules/reception/FrontDeskExpensesPage';
 import ReceptionPackagesPage from './modules/reception/ReceptionPackagesPage';
 import ProceduresBillingPage from './modules/reception/ProceduresBillingPage';
@@ -449,6 +451,8 @@ const DashboardShell = () => {
               <Route path="/reception/appointments" element={<ReceptionAppointmentsPage />} />
               <Route path="/reception/doctor-availability" element={<DoctorAvailabilityPage />} />
               <Route path="/reception/reports" element={<ReceptionReportsPage />} />
+              <Route path="/reception/day-book" element={<DayBookPage />} />
+              <Route path="/reception/h1-report" element={<H1ReportPage />} />
               <Route path="/reception/expenses" element={<FrontDeskExpensesPage />} />
               <Route path="/reception/packages" element={<ReceptionPackagesPage />} />
               <Route path="/reception/lab-orders" element={<ReceptionLabOrdersPage />} />

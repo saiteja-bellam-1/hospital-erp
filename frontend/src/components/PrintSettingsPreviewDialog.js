@@ -13,6 +13,7 @@ const PrintSettingsPreviewDialog = ({
   reportType = 'opd_bill',
   reportLabel = 'OPD Bill',
   draftSettings,
+  blankRxSections = null,
 }) => {
   const [pdfUrl, setPdfUrl] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -62,6 +63,7 @@ const PrintSettingsPreviewDialog = ({
           report_header_overrides: draftSettings.overrides || {},
           report_footer_overrides: draftSettings.footerOverrides || {},
           pdf_layout: draftSettings.pdfLayout || null,
+          blank_rx_sections: blankRxSections,
         },
         { responseType: 'blob' }
       );
@@ -76,7 +78,7 @@ const PrintSettingsPreviewDialog = ({
     } finally {
       setLoading(false);
     }
-  }, [open, reportType, draftSettings, revokeBlob]);
+  }, [open, reportType, draftSettings, blankRxSections, revokeBlob]);
 
   useEffect(() => {
     if (!open) return undefined;

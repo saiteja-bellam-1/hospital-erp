@@ -382,6 +382,81 @@ def report_day_book_pdf(
 
 
 # ---------------------------------------------------------------------------
+# 4b. Day Book — every transaction with its user (reception and billing staff)
+# ---------------------------------------------------------------------------
+
+_MAX_DAY_BOOK_DAYS = 366
+
+
+def _transaction_day_book(
+    date_from: Optional[str] = None, date_to: Optional[str] = None,
+    user_id: Optional[int] = Query(None, description="0 = rows with no recorded user"),
+    module: Optional[str] = None, method: Optional[str] = None,
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> dict:
+    from app.routes.hospital_admin import _collection_report_auth
+    from app.services.transaction_day_book import transaction_day_book
+    _collection_report_auth(current_user)
+    today = date.today().isoformat()
+    d_from, d_to = _dates(date_from or date_to or today, date_to or today)
+    if (d_to - d_from).days >= _MAX_DAY_BOOK_DAYS:
+        raise HTTPException(status_code=400, detail="Choose a period of one year or less")
+    return transaction_day_book(
+        db, current_user.hospital_id, d_from, d_to, user_id=user_id, module=module, method=method,
+    )
+
+
+def _transaction_day_book_sheets(data: dict) -> list:
+    cols = [
+        _c("date", "Date", 1.0), _c("time", "Time", 0.6), _c("type", "Type", 1.2), _c("number", "Bill / Ref no.", 1.5),
+        _c("party", "Name", 1.5), _c("particulars", "Particulars", 1.5), _c("method_label", "Mode", 0.8),
+        _c("user_name", "User", 1.2), _c("received", "Received", 1.0, True), _c("paid", "Paid", 1.0, True),
+    ]
+
+    def summary(title, key, label):
+        return {"title": title, "rows": _with_total(data[title_keys[title]], data["totals"], key), "columns": [
+            _c(key, label, 2), _c("count", "Transactions", 1, True), _c("received", "Received", 1, True),
+            _c("paid", "Paid", 1, True), _c("net", "Net", 1, True),
+        ]}
+
+    title_keys = {"Date-wise totals": "days", "By type": "by_module", "By mode": "by_method", "By user": "by_user"}
+    return [
+        {"title": "Transactions", "columns": cols, "rows": _with_total(data["rows"], data["totals"], "date")},
+        summary("Date-wise totals", "date", "Date"),
+        summary("By type", "module_label", "Type"),
+        summary("By mode", "method_label", "Mode"),
+        summary("By user", "user_name", "User"),
+    ]
+
+
+@router.get(f"{BASE}/transaction-day-book")
+def report_transaction_day_book(data: dict = Depends(_transaction_day_book)):
+    """Every receipt, refund and payment, date by date, with the user who recorded it."""
+    return data
+
+
+@router.get(f"{BASE}/transaction-day-book.xlsx")
+def report_transaction_day_book_xlsx(
+    data: dict = Depends(_transaction_day_book),
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    return _xlsx(db, current_user, "Day Book", date.fromisoformat(data["date_from"]),
+                 date.fromisoformat(data["date_to"]), _transaction_day_book_sheets(data), "transaction_day_book")
+
+
+@router.get(f"{BASE}/transaction-day-book.pdf")
+def report_transaction_day_book_pdf(
+    data: dict = Depends(_transaction_day_book), include_header: Optional[bool] = Query(None),
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    t = data["totals"]
+    return _pdf(db, current_user, "DAY BOOK", date.fromisoformat(data["date_from"]),
+                date.fromisoformat(data["date_to"]), _transaction_day_book_sheets(data),
+                "transaction_day_book", "billing_day_book", include_header,
+                meta={"Transactions": t["count"], "Received": f"{t['received']:,.2f}", "Paid": f"{t['paid']:,.2f}", "Net": f"{t['net']:,.2f}"})
+
+
+# ---------------------------------------------------------------------------
 # 5. Profit & loss
 # ---------------------------------------------------------------------------
 

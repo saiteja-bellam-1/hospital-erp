@@ -15,6 +15,8 @@ import PrintSettingsPreviewDialog from '../../components/PrintSettingsPreviewDia
 import LabelSettingsFields from '../../components/LabelSettingsFields';
 import { forgetLabelPrintLayout } from '../../utils/labelPrintLayout';
 import { printPdfFromUrl } from '../../utils/printPdf';
+import BlankRxFormatsCard, { blankRxFormatsError } from '../../components/BlankRxFormatsCard';
+import { errorDetail } from '../../utils/apiErrors';
 import PdfLayoutDiagram from '../../components/PdfLayoutDiagram';
 
 const MODULE_ORDER = ['outpatient', 'laboratory', 'billing', 'inpatient', 'pharmacy'];
@@ -473,6 +475,9 @@ const PrintSettingsPage = () => {
   const [prescriptionVitalsColumnWidthMaxIn, setPrescriptionVitalsColumnWidthMaxIn] = useState(2.86);
   const [prescriptionVitalFields, setPrescriptionVitalFields] = useState(DEFAULT_VITAL_FIELDS);
   const [prescriptionVitalCatalog, setPrescriptionVitalCatalog] = useState([]);
+  const [blankRxFormats, setBlankRxFormats] = useState([]);
+  const [blankRxSections, setBlankRxSections] = useState([]);
+  const [blankRxFormatsMax, setBlankRxFormatsMax] = useState(8);
   const [letterheadGapMm, setLetterheadGapMm] = useState(35);
   const [footerGapMm, setFooterGapMm] = useState(0);
   const [reportCatalog, setReportCatalog] = useState([]);
@@ -534,8 +539,8 @@ const PrintSettingsPage = () => {
     pdfLayout,
   ]);
 
-  const openPreview = useCallback((key, label) => {
-    setPreviewReport({ key, label });
+  const openPreview = useCallback((key, label, blankRx = null) => {
+    setPreviewReport({ key, label, blankRx });
     setPreviewOpen(true);
   }, []);
 
@@ -560,6 +565,9 @@ const PrintSettingsPage = () => {
             : DEFAULT_VITAL_FIELDS
         );
         setPrescriptionVitalCatalog(res.data.prescription_vital_catalog || []);
+        setBlankRxFormats(res.data.blank_rx_formats || []);
+        setBlankRxSections(res.data.blank_rx_sections || []);
+        setBlankRxFormatsMax(res.data.blank_rx_formats_max || 8);
         setLetterheadGapMm(res.data.letterhead_gap_mm ?? 35);
         setFooterGapMm(res.data.footer_gap_mm ?? 0);
         setReportCatalog(res.data.report_catalog || []);
@@ -734,6 +742,11 @@ const PrintSettingsPage = () => {
       });
       return;
     }
+    const blankRxError = blankRxFormatsError(blankRxFormats);
+    if (blankRxError) {
+      toast({ variant: 'destructive', title: 'Check blank Rx formats', description: blankRxError });
+      return;
+    }
     setSaving(true);
     const layoutToSave = mergePdfLayout(pdfLayout);
     try {
@@ -745,6 +758,7 @@ const PrintSettingsPage = () => {
         prescription_vitals_position: prescriptionVitalsPosition,
         prescription_vitals_column_width_in: Number.isNaN(widthIn) ? 1.75 : widthIn,
         prescription_vital_fields: prescriptionVitalFields,
+        ...(blankRxFormats.length ? { blank_rx_formats: blankRxFormats } : {}),
         letterhead_gap_mm: gap,
         footer_gap_mm: footerGap,
         report_header_overrides: overrides,
@@ -765,7 +779,7 @@ const PrintSettingsPage = () => {
       toast({
         variant: 'destructive',
         title: 'Error',
-        description: err.response?.data?.detail || 'Failed to save print settings',
+        description: errorDetail(err, 'Failed to save print settings'),
       });
     } finally {
       setSaving(false);
@@ -1487,7 +1501,7 @@ const PrintSettingsPage = () => {
               </Card>
             </TabsContent>
 
-            <TabsContent value="prescription" className="mt-4">
+            <TabsContent value="prescription" className="mt-4 space-y-4">
               <Card>
                 <CardHeader>
                   <CardTitle className="text-lg">Prescription vitals</CardTitle>
@@ -1617,6 +1631,19 @@ const PrintSettingsPage = () => {
                   </Button>
                 </CardContent>
               </Card>
+
+              {blankRxFormats.length > 0 ? (
+                <BlankRxFormatsCard
+                  formats={blankRxFormats}
+                  sections={blankRxSections}
+                  max={blankRxFormatsMax}
+                  vitalsAreaRemoved={prescriptionVitalsLayout === 'remove'}
+                  onChange={setBlankRxFormats}
+                  onPreview={(format) => openPreview(
+                    'prescription', `Blank Rx: ${format.name || 'New format'}`, format.sections,
+                  )}
+                />
+              ) : null}
             </TabsContent>
 
             <TabsContent value="documents" className="mt-4">
@@ -1720,6 +1747,7 @@ const PrintSettingsPage = () => {
         onClose={() => setPreviewOpen(false)}
         reportType={previewReport.key}
         reportLabel={previewReport.label}
+        blankRxSections={previewReport.blankRx || null}
         draftSettings={draftSettings}
       />
     </div>

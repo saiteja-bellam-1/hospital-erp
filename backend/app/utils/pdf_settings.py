@@ -9,6 +9,12 @@ from sqlalchemy.orm import Session
 
 from app.models.permissions import HospitalSettings
 from app.utils.barcode_draw import DEFAULT_LABEL_DPI, normalize_label_dpi
+from app.utils.blank_rx_formats import (
+    BLANK_RX_SECTIONS,
+    MAX_BLANK_RX_FORMATS,
+    default_blank_rx_formats,
+    normalize_blank_rx_formats,
+)
 from app.utils.pdf_layout import (
     PDF_LAYOUT_CATALOG,
     PdfLayout,
@@ -39,6 +45,7 @@ PRINT_PHARMACY_LABEL_SETTINGS_KEY = "pharmacy_label_settings"
 PRINT_PATIENT_FILE_LABEL_SETTINGS_KEY = "patient_file_label_settings"
 PRINT_SHOW_PATIENT_BARCODE_KEY = "show_patient_barcode_on_pdfs"
 PRINT_PDF_LAYOUT_KEY = "pdf_layout"
+PRINT_BLANK_RX_FORMATS_KEY = "blank_rx_formats"
 
 # Report types that may draw the patient MRN Code128 barcode in the demographics box.
 PATIENT_BARCODE_REPORT_KEYS = frozenset({"prescription", "lab_report", "opd_bill", "lab_bill"})
@@ -801,6 +808,34 @@ def set_patient_file_label_settings(
     return cleaned
 
 
+def get_blank_rx_formats(db: Session, hospital_id: int | None) -> list[dict[str, Any]]:
+    """Blank prescription formats offered at reception; the first is the default."""
+    row = _get_setting_row(db, PRINT_BLANK_RX_FORMATS_KEY) if hospital_id else None
+    if not row or not row.setting_value:
+        return default_blank_rx_formats()
+    try:
+        return normalize_blank_rx_formats(json.loads(row.setting_value))
+    except (TypeError, json.JSONDecodeError):
+        return default_blank_rx_formats()
+
+
+def set_blank_rx_formats(
+    db: Session,
+    formats: list[dict[str, Any]],
+    created_by: int | None = None,
+) -> list[dict[str, Any]]:
+    cleaned = normalize_blank_rx_formats(formats)
+    _upsert_setting(
+        db,
+        key=PRINT_BLANK_RX_FORMATS_KEY,
+        value=json.dumps(cleaned),
+        setting_type="json",
+        description="Blank prescription formats and the sections each one prints",
+        created_by=created_by,
+    )
+    return cleaned
+
+
 def get_print_settings_payload(db: Session, hospital_id: int | None) -> dict[str, Any]:
     footer_catalog = [r for r in REPORT_CATALOG if r["key"] in FOOTER_REPORT_KEYS]
     return {
@@ -817,6 +852,9 @@ def get_print_settings_payload(db: Session, hospital_id: int | None) -> dict[str
         "prescription_vitals_column_width_max_in": MAX_PRESCRIPTION_VITALS_COLUMN_WIDTH_IN,
         "prescription_vital_fields": get_prescription_vital_fields(db, hospital_id),
         "prescription_vital_catalog": PRESCRIPTION_VITAL_CATALOG,
+        "blank_rx_formats": get_blank_rx_formats(db, hospital_id),
+        "blank_rx_sections": BLANK_RX_SECTIONS,
+        "blank_rx_formats_max": MAX_BLANK_RX_FORMATS,
         "letterhead_gap_mm": get_letterhead_gap_mm(db, hospital_id),
         "footer_gap_mm": get_footer_gap_mm(db, hospital_id),
         "report_catalog": REPORT_CATALOG,
@@ -1067,6 +1105,7 @@ def update_print_settings(
     patient_file_label_settings: dict[str, Any] | None = None,
     show_patient_barcode_on_pdfs: bool | None = None,
     pdf_layout: dict[str, Any] | None = None,
+    blank_rx_formats: list[dict[str, Any]] | None = None,
     created_by: int | None = None,
 ) -> dict[str, Any]:
     if include_header_on_pdfs is not None:
@@ -1129,6 +1168,8 @@ def update_print_settings(
         )
     if pdf_layout is not None:
         set_pdf_layout(db, pdf_layout, created_by=created_by)
+    if blank_rx_formats is not None:
+        set_blank_rx_formats(db, blank_rx_formats, created_by=created_by)
     return get_print_settings_payload(db, hospital_id)
 
 

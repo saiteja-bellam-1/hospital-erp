@@ -7,7 +7,7 @@ import ActionKpiCard from '../../../../components/dashboard/ActionKpiCard';
 import DashboardDrillDialog from '../../../../components/dashboard/DashboardDrillDialog';
 import {
   ShoppingCart, Receipt, AlertTriangle, Pill, RefreshCw, CalendarX2, BedDouble, Banknote,
-  RotateCcw, Link2,
+  RotateCcw, Link2, TrendingUp,
 } from 'lucide-react';
 import { usePharmacyStore } from '../../../../contexts/PharmacyStoreContext';
 import { usePharmacyPermissions } from '../../../../hooks/usePharmacyPermissions';
@@ -434,7 +434,7 @@ export default function DashboardTab() {
         <p className="text-sm text-muted-foreground py-6">Loading…</p>
       ) : data ? (
         <>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <ActionKpiCard
               icon={Banknote}
               label="POS Sales"
@@ -482,6 +482,16 @@ export default function DashboardTab() {
                   onClick: () => navigate(`/dashboard/pharmacy/sales?date_from=${today}&date_to=${today}`),
                 },
               }) : undefined}
+            />
+            <ActionKpiCard
+              icon={TrendingUp}
+              label="Sales Margin"
+              value={`${fmtMoney(data.today_margin_amount)} (${Number(data.today_margin_pct || 0).toFixed(2)}%)`}
+              sub={data.today_cost_missing_items > 0
+                ? `Overstated: ${data.today_cost_missing_items} item(s) have no cost price`
+                : 'Today, excl. GST, after returns'}
+              tone={data.today_margin_amount < 0 || data.today_cost_missing_items > 0 ? 'orange' : 'green'}
+              onClick={() => navigate('/dashboard/pharmacy/reports')}
             />
           </div>
 

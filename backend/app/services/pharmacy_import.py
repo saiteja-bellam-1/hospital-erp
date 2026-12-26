@@ -32,6 +32,7 @@ from app.models.pharmacy import (
 )
 from app.models.user import User
 from app.services.pharmacy_store_service import get_master_store_id, resolve_store_id
+from app.utils.supplier_account_groups import MAX_ACCOUNT_GROUP_LENGTH, normalize_account_group
 from app.utils.pharmacy_pricing import (
     apply_cost_pcs_from_mrp,
     apply_medicine_price_rounding,
@@ -1230,11 +1231,18 @@ def build_medicines_template() -> bytes:
 # ---------------------------------------------------------------------------
 
 def _apply_supplier_row(sup: PharmacySupplier, row: dict) -> None:
+    account_group = _cell_str(row.get("account_group"))
+    if account_group is not None:
+        account_group = normalize_account_group(account_group)
+        if len(account_group) > MAX_ACCOUNT_GROUP_LENGTH:
+            raise ValueError(f"account_group is longer than {MAX_ACCOUNT_GROUP_LENGTH} characters")
+        sup.account_group = account_group
+
     for field in (
         "mobile", "phone_office", "phone", "email", "address", "pin_code", "state",
         "state_code", "country", "gstin_no", "gstin", "gst_heading", "dl_number",
         "pan_number", "contact_person", "designation", "ledger_type", "ledger_category",
-        "account_group", "website", "vat_number", "food_license_no",
+        "website", "vat_number", "food_license_no",
         "narco_sch_h_billing", "bill_import", "color_tag", "station", "balancing_method",
     ):
         val = _cell_str(row.get(field))

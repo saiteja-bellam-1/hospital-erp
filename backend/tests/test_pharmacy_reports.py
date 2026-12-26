@@ -174,7 +174,8 @@ def test_margin_report(client, auth_headers, reports_setup, db_session):
     from app.models.pharmacy import Medicine
     med = db_session.query(Medicine).filter(Medicine.id == reports_setup["medicine_id"]).first()
 
-    # Stock in at ₹10/unit cost. Sell at ₹30/unit. Margin per unit = ₹20 (66.67%).
+    # Stock in at ₹10/unit cost. Sell at ₹30/unit including 12% GST: revenue is
+    # 150 / 1.12 = 133.93, margin 83.93 (62.67%). GST is not profit.
     _confirm_purchase(client, auth_headers, reports_setup, qty=10, rate=10.0)
     s = _make_sale(client, auth_headers, reports_setup, qty=5, rate=30.0)
     assert s.status_code == 201, s.text
@@ -184,10 +185,10 @@ def test_margin_report(client, auth_headers, reports_setup, db_session):
                       headers=auth_headers).json()
     row = next((r for r in rows if r["bucket"] == med.name), None)
     assert row is not None, f"medicine {med.name} not in report rows: {rows}"
-    assert row["revenue"] >= 150.0
-    assert row["cost"] >= 50.0
-    assert row["margin"] > 0
-    assert 50 < row["margin_pct"] < 80
+    assert abs(row["revenue"] - 133.93) < 0.01
+    assert abs(row["cost"] - 50.0) < 0.01
+    assert abs(row["margin"] - 83.93) < 0.01
+    assert abs(row["margin_pct"] - 62.67) < 0.01
 
 
 # --------------------------------------------------------------------------

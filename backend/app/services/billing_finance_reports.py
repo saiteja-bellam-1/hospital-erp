@@ -37,6 +37,7 @@ from app.models.settlement import Settlement
 from app.models.user import User
 from app.services.collection_by_method import collection_by_method, day_range, normalize_method
 from app.services.gst_classification import ALL_MODULES, MODULE_LABELS, module_for_bill_type
+from app.utils.supplier_account_groups import account_group_key, is_tally_builtin_group
 
 EPS = 0.005
 
@@ -601,6 +602,8 @@ def _payment_entries(db: Session, hospital_id: int, d_from: date, d_to: date) ->
             "source_label": "Front-desk expense",
             "method": normalize_method(e.payment_method) or "cash",
             "description": f"{e.category}: {e.description}",
+            "number": f"EXP-{e.id}", "party": "", "particulars": f"{e.category}: {e.description}",
+            "user_id": e.created_by_id, "recorded_at": e.created_at,
             "reference": "",
             "amount": _money(e.amount),
         })
@@ -620,6 +623,8 @@ def _payment_entries(db: Session, hospital_id: int, d_from: date, d_to: date) ->
             "source_label": "Supplier payment",
             "method": normalize_method(p.mode) or "other",
             "description": f"{sup.name if sup else 'Supplier'} ({p.payment_number})",
+            "number": p.payment_number, "party": sup.name if sup else "Supplier", "particulars": "Supplier payment",
+            "user_id": p.created_by, "recorded_at": p.created_at,
             "reference": p.reference or "",
             "amount": _money(p.amount),
         })
@@ -634,6 +639,8 @@ def _payment_entries(db: Session, hospital_id: int, d_from: date, d_to: date) ->
             "source_label": "Partner settlement",
             "method": normalize_method(s.payment_method) or "bank_transfer",
             "description": f"{(s.unit or '').title()} payout {s.settlement_number}",
+            "number": s.settlement_number, "party": (s.unit or "").title(), "particulars": "Partner payout",
+            "user_id": s.created_by_id, "recorded_at": None,
             "reference": s.payment_reference or "",
             "amount": _money(s.payout_amount),
         })
@@ -653,6 +660,8 @@ def _payment_entries(db: Session, hospital_id: int, d_from: date, d_to: date) ->
             "source_label": "Referral commission",
             "method": normalize_method(c.payment_method) or "cash",
             "description": f"Commission to {ref.name if ref else 'referrer'}",
+            "number": f"COM-{c.id}", "party": ref.name if ref else "Referrer", "particulars": "Referral commission",
+            "user_id": c.paid_by_id, "recorded_at": c.payment_date,
             "reference": "",
             "amount": _money(c.amount),
         })
@@ -1271,7 +1280,8 @@ def tally_export(
                 day = date.fromisoformat(r["date"]) if r.get("date") else d_from
                 supplier = (r.get("supplier") or "").strip()
                 party = supplier if (use_supplier_ledgers and supplier) else L["creditor"]
-                party = _use(party, LEDGER_GROUPS["creditor"])
+                group = r.get("account_group") if party == supplier else None
+                party = _use(party, group or LEDGER_GROUPS["creditor"])
                 grand = abs(_paise(r["grand_total"]))
                 taxable = abs(_paise(r["taxable"]))
                 c, s, i = abs(_paise(r["cgst"])), abs(_paise(r["sgst"])), abs(_paise(r["igst"]))
@@ -1311,6 +1321,16 @@ def tally_export(
         ET.SubElement(sv, "SVCURRENTCOMPANY").text = company
     data = ET.SubElement(imp, "REQUESTDATA")
     if include_masters:
+        # Hospital-defined groups must exist before the ledgers placed under them.
+        custom_groups = {
+            account_group_key(g): g for _, g in sorted(masters.items()) if not is_tally_builtin_group(g)
+        }
+        for group in custom_groups.values():
+            msg = ET.SubElement(data, "TALLYMESSAGE", {"xmlns:UDF": "TallyUDF"})
+            grp = ET.SubElement(msg, "GROUP", {"NAME": group, "ACTION": "Create"})
+            names = ET.SubElement(grp, "NAME.LIST")
+            ET.SubElement(names, "NAME").text = group
+            ET.SubElement(grp, "PARENT").text = LEDGER_GROUPS["creditor"]
         for name, group in sorted(masters.items()):
             msg = ET.SubElement(data, "TALLYMESSAGE", {"xmlns:UDF": "TallyUDF"})
             led = ET.SubElement(msg, "LEDGER", {"NAME": name, "ACTION": "Create"})
@@ -1347,6 +1367,8 @@ def tally_export(
             "the bank ledger), net of refunds; net-negative days become Payment vouchers.",
             "Purchases use the supplier name as the party ledger (or the creditor ledger when disabled); "
             "rounding differences post to the round-off ledger.",
+            "Supplier ledgers are placed under the Account Group set on the supplier; groups that are "
+            "not built into Tally are created under Sundry Creditors.",
         ],
     }
     return {"xml": xml_bytes, "summary": summary}

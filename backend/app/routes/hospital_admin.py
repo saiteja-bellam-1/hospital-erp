@@ -912,6 +912,12 @@ async def get_vitals_config(
     }
 
 
+class BlankRxFormatIn(BaseModel):
+    id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=40)
+    sections: dict[str, bool] = {}
+
+
 class PrintSettingsUpdate(BaseModel):
     include_header_on_pdfs: Optional[bool] = None
     include_footer_on_pdfs: Optional[bool] = None
@@ -930,6 +936,7 @@ class PrintSettingsUpdate(BaseModel):
     patient_file_label_settings: Optional[dict] = None
     show_patient_barcode_on_pdfs: Optional[bool] = None
     pdf_layout: Optional[dict] = None
+    blank_rx_formats: Optional[list[BlankRxFormatIn]] = Field(None, min_length=1, max_length=8)
 
 
 class PrintSettingsPreviewRequest(BaseModel):
@@ -947,6 +954,7 @@ class PrintSettingsPreviewRequest(BaseModel):
     report_header_overrides: Optional[dict[str, str]] = None
     report_footer_overrides: Optional[dict[str, str]] = None
     pdf_layout: Optional[dict] = None
+    blank_rx_sections: Optional[dict[str, bool]] = None  # set: preview a blank slip
 
 
 @router.post("/print-settings/preview")
@@ -1021,6 +1029,7 @@ async def preview_print_settings(
         report_header_overrides=data.report_header_overrides,
         report_footer_overrides=data.report_footer_overrides,
         pdf_layout=data.pdf_layout,
+        blank_rx_sections=data.blank_rx_sections,
     )
     return Response(
         content=buf.getvalue(),
@@ -1138,6 +1147,10 @@ async def update_print_settings(
         patient_file_label_settings=data.patient_file_label_settings,
         show_patient_barcode_on_pdfs=data.show_patient_barcode_on_pdfs,
         pdf_layout=data.pdf_layout,
+        blank_rx_formats=(
+            [f.model_dump() for f in data.blank_rx_formats]
+            if data.blank_rx_formats is not None else None
+        ),
         created_by=current_user.id,
     )
     db.commit()

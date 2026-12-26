@@ -8,7 +8,9 @@ import uuid
 
 from config.database import get_db
 from app.utils.pdf_settings import pdf_gen_kwargs
+from app.utils.blank_rx_formats import find_blank_rx_format
 from app.utils.pdf_layout import extra_patient_pdf_fields
+from app.utils.pdf_settings import get_blank_rx_formats
 from app.models.prescriptions_simple import SimplePrescription
 from app.models.patient import Patient
 from app.models.user import User
@@ -53,6 +55,7 @@ class BlankPrescriptionCreate(BaseModel):
     patient_id: Optional[str] = Field(None, description="Patient UUID")
     doctor_id: Optional[int] = Field(None, description="Prescribing doctor user id")
     appointment_id: Optional[int] = Field(None, description="Linked appointment id")
+    format_id: Optional[str] = Field(None, description="Blank Rx format id; omit for the default format")
 
 class PrescriptionResponse(BaseModel):
     id: int
@@ -424,6 +427,7 @@ def _blank_prescription_pdf_response(
     appointment: Optional[Appointment],
     db: Session,
     hospital_id: int,
+    sections: dict,
 ) -> Response:
     prescription_pdf_data = _build_blank_prescription_pdf_data(
         db,
@@ -440,6 +444,7 @@ def _blank_prescription_pdf_response(
         prescription_pdf_data,
         hospital_info,
         blank_mode=True,
+        blank_sections=sections,
         **pdf_gen_kwargs(db, hospital_id, 'prescription'),
     )
 
@@ -636,6 +641,7 @@ async def issue_blank_prescription(
         patient_id=body.patient_id,
         doctor_id=body.doctor_id,
         appointment_id=body.appointment_id,
+        format_id=body.format_id,
     )
 
 
@@ -644,6 +650,7 @@ async def issue_blank_prescription_download(
     patient_id: Optional[str] = None,
     doctor_id: Optional[int] = None,
     appointment_id: Optional[int] = None,
+    format_id: Optional[str] = None,
     current_user: User = Depends(require_permission(Modules.OUTPATIENT, "read")),
     db: Session = Depends(get_db),
 ):
@@ -654,6 +661,7 @@ async def issue_blank_prescription_download(
         patient_id=patient_id,
         doctor_id=doctor_id,
         appointment_id=appointment_id,
+        format_id=format_id,
     )
 
 
@@ -664,7 +672,15 @@ def _issue_blank_prescription(
     patient_id: Optional[str],
     doctor_id: Optional[int],
     appointment_id: Optional[int],
+    format_id: Optional[str] = None,
 ) -> Response:
+    # Checked first so an unknown format never leaves a prescription record behind.
+    blank_format = find_blank_rx_format(get_blank_rx_formats(db, current_user.hospital_id), format_id)
+    if blank_format is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This blank Rx format no longer exists. Refresh the page and choose another.",
+        )
     patient, doctor, appointment = _resolve_blank_prescription_context(
         db,
         current_user.hospital_id,
@@ -686,6 +702,7 @@ def _issue_blank_prescription(
         appointment=appointment,
         db=db,
         hospital_id=current_user.hospital_id,
+        sections=blank_format["sections"],
     )
 
 

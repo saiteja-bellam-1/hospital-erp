@@ -9,6 +9,7 @@ import { Plus, Pencil, Trash2, RefreshCw, Search, Upload, Download, Loader2 } fr
 import PharmacyImportDialog, { downloadPharmacyBlob } from '../../../../components/pharmacy/PharmacyImportDialog';
 import PharmacyFormDialog from '../../../../components/pharmacy/PharmacyFormDialog';
 import { errMsg } from '../../PharmacyModule';
+import { DEFAULT_ACCOUNT_GROUP } from '../../../../components/pharmacy/SupplierAccountGroupSelect';
 import SupplierFormFields, {
   EMPTY_SUPPLIER_FORM,
   SUPPLIER_FORM_STEPS,
@@ -20,6 +21,7 @@ export default function SuppliersTab() {
   const { toast } = useToast();
   const [rows, setRows] = useState([]);
   const [search, setSearch] = useState('');
+  const [groupFilter, setGroupFilter] = useState('');
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -115,7 +117,19 @@ export default function SuppliersTab() {
   };
 
 
+  const groupOptions = useMemo(() => {
+    const byKey = new Map();
+    rows.forEach((r) => {
+      const name = r.account_group || DEFAULT_ACCOUNT_GROUP;
+      if (!byKey.has(name.toLowerCase())) byKey.set(name.toLowerCase(), name);
+    });
+    return [...byKey.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  }, [rows]);
+  // Ignore a chosen group that no supplier uses any more (e.g. after an edit).
+  const activeGroup = groupOptions.some(([key]) => key === groupFilter) ? groupFilter : '';
+
   const filtered = rows.filter(r => {
+    if (activeGroup && (r.account_group || DEFAULT_ACCOUNT_GROUP).toLowerCase() !== activeGroup) return false;
     if (!search) return true;
     const hay = `${r.name} ${r.mobile || ''} ${r.gstin_no || r.gstin || ''} ${r.dl_number || ''}`.toLowerCase();
     return hay.includes(search.toLowerCase());
@@ -132,6 +146,11 @@ export default function SuppliersTab() {
               <Input className="pl-8 h-8 w-56" placeholder="Search name / mobile / GSTIN / DL…"
                 value={search} onChange={e => setSearch(e.target.value)} />
             </div>
+            <select className="border rounded h-8 px-2 text-sm font-normal" aria-label="Account group"
+              value={activeGroup} onChange={(e) => setGroupFilter(e.target.value)}>
+              <option value="">All account groups</option>
+              {groupOptions.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+            </select>
             <Button size="sm" variant="outline" onClick={load}><RefreshCw className="h-3 w-3" /></Button>
             <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
               <Upload className="h-3 w-3 mr-1" /> Import
@@ -152,6 +171,7 @@ export default function SuppliersTab() {
               <table className="w-full text-sm">
                 <thead><tr className="border-b text-left text-gray-600">
                   <th className="py-2 pr-4">Name</th>
+                  <th className="py-2 pr-4">Account Group</th>
                   <th className="py-2 pr-4">Mobile</th>
                   <th className="py-2 pr-4">GSTIN</th>
                   <th className="py-2 pr-4">DL No.</th>
@@ -168,6 +188,7 @@ export default function SuppliersTab() {
                         <div className="font-medium">{s.name}</div>
                         {s.contact_person && <div className="text-xs text-gray-500">{s.contact_person}</div>}
                       </td>
+                      <td className="py-2 pr-4 text-xs">{s.account_group || DEFAULT_ACCOUNT_GROUP}</td>
                       <td className="py-2 pr-4 text-xs">{s.mobile || s.phone || '—'}</td>
                       <td className="py-2 pr-4 font-mono text-xs">{s.gstin_no || s.gstin || '—'}</td>
                       <td className="py-2 pr-4 text-xs">{s.dl_number || '—'}</td>

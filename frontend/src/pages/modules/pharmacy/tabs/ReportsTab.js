@@ -23,7 +23,9 @@ import { localDateString } from '../../../../utils/localDate';
 //   columns:      optional [{ key, label, fmt? }] — explicit table columns
 //                 (otherwise every key in the rows is shown)
 //   totals:       optional list of numeric column keys summed in a TOTAL row
-//   filters:      optional [{ name, label, type: 'text'|'number'|'select'|'date'|'supplier', options?, default? }]
+//   totalCells:   optional { key: (sum) => value } for TOTAL cells that are not a
+//                 plain sum, e.g. percentages; sum(key) adds up a column
+//   filters:      optional [{ name, label, type: 'text'|'number'|'select'|'date'|'supplier'|'account_group', options?, default? }]
 //                 extra query params (sent only when non-empty). `clientOnly: true`
 //                 filters are not sent — they pick which list of a dict response to show.
 //   rowsKey:      for dict responses — key of the row list, or fn(data, filterValues) → rows.
@@ -39,6 +41,8 @@ const VOID_TYPE_LABELS = {
   purchase_return_cancel: 'Purchase return cancel', purchase_revoke: 'Purchase revoke',
 };
 
+const isGroupLedgerView = (fv) => fv.view === 'by account group' && (!fv.supplier_id || fv.supplier_id === 'all');
+
 const REPORTS = [
   { key: 'sales', label: 'Sales', path: '/api/pharmacy/reports/sales', dateRange: true,
     groupOptions: ['day', 'medicine', 'doctor', 'payment_type', 'patient', 'manufacturer', 'category', 'store'],
@@ -53,8 +57,15 @@ const REPORTS = [
       { key: 'returns_count', label: 'Returns' },
       { key: 'returns_total', label: 'Returns Amt' },
       { key: 'net_total', label: 'Net Sales' },
+      { key: 'net_revenue', label: 'Net excl. GST' },
+      { key: 'net_cost', label: 'Cost' },
+      { key: 'margin', label: 'Margin' },
+      { key: 'margin_pct', label: 'Margin %', fmt: fmtPct },
+      { key: 'cost_missing_items', label: 'Items without cost' },
     ],
-    totals: ['subtotal', 'discount_total', 'tax_total', 'grand_total', 'returns_total', 'net_total'],
+    totals: ['subtotal', 'discount_total', 'tax_total', 'grand_total', 'returns_total', 'net_total',
+      'net_revenue', 'net_cost', 'margin', 'cost_missing_items'],
+    totalCells: { margin_pct: (sum) => (sum('net_revenue') > 0 ? (sum('margin') / sum('net_revenue')) * 100 : 0) },
     pdfPath: '/api/pharmacy/reports/sales/pdf' },
   { key: 'purchases', label: 'Purchases', path: '/api/pharmacy/reports/purchases', dateRange: true,
     groupOptions: ['day', 'supplier'],
@@ -94,16 +105,18 @@ const REPORTS = [
       { key: 'bucket', label: 'Group' },
       { key: 'units_sold', label: 'Units Sold' },
       { key: 'returned_units', label: 'Units Returned' },
-      { key: 'revenue', label: 'Gross Revenue' },
+      { key: 'revenue', label: 'Gross Revenue (excl. GST)' },
       { key: 'returns_revenue', label: 'Returns' },
-      { key: 'net_revenue', label: 'Net Revenue' },
+      { key: 'net_revenue', label: 'Net Revenue (excl. GST)' },
       { key: 'cost', label: 'Gross Cost' },
       { key: 'returns_cost', label: 'Returned Cost' },
       { key: 'net_cost', label: 'Net Cost' },
       { key: 'margin', label: 'Net Margin' },
       { key: 'margin_pct', label: 'Margin %', fmt: fmtPct },
+      { key: 'cost_missing_items', label: 'Items without cost' },
     ],
-    totals: ['revenue', 'returns_revenue', 'net_revenue', 'cost', 'returns_cost', 'net_cost', 'margin'],
+    totals: ['revenue', 'returns_revenue', 'net_revenue', 'cost', 'returns_cost', 'net_cost', 'margin', 'cost_missing_items'],
+    totalCells: { margin_pct: (sum) => (sum('net_revenue') > 0 ? (sum('margin') / sum('net_revenue')) * 100 : 0) },
     pdfPath: '/api/pharmacy/reports/margin/pdf' },
   { key: 'supplier_aging', label: 'Supplier Aging', path: '/api/pharmacy/reports/supplier-aging',
     pdfPath: '/api/pharmacy/reports/supplier-aging/pdf' },
@@ -341,15 +354,25 @@ const REPORTS = [
     totals: ['qty', 'value', 'value_change'],
     pdfPath: '/api/pharmacy/reports/adjustment-transfer-register/pdf' },
   { key: 'supplier_ledger', label: 'Supplier Ledger', path: '/api/pharmacy/reports/supplier-ledger',
-    dateRange: true, rowsKey: 'rows', noStore: true,
-    filters: [{ name: 'supplier_id', label: 'Supplier', type: 'supplier', default: 'all' }],
+    dateRange: true, noStore: true,
+    // With one supplier chosen the report is that supplier's statement, so the view does not apply.
+    rowsKey: (d, fv) => (isGroupLedgerView(fv) ? d.groups : d.rows) || [],
+    filters: [
+      { name: 'supplier_id', label: 'Supplier', type: 'supplier', default: 'all' },
+      { name: 'account_group', label: 'Account Group', type: 'account_group', default: 'all' },
+      { name: 'view', label: 'View', type: 'select', clientOnly: true, default: 'by supplier',
+        options: ['by supplier', 'by account group'] },
+    ],
     columns: (fv) => ((fv.supplier_id && fv.supplier_id !== 'all') ? [
       { key: 'date', label: 'Date' }, { key: 'reference', label: 'Ref' },
       { key: 'description', label: 'Particulars' },
       { key: 'debit', label: 'Debit (paid)' }, { key: 'credit', label: 'Credit (billed)' },
       { key: 'balance', label: 'Balance' },
     ] : [
-      { key: 'supplier_name', label: 'Supplier' }, { key: 'opening_balance', label: 'Opening' },
+      ...(isGroupLedgerView(fv)
+        ? [{ key: 'account_group', label: 'Account Group' }, { key: 'suppliers', label: 'Suppliers' }]
+        : [{ key: 'supplier_name', label: 'Supplier' }, { key: 'account_group', label: 'Account Group' }]),
+      { key: 'opening_balance', label: 'Opening' },
       { key: 'purchases', label: 'Purchases' }, { key: 'payments', label: 'Payments' },
       { key: 'debit_notes', label: 'Debit Notes' }, { key: 'closing_balance', label: 'Closing' },
     ]),
@@ -431,6 +454,7 @@ export default function ReportsTab() {
   const [rawData, setRawData] = useState(null);
   const [runError, setRunError] = useState('');
   const [suppliers, setSuppliers] = useState([]);
+  const [accountGroups, setAccountGroups] = useState([]);
 
   const def = REPORTS.find(r => r.key === report);
   const needsSuppliers = (def.filters || []).some(f => f.type === 'supplier');
@@ -445,6 +469,14 @@ export default function ReportsTab() {
       .catch(() => setSuppliers([]));
   }, [needsSuppliers, suppliers.length]);
 
+  const needsAccountGroups = (def.filters || []).some(f => f.type === 'account_group');
+  useEffect(() => {
+    if (!needsAccountGroups) return;
+    axios.get('/api/pharmacy/suppliers/account-groups')
+      .then(r => setAccountGroups(Array.isArray(r.data) ? r.data : []))
+      .catch(() => setAccountGroups([]));
+  }, [needsAccountGroups]);
+
   const buildParams = () => {
     const params = def.noStore ? {} : { ...storeParams };
     if (def.dateRange) {
@@ -457,7 +489,7 @@ export default function ReportsTab() {
     (def.filters || []).forEach(f => {
       if (f.clientOnly) return;
       const v = filterValues[f.name] ?? f.default;
-      if ((f.type === 'supplier' || f.name === 'transfer_status') && (v === 'all' || v === 'any')) return;
+      if ((f.type === 'supplier' || f.type === 'account_group' || f.name === 'transfer_status') && (v === 'all' || v === 'any')) return;
       if (v !== undefined && v !== null && String(v).trim() !== '') params[f.name] = v;
     });
     return params;
@@ -576,6 +608,14 @@ export default function ReportsTab() {
                       {suppliers.map(s => <SelectItem key={s.id} value={String(s.id)}>{s.name}</SelectItem>)}
                     </SelectContent>
                   </Select>
+                ) : f.type === 'account_group' ? (
+                  <Select value={String(val || 'all')} onValueChange={setVal}>
+                    <SelectTrigger className="w-48"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All account groups</SelectItem>
+                      {accountGroups.map(g => <SelectItem key={g.name} value={g.name}>{g.name}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
                 ) : f.type === 'date' ? (
                   <Input type="date" value={val} onChange={e => setVal(e.target.value)} className="w-36" />
                 ) : f.type === 'select' ? (
@@ -623,6 +663,7 @@ export default function ReportsTab() {
             const defCols = typeof def.columns === 'function' ? def.columns(effFilters) : def.columns;
             const cols = defCols || csvKeys().map(k => ({ key: k, label: k }));
             const totalKeys = new Set(def.totals || []);
+            const sumColumn = (key) => rows.reduce((acc, r) => acc + (Number(r[key]) || 0), 0);
             const renderCell = (v) => {
               if (v === null || v === undefined) return '—';
               if (typeof v === 'number') return Number(v).toLocaleString();
@@ -658,8 +699,10 @@ export default function ReportsTab() {
                         {cols.map((c, ci) => (
                           <td key={c.key} className="py-2 pr-4 text-xs">
                             {totalKeys.has(c.key)
-                              ? Number(rows.reduce((acc, r) => acc + (Number(r[c.key]) || 0), 0).toFixed(2)).toLocaleString()
-                              : (ci === 0 ? 'TOTAL' : '')}
+                              ? Number(sumColumn(c.key).toFixed(2)).toLocaleString()
+                              : def.totalCells?.[c.key]
+                                ? c.fmt(def.totalCells[c.key](sumColumn))
+                                : (ci === 0 ? 'TOTAL' : '')}
                           </td>
                         ))}
                       </tr>

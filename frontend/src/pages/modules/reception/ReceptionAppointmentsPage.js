@@ -25,6 +25,8 @@ import {
 import { localDateString } from '../../../utils/localDate';
 import { patientReferralName } from '../../../utils/patientReferral';
 import { printPdfFromUrl } from '../../../utils/printPdf';
+import { usePdfPrintSettings } from '../../../hooks/usePdfPrintSettings';
+import BlankRxButton from '../../../components/BlankRxButton';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
 import PatientFileLabelDialog from '../../../components/PatientFileLabelDialog';
 import PaymentCollectionFields, {
@@ -64,6 +66,7 @@ const APPOINTMENT_PAYMENT_METHODS = [...DEFAULT_PAYMENT_METHODS, { value: 'insur
 
 const ReceptionAppointmentsPage = () => {
   const { toast } = useToast();
+  const { settings: printSettings } = usePdfPrintSettings();
   const [searchParams, setSearchParams] = useSearchParams();
   const [confirmState, setConfirmState] = useState({ open: false });
   const [selectedPatient, setSelectedPatient] = useState(null);
@@ -381,7 +384,7 @@ const ReceptionAppointmentsPage = () => {
     });
   };
 
-  const printBlankPrescription = async (appointment) => {
+  const printBlankPrescription = async (appointment, formatId) => {
     const params = {
       doctor_id: appointment.doctor_id,
       appointment_id: appointment.id,
@@ -389,6 +392,7 @@ const ReceptionAppointmentsPage = () => {
     if (appointment.patient_uuid) {
       params.patient_id = appointment.patient_uuid;
     }
+    if (formatId) params.format_id = formatId;
     await printPdfFromUrl('/api/prescriptions-simple/blank/download', {
       params,
       onError: (message) => toast({ variant: 'destructive', title: 'Print Failed', description: message }),
@@ -1476,9 +1480,10 @@ const ReceptionAppointmentsPage = () => {
                       </Button>
                     )}
                     {appointment.patient_uuid && appointment.doctor_id && !['cancelled', 'no_show'].includes(appointment.status) && (
-                      <Button size="sm" variant="ghost" className="h-7 px-3 text-xs text-indigo-600 hover:text-indigo-800" onClick={() => printBlankPrescription(appointment)}>
-                        Blank Rx
-                      </Button>
+                      <BlankRxButton
+                        formats={printSettings?.blank_rx_formats}
+                        onPrint={(formatId) => printBlankPrescription(appointment, formatId)}
+                      />
                     )}
                     {['completed', 'in_progress'].includes(appointment.status) && appointment.patient_uuid && (
                       <Button size="sm" variant="ghost" className="h-7 px-3 text-xs text-purple-600 hover:text-purple-800" onClick={() => showPrescriptionPreview(appointment.id, appointment.patient_uuid)}>

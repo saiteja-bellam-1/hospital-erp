@@ -2100,11 +2100,14 @@ class PDFService:
         vitals_position=None,
         vitals_column_width_in=None,
         show_patient_barcode=False,
+        blank_sections=None,
     ):
         """Generate PDF for prescription matching the reference layout:
         Header → Doctor+Patient info box → Diagnosis → Vitals + Medicines → Instructions
 
         When blank_mode=True, vitals show labeled empty rows for handwritten entry.
+        blank_sections ({key: bool}, see blank_rx_formats) leaves sections off a blank
+        slip; None prints them all. Hospital-wide section settings still apply.
         vitals_layout: 'show' | 'blank' | 'remove'
           - show: print vitals in the configured position
           - blank: reserve empty space for pre-printed stationery
@@ -2129,6 +2132,15 @@ class PDFService:
         if vitals_layout is None:
             vitals_layout = "show" if include_vitals else "blank"
         vitals_layout = normalize_prescription_vitals_layout(vitals_layout)
+
+        def _blank_section(key):
+            return not blank_mode or blank_sections is None or blank_sections.get(key) is True
+
+        # The Lab Tests heading depends on the hospital's layout, not on whether
+        # this blank format prints vitals.
+        blank_lab_heading = blank_mode and vitals_layout != "remove" and _blank_section("lab_tests")
+        if not _blank_section("vitals"):
+            vitals_layout = "remove"
         include_vitals = vitals_layout == "show"
         vitals_position = normalize_prescription_vitals_position(
             vitals_position if vitals_position is not None else DEFAULT_PRESCRIPTION_VITALS_POSITION
@@ -2323,27 +2335,28 @@ class PDFService:
 
         info_table = Table(info_data, colWidths=[col_w, col_w])
         info_table.setStyle(_table_style(info_style))
-        _append_patient_info_with_optional_barcode(
-            elements,
-            info_table,
-            page_width,
-            show_barcode=bool(show_patient_barcode),
-            mrn=prescription_data.get("mrn") or "",
-        )
-        elements.append(_spacer(1, 10))
-        rx_specs = [
-            ("email", "Email", _field_text(prescription_data, "patient_email", "email")),
-            ("aadhaar", "Aadhaar", _aadhaar_display(prescription_data) or _field_text(prescription_data, "aadhaar_number")),
-            ("abha", "ABHA", _field_text(prescription_data, "abha_id")),
-            ("emergency_contact", "Emergency contact", _field_text(prescription_data, "emergency_contact")),
-            ("allergies", "Allergies", _field_text(prescription_data, "allergies")),
-        ]
-        _append_extra_lines(
-            elements,
-            page_width,
-            _extra_lines("prescription", rx_specs),
-            lambda label, value: Paragraph(f"<b>{label}</b> :  {value}", cell_val),
-        )
+        if _blank_section("patient_details"):
+            _append_patient_info_with_optional_barcode(
+                elements,
+                info_table,
+                page_width,
+                show_barcode=bool(show_patient_barcode),
+                mrn=prescription_data.get("mrn") or "",
+            )
+            elements.append(_spacer(1, 10))
+            rx_specs = [
+                ("email", "Email", _field_text(prescription_data, "patient_email", "email")),
+                ("aadhaar", "Aadhaar", _aadhaar_display(prescription_data) or _field_text(prescription_data, "aadhaar_number")),
+                ("abha", "ABHA", _field_text(prescription_data, "abha_id")),
+                ("emergency_contact", "Emergency contact", _field_text(prescription_data, "emergency_contact")),
+                ("allergies", "Allergies", _field_text(prescription_data, "allergies")),
+            ]
+            _append_extra_lines(
+                elements,
+                page_width,
+                _extra_lines("prescription", rx_specs),
+                lambda label, value: Paragraph(f"<b>{label}</b> :  {value}", cell_val),
+            )
 
         # ============================================================
         # DIAGNOSIS — full-width section (filled prescriptions only)
@@ -2562,7 +2575,7 @@ class PDFService:
                     Paragraph(f"&bull; {_esc(t.get('test_name'))}", cell_val_sm),
                     Paragraph(status_text, cell_val_sm),
                 ])
-        elif blank_mode and vitals_layout != "remove":
+        elif blank_lab_heading:
             lab_rows.append([Paragraph('<b><u>Lab Tests</u></b>', cell_lbl), ''])
 
         labs_in_side_column = side_by_side and vitals_layout == "show"
@@ -2659,7 +2672,7 @@ class PDFService:
         def _make_meds_parts(width):
             """Medicines title + table (+ blank-slip diagnosis) at `width`."""
             parts = []
-            if _section_on("prescription", "medicines"):
+            if _section_on("prescription", "medicines") and _blank_section("medicines"):
                 title = Table([[Paragraph('<b>Medicines</b>', section_hdr)]], colWidths=[width])
                 title.setStyle(_table_style([
                     ('LEFTPADDING', (0, 0), (-1, -1), 8),
@@ -2684,7 +2697,7 @@ class PDFService:
                     ('LINEBELOW', (0, 0), (-1, 0), 1, border_color),
                 ]))
                 parts += [title, table]
-            if blank_mode and _section_on("prescription", "diagnosis"):
+            if blank_mode and _section_on("prescription", "diagnosis") and _blank_section("diagnosis"):
                 diag_right_table = Table([[Paragraph('<b>Diagnosis</b>', section_hdr)]], colWidths=[width])
                 diag_right_table.setStyle(_table_style([
                     ('LEFTPADDING', (0, 0), (-1, -1), 8),
@@ -2784,7 +2797,7 @@ class PDFService:
         # ============================================================
         # SIGNATURE
         # ============================================================
-        if _section_on("prescription", "signature"):
+        if _section_on("prescription", "signature") and _blank_section("signature"):
             elements.append(_spacer(1, 30))
             # doctor_* / prescription_number were escaped when read above.
             if blank_mode and prescription_number:
@@ -2808,9 +2821,11 @@ class PDFService:
             ]))
             elements.append(sig_table)
 
-        # Footer
-        elements.append(_spacer(1, 15))
-        elements.append(Paragraph(f"Generated on {_generated_on()}", footer_style))
+        # Footer — left off blank slips without a signature block, where it would
+        # sit in the middle of the writing area.
+        if _blank_section("signature"):
+            elements.append(_spacer(1, 15))
+            elements.append(Paragraph(f"Generated on {_generated_on()}", footer_style))
 
         _finalize(doc, elements, hospital_info)
         buffer.seek(0)
@@ -7646,7 +7661,9 @@ class PDFService:
             sub_bits.append(
                 f"<b>Period:</b> {_esc(period.get('from'), empty='—')} to {_esc(period.get('to'), empty='—')}"
             )
-        sub_bits.append(f"<b>Rows:</b> {row_count}")
+        # Reports with summary tables pass their own count of real records.
+        if "Transactions" not in (meta or {}):
+            sub_bits.append(f"<b>Rows:</b> {row_count}")
         for k, v in (meta or {}).items():
             sub_bits.append(f"<b>{_esc(k)}:</b> {_esc(v)}")
         elements.append(Paragraph("&nbsp;&nbsp;&nbsp;".join(sub_bits), sub))

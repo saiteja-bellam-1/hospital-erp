@@ -5,6 +5,7 @@ import { Label } from '../ui/label';
 import { Textarea } from '../ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 
+import SupplierAccountGroupSelect from './SupplierAccountGroupSelect';
 import { displayPharmacyNumericInput, pharmacyNoSpinInputClass } from '../../utils/pharmacyUnits';
 
 export const SUPPLIER_FORM_STEPS = [
@@ -135,7 +136,7 @@ export default function SupplierFormFields({ form, onChange, activeStep = 0 }) {
           <Grid>
             <F label="Ledger Name *" colSpan={2}><Input value={form.name || ''} onChange={(e) => set('name', e.target.value)} /></F>
             <F label="Station"><Input value={form.station} onChange={(e) => set('station', e.target.value)} /></F>
-            <F label="Account Group"><Input value={form.account_group} onChange={(e) => set('account_group', e.target.value)} /></F>
+            <F label="Account Group"><SupplierAccountGroupSelect value={form.account_group} onChange={(v) => set('account_group', v)} /></F>
             <F label="Balancing Method">
               <Sel value={form.balancing_method} onChange={(v) => set('balancing_method', v)}
                 options={[['bill_by_bill', 'Bill by Bill'], ['on_account', 'On Account']]} />

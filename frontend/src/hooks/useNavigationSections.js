@@ -156,12 +156,17 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
       add(items, make('Lab Packages', Package, '/dashboard/reception/packages'));
       add(items, make('Lab Orders', TestTube, '/dashboard/reception/lab-orders'));
     }
+    add(items, make('Day Book', BookOpen, '/dashboard/reception/day-book'));
+    if (enabledModules.pharmacy) {
+      add(items, make('H1 Report', Pill, '/dashboard/reception/h1-report'));
+    }
     add(items, make('Expenses', Wallet, '/dashboard/reception/expenses'));
     if (items.length > 0) sections.push({ label: 'Outpatient', items });
   }
 
   if (hasRole('frontdesk') && !hasAnyRole('receptionist', 'hospital_admin', 'super_admin')) {
     const items = [];
+    add(items, make('Day Book', BookOpen, '/dashboard/reception/day-book'));
     add(items, make('Expenses', Wallet, '/dashboard/reception/expenses'));
     if (items.length > 0) sections.push({ label: 'Front desk', items });
   }
@@ -175,6 +180,7 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
     add(items, make('Bills', Receipt, '/dashboard/billing'));
     add(items, make('Referrals', Share2, '/dashboard/billing/referrals'));
     if (hasRole('billing_admin') && !hasAnyRole('hospital_admin', 'super_admin', 'receptionist')) {
+      add(items, make('Day Book', BookOpen, '/dashboard/reception/day-book'));
       add(items, make('Expenses', Wallet, '/dashboard/reception/expenses'));
     }
     if (hasAnyRole('hospital_admin', 'super_admin', 'billing_admin')) {
