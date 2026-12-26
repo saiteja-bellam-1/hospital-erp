@@ -27,6 +27,7 @@ import { canSeeLabTestRates, normalizeUserRoles } from '../../hooks/useNavigatio
 import { useToast } from '../../hooks/use-toast';
 import { printPdfFromUrl } from '../../utils/printPdf';
 import DischargeSummaryEditor from './inpatient/DischargeSummaryEditor';
+import CaseSheetEditorDialog from './inpatient/CaseSheetEditorDialog';
 import DischargeSummaryPreviewCard from './inpatient/discharge/DischargeSummaryPreviewCard';
 import { DISCHARGE_SUMMARY_STATUS } from './inpatient/discharge/constants';
 import { enrichAdmissionsWithSummaryStatus, prepareDischargeSummaryEdit, summaryIsReadyForPrint } from './inpatient/discharge/dischargeSummaryUtils';
@@ -85,6 +86,7 @@ const DoctorDashboard = () => {
   const [inpatientLabAvailableTests, setInpatientLabAvailableTests] = useState([]);
   const [inpatientLabSearch, setInpatientLabSearch] = useState('');
   const [showDischargeSummaryEditor, setShowDischargeSummaryEditor] = useState(false);
+  const [showCaseSheetEditor, setShowCaseSheetEditor] = useState(false);
   const [inpatientDoctorsList, setInpatientDoctorsList] = useState([]);
 
   // Preview state
@@ -2015,6 +2017,9 @@ const DoctorDashboard = () => {
                     <Button size="sm" variant="outline" onClick={openInpatientLabDialog}>
                       <TestTube className="h-3.5 w-3.5 mr-1" /> Order Lab Test
                     </Button>
+                    <Button size="sm" variant="outline" onClick={() => setShowCaseSheetEditor(true)}>
+                      <ClipboardList className="h-3.5 w-3.5 mr-1" /> Case Sheet
+                    </Button>
                   </>
                 )}
                 <Button
@@ -3112,6 +3117,14 @@ const DoctorDashboard = () => {
           </div>
         </DialogContent>
       </Dialog>
+
+      <CaseSheetEditorDialog
+        open={showCaseSheetEditor && !!wardRoundAdmission}
+        onClose={() => setShowCaseSheetEditor(false)}
+        admissionId={wardRoundAdmission?.id}
+        admissionLabel={wardRoundAdmission?.patient_name}
+        onSaved={refreshManageAdmission}
+      />
 
       <DischargeSummaryEditor
         open={showDischargeSummaryEditor && !!wardRoundAdmission}

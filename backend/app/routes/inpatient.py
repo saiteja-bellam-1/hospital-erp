@@ -530,7 +530,7 @@ class AdmissionCancelRequest(BaseModel):
 
 class AdmissionCompleteRequest(BaseModel):
     # Reception clicked "Hand off to doctor / nurse": admit now and let the
-    # clinical team fill the case sheet afterwards (Discharge Summary editor).
+    # clinical team fill the case sheet afterwards (Operations → Docs → Case Sheet).
     case_sheet_handoff: bool = False
 
 class AdmissionUpdate(BaseModel):
@@ -849,6 +849,8 @@ class AdmissionCaseSheetResponse(BaseModel):
     provisional_diagnosis: Optional[str] = None
     physical_examination_notes: Optional[str] = None
     findings_at_admission: Optional[str] = None
+    # Why the case sheet cannot be edited right now; None when it can.
+    locked_reason: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -2409,6 +2411,23 @@ def _missing_case_sheet_fields(summary: Optional[AdmissionDischargeSummary]) -> 
     ]
 
 
+def _case_sheet_locked_reason(
+    admission: Admission, summary: Optional[AdmissionDischargeSummary],
+) -> Optional[str]:
+    if admission.status not in ("draft", "admitted"):
+        return "Case sheet can only be edited for draft or active admissions"
+    if summary and summary.status == "locked":
+        return "Discharge summary is locked after discharge"
+    if summary and summary.status == "ready":
+        # These fields print on the finalized summary, so they must not
+        # change (or un-finalize it) without the doctor reopening it.
+        return (
+            "The discharge summary is already finalized. "
+            "A doctor must reopen it before the case sheet can be changed."
+        )
+    return None
+
+
 def _case_sheet_response(
     admission: Admission,
     summary: Optional[AdmissionDischargeSummary] = None,
@@ -2424,6 +2443,7 @@ def _case_sheet_response(
             provisional_diagnosis=summary.provisional_diagnosis,
             physical_examination_notes=summary.physical_examination_notes,
             findings_at_admission=summary.findings_at_admission,
+            locked_reason=_case_sheet_locked_reason(admission, summary),
         )
     # Prefill chief complaint from admission when no summary row yet
     cc = (admission.chief_complaint or admission.admission_reason or "").strip() or None
@@ -2431,6 +2451,7 @@ def _case_sheet_response(
         admission_id=admission.id,
         summary_id=None,
         chief_complaint=cc,
+        locked_reason=_case_sheet_locked_reason(admission, None),
     )
 
 
@@ -2470,15 +2491,13 @@ def upsert_admission_case_sheet(
     admission = _scoped_admission_query(db, current_user).filter(Admission.id == admission_id).first()
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
-    if admission.status not in ("draft", "admitted"):
-        raise HTTPException(
-            status_code=400,
-            detail="Case sheet can only be edited for draft or active admissions",
-        )
-
+    existing = db.query(AdmissionDischargeSummary).filter(
+        AdmissionDischargeSummary.admission_id == admission_id,
+    ).first()
+    locked_reason = _case_sheet_locked_reason(admission, existing)
+    if locked_reason:
+        raise HTTPException(status_code=400, detail=locked_reason)
     summary = _get_or_create_summary(db, admission_id)
-    if summary.status == "locked":
-        raise HTTPException(status_code=400, detail="Discharge summary is locked after discharge")
 
     update_data = data.model_dump(exclude_unset=True)
     for k in _CASE_SHEET_FIELDS:
@@ -2489,13 +2508,8 @@ def upsert_admission_case_sheet(
         cc = (update_data["chief_complaint"] or "").strip() or None
         admission.chief_complaint = cc
 
-    if not summary.written_by_id:
-        summary.written_by_id = current_user.id
-        summary.written_at = datetime.now()
-    # Keep as draft — full discharge summary finalize is separate
-    if summary.status != "locked":
-        summary.status = "draft"
-
+    # written_by stays unset: it names the discharge summary's author and can
+    # print as the consultant, so a nurse's case sheet must not claim it.
     db.commit()
     db.refresh(summary)
     log_action(
@@ -2650,13 +2664,21 @@ def complete_admission_draft(
             detail="Case sheet incomplete — a doctor or nurse must fill: " + ", ".join(missing),
         )
 
+    signed_forms = {
+        row[0] for row in db.query(Consent.consent_type).filter(
+            Consent.admission_id == admission_id, Consent.withdrawn_at.is_(None),
+        )
+    }
+    forms_pending = sorted(ADMISSION_WIZARD_CONSENT_TYPES - signed_forms)
+
     admission.status = "admitted"
     db.commit()
     if missing:
         log_action(
             db, current_user, "complete_admission", "inpatient", "Admission", admission.id,
             f"Completed admission {admission.admission_number} — case sheet handed off to doctor / nurse",
-            details={"case_sheet_handoff": True, "case_sheet_pending": missing},
+            details={"case_sheet_handoff": True, "case_sheet_pending": missing,
+                     "forms_pending": forms_pending},
         )
     else:
         log_action(db, current_user, "complete_admission", "inpatient", "Admission", admission.id,

@@ -281,6 +281,16 @@ class TestAdmissionCaseSheet:
         )
         assert cs.status_code == 200, cs.text
 
+        # The admission form is signed at the desk; the consent form is left
+        # for later ("Sign later & admit").
+        consents_url = f"/api/inpatient/admissions/{aid}/consents"
+        face = client.post(
+            consents_url,
+            json={"consent_type": "face_sheet", "patient_signature": "Handoff Case"},
+            headers=auth_headers,
+        )
+        assert face.status_code == 201, face.text
+
         # Without the flag the old rule still applies.
         blocked = client.post(
             f"/api/inpatient/admissions/{aid}/complete-admission",
@@ -296,6 +306,30 @@ class TestAdmissionCaseSheet:
         assert done.status_code == 200, done.text
         assert done.json()["status"] == "admitted"
 
+        from app.models.audit import AuditLog
+        session = TestSessionLocal()
+        try:
+            entry = session.query(AuditLog).filter_by(
+                action="complete_admission", resource_id=str(aid),
+            ).order_by(AuditLog.id.desc()).first()
+            assert "case_sheet_declaration" in str(entry.details)
+            assert "face_sheet" not in str(entry.details)
+        finally:
+            session.close()
+
+        # The pending form can be recorded once the patient is admitted.
+        late = client.post(
+            consents_url,
+            json={
+                "consent_type": "case_sheet_declaration", "signed_by": "guardian",
+                "guardian_name": "Asha Case", "patient_signature": "Asha Case",
+            },
+            headers=_nurse_headers(TestSessionLocal, seed_data),
+        )
+        assert late.status_code == 201, late.text
+        listed = client.get(consents_url, params={"active_only": True}, headers=auth_headers)
+        assert {c["consent_type"] for c in listed.json()} == {"face_sheet", "case_sheet_declaration"}
+
         # Clinicians can still fill the case sheet on the admitted patient.
         nurse_headers = _nurse_headers(TestSessionLocal, seed_data)
         later = client.put(
@@ -309,6 +343,40 @@ class TestAdmissionCaseSheet:
         )
         assert later.status_code == 200, later.text
         assert later.json()["chief_complaint"] == "Abdominal pain"
+        assert later.json()["locked_reason"] is None
+
+        # A nurse's case sheet does not make them the summary's author.
+        url = f"/api/inpatient/admissions/{aid}/discharge-summary"
+        assert client.get(url, headers=auth_headers).json()["written_by_name"] is None
+
+        # Once the doctor finalizes the summary, the case sheet is frozen
+        # until it is reopened — an edit must not un-finalize it.
+        from app.models.inpatient import AdmissionDischargeSummary
+
+        def summary_status(new=None):
+            session = TestSessionLocal()
+            try:
+                row = session.query(AdmissionDischargeSummary).filter_by(admission_id=aid).one()
+                if new:
+                    row.status = new
+                    session.commit()
+                return row.status
+            finally:
+                session.close()
+
+        cs_url = f"/api/inpatient/admissions/{aid}/admission-case-sheet"
+        summary_status("ready")
+        frozen = client.put(cs_url, json={"past_history": "Changed"}, headers=nurse_headers)
+        assert frozen.status_code == 400, frozen.text
+        assert "reopen" in frozen.json()["detail"]
+        assert summary_status() == "ready"
+        shown = client.get(cs_url, headers=nurse_headers).json()
+        assert shown["past_history"] == "Nil"
+        assert "reopen" in shown["locked_reason"]
+
+        assert client.post(f"{url}/reopen", headers=auth_headers).status_code == 200
+        again = client.put(cs_url, json={"past_history": "Changed"}, headers=nurse_headers)
+        assert again.status_code == 200, again.text
 
 
 def _nurse_headers(TestSessionLocal, seed_data):

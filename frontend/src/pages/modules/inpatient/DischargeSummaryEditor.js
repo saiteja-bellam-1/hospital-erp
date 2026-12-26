@@ -256,16 +256,11 @@ const DischargeSummaryEditor = ({
   }, [open, admissionId]);
 
   const buildPayload = () => ({
-    chief_complaint: form.chief_complaint || null,
-    provisional_diagnosis: form.provisional_diagnosis || null,
+    // Case sheet fields are left out: they are edited in Operations → Docs, and
+    // sending this form's copy could overwrite a newer entry.
     primary_diagnosis: form.primary_diagnosis || null,
-    past_history: form.past_history || null,
-    family_history: form.family_history || null,
-    present_medical_history: form.present_medical_history || null,
-    physical_examination_notes: form.physical_examination_notes || null,
     include_admission_vitals: form.include_admission_vitals !== false,
     emergency_instructions: form.emergency_instructions || null,
-    findings_at_admission: form.findings_at_admission || null,
     investigations_summary: form.investigations_summary || null,
     course_in_hospital: form.course_in_hospital || null,
     procedure_notes: form.procedure_notes || null,
@@ -693,10 +688,17 @@ const DischargeSummaryEditor = ({
     if (step === 2) {
       const hpiVisible = hasStandard('chief_complaints_hpi');
       return (
+        <div className="space-y-4">
+        {!locked && (
+          <div className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+            Complaints and history come from the case sheet and are read-only here. To change them, use
+            <b> Case Sheet → Edit</b> in the admission&apos;s Operations → Docs tab.
+          </div>
+        )}
         <CaseSheetClinicalFields
           values={form}
-          onChange={(patch) => update(patch)}
-          disabled={locked}
+          disabled
+          includeAdmissionVitalsDisabled={locked}
           visible={{
             chief_complaint: hpiVisible,
             present_medical_history: hpiVisible,
@@ -719,8 +721,7 @@ const DischargeSummaryEditor = ({
           showIncludeAdmissionVitals={hasStandard('physical_examination')}
           includeAdmissionVitals={form.include_admission_vitals}
           onIncludeAdmissionVitalsChange={(checked) => update({ include_admission_vitals: checked })}
-          chiefComplaintPlaceholder="Pre-filled from admission when available"
-          physicalExamPlaceholder="Systemic examination notes; admission vitals are auto-included on print when enabled"
+          physicalExamPlaceholder=""
           afterProvisional={hasStandard('primary_diagnosis') ? (
             <Section title={`${standardLabel('primary_diagnosis', 'Primary Diagnosis')}${primaryRequired ? ' *' : ''}`}>
               <Textarea rows={2} disabled={locked} value={form.primary_diagnosis}
@@ -729,6 +730,7 @@ const DischargeSummaryEditor = ({
             </Section>
           ) : null}
         />
+        </div>
       );
     }
 

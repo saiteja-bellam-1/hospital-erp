@@ -36,6 +36,9 @@ import { canAccessDischargeCheckout, prepareDischargeSummaryEdit, summaryIsReady
 import DischargeHistory from './inpatient/discharge/DischargeHistory';
 import CanteenOrderPanel from './canteen/CanteenOrderPanel';
 import DischargeSummaryEditor from './inpatient/DischargeSummaryEditor';
+import CaseSheetEditorDialog from './inpatient/CaseSheetEditorDialog';
+import RecordAdmissionFormDialog from './inpatient/RecordAdmissionFormDialog';
+import { missingCaseSheetFields } from './inpatient/CaseSheetClinicalFields';
 import DischargeSummaryTemplatePage from './inpatient/DischargeSummaryTemplatePage';
 import { useFinanceOverride, FinanceRowActions } from './inpatient/AdminFinanceOverrides';
 import { useAdminRecordOverride } from '../../components/inpatient/AdminRecordOverride';
@@ -48,7 +51,7 @@ import {
   ClipboardList, LayoutDashboard, Scissors, Shield, Upload, Download, Paperclip,
   HeartPulse, Pill, AlertTriangle, Check, XCircle, Wallet, Package, Receipt, FileCheck, Building2,
   Sparkles, CalendarDays, ArrowRightLeft, UserPlus, FileSignature, AlertOctagon, RotateCcw, Skull,
-  CalendarRange, Printer, Wrench, Eye, Maximize2, Minimize2
+  CalendarRange, Printer, Wrench, Eye, Maximize2, Minimize2, Pencil,
 } from 'lucide-react';
 import axios from 'axios';
 import { getMyPermissions } from '../../utils/myPermissions';
@@ -198,6 +201,8 @@ const InpatientModule = () => {
   }), [isAdminLike, hasCheckoutDeskRole, ip]);
   const canShowDischarge = canAccessCheckout && (ip('discharge_patients') || hasCheckoutDeskRole);
   const canWriteDischargeSummary = ip('write_discharge_summary');
+  const canRecordAdmissionForms = ip('admit_patients') || ip('record_consent');
+  const canEditCaseSheet = canWriteDischargeSummary || ip('manage_nursing_notes');
   const isClinicalDischargeOnly = canWriteDischargeSummary && !canAccessCheckout;
   const defaultVisitType = isNurseOnly ? 'nurse_visit' : 'doctor_visit';
   // activeTab is derived from the URL — when the user clicks a nav item the
@@ -488,6 +493,9 @@ const InpatientModule = () => {
 
   // Phase 4: Consents
   const [consents, setConsents] = useState([]);
+  const [caseSheet, setCaseSheet] = useState(null);
+  const [showCaseSheetEditor, setShowCaseSheetEditor] = useState(false);
+  const [recordingForm, setRecordingForm] = useState(null);
   const [consentTemplates, setConsentTemplates] = useState([]);
   const [showConsentDialog, setShowConsentDialog] = useState(false);
   const [consentForm, setConsentForm] = useState({ consent_type: 'surgical', template_id: '', procedure_name: '', doctor_id: '', risks_explained: '', patient_signature: '', signed_by: 'patient', guardian_name: '', guardian_relationship: '', witness_name: '', witness_signature: '', notes: '' });
@@ -1655,6 +1663,19 @@ const InpatientModule = () => {
   }, [activityAdmission?.id, refreshActivitySummary]);
 
   const activitySummaryStatus = activitySummary?.status ?? (activityAdmission ? 'missing' : null);
+
+  // Case sheet status for the Docs tab. Re-read when the discharge summary is
+  // finalized / reopened, because that locks / unlocks the case sheet.
+  const activityAdmissionId = activityAdmission?.id;
+  useEffect(() => {
+    setCaseSheet(null);
+    if (!activityAdmissionId || !canEditCaseSheet || activityTab !== 'docs') return undefined;
+    let alive = true;
+    axios.get(`/api/inpatient/admissions/${activityAdmissionId}/admission-case-sheet`)
+      .then((res) => { if (alive) setCaseSheet(res.data); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [activityAdmissionId, canEditCaseSheet, activityTab, activitySummaryStatus]);
 
   const openActivitySummaryEditor = async () => {
     if (!activityAdmission) return;
@@ -5028,6 +5049,7 @@ const InpatientModule = () => {
                           const forms = [
                             {
                               key: 'admission_form',
+                              consentType: 'face_sheet',
                               title: 'Admission Form',
                               subtitle: 'Patient identification + responsible person',
                               consent: faceConsent,
@@ -5037,6 +5059,7 @@ const InpatientModule = () => {
                             },
                             {
                               key: 'consent_form',
+                              consentType: 'case_sheet_declaration',
                               title: 'Consent Form',
                               subtitle: 'General consent for treatment',
                               consent: generalConsent,
@@ -5050,6 +5073,11 @@ const InpatientModule = () => {
                               subtitle: 'Clinical complaints & history at admission',
                               consent: null,
                               alwaysAvailable: true,
+                              pending: !!caseSheet && missingCaseSheetFields(caseSheet).length > 0,
+                              lockedReason: caseSheet?.locked_reason,
+                              onEdit: canEditCaseSheet && caseSheet
+                                ? () => setShowCaseSheetEditor(true)
+                                : null,
                               onPrint: () => handlePrintAdmissionCaseSheet(activityAdmission.id),
                             },
                           ];
@@ -5076,11 +5104,14 @@ const InpatientModule = () => {
                                                 {f.alwaysAvailable ? 'printable' : 'signed'}
                                               </Badge>
                                             )}
+                                            {f.pending && (
+                                              <Badge className="bg-amber-100 text-amber-800 text-xs">to be completed</Badge>
+                                            )}
                                             {withdrawn && (
                                               <Badge className="bg-orange-100 text-orange-800 text-xs">withdrawn</Badge>
                                             )}
                                             {!available && (
-                                              <Badge className="bg-gray-100 text-gray-600 text-xs">not recorded</Badge>
+                                              <Badge className="bg-amber-100 text-amber-800 text-xs">signature pending</Badge>
                                             )}
                                             {f.consent?.signed_at && (
                                               <span>{new Date(f.consent.signed_at).toLocaleDateString()}</span>
@@ -5088,10 +5119,30 @@ const InpatientModule = () => {
                                           </div>
                                         </div>
                                       </div>
-                                      <div className="shrink-0">
+                                      <div className="shrink-0 flex items-center gap-2">
+                                        {f.onEdit && (
+                                          <Button
+                                            variant={f.pending && !f.lockedReason ? 'default' : 'outline'}
+                                            size="sm"
+                                            onClick={f.onEdit}
+                                            title={f.lockedReason || `Edit ${f.title}`}
+                                          >
+                                            {f.lockedReason
+                                              ? <><Eye className="h-4 w-4 mr-1" /> View</>
+                                              : <><Pencil className="h-4 w-4 mr-1" /> Edit</>}
+                                          </Button>
+                                        )}
                                         {available ? (
                                           <Button variant="outline" size="sm" onClick={f.onPrint} title="Print / Preview">
                                             <Printer className="h-4 w-4 mr-1" /> Print
+                                          </Button>
+                                        ) : canRecordAdmissionForms && activityAdmission.status === 'admitted' ? (
+                                          <Button
+                                            size="sm"
+                                            onClick={() => setRecordingForm({ type: f.consentType, title: f.title })}
+                                            title={`Print and record the signed ${f.title}`}
+                                          >
+                                            <FileSignature className="h-4 w-4 mr-1" /> Record
                                           </Button>
                                         ) : (
                                           <span className="text-xs text-gray-400 px-2">Not recorded</span>
@@ -9713,6 +9764,24 @@ const InpatientModule = () => {
           </div>
         </DialogContent>
       </Dialog>
+
+      <RecordAdmissionFormDialog
+        form={activityAdmission ? recordingForm : null}
+        admission={activityAdmission}
+        onClose={() => setRecordingForm(null)}
+        onRecorded={() => fetchConsents(activityAdmission.id)}
+      />
+
+      <CaseSheetEditorDialog
+        open={showCaseSheetEditor && !!activityAdmission}
+        onClose={() => setShowCaseSheetEditor(false)}
+        admissionId={activityAdmission?.id}
+        admissionLabel={activityAdmission?.patient_name}
+        onSaved={(data) => {
+          setCaseSheet(data);
+          refreshActivitySummary(activityAdmission?.id);
+        }}
+      />
 
       <DischargeSummaryEditor
         open={showActivitySummaryEditor && !!activityAdmission}

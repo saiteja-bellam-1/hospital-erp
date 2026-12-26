@@ -4,7 +4,8 @@ import { Textarea } from '../../../components/ui/textarea';
 /**
  * Shared Complaints & History fields used by:
  * - Admit wizard Case Sheet step
- * - Discharge summary editor step 2
+ * - Case sheet editor (Operations → Docs, doctor / nurse ward screens)
+ * - Discharge summary editor step 2 (read-only)
  *
  * `visible` / `labels` let the discharge editor gate by template blocks.
  */
@@ -76,6 +77,7 @@ const CaseSheetClinicalFields = ({
   showIncludeAdmissionVitals = false,
   includeAdmissionVitals,
   onIncludeAdmissionVitalsChange,
+  includeAdmissionVitalsDisabled = disabled,
   chiefComplaintPlaceholder,
   physicalExamPlaceholder = 'Systemic examination notes',
   /** Rendered after provisional diagnosis (e.g. primary diagnosis in discharge editor). */
@@ -168,7 +170,7 @@ const CaseSheetClinicalFields = ({
             <label className="flex items-center gap-2 text-xs text-gray-600 mt-1">
               <input
                 type="checkbox"
-                disabled={disabled}
+                disabled={includeAdmissionVitalsDisabled}
                 checked={includeAdmissionVitals !== false}
                 onChange={(e) => onIncludeAdmissionVitalsChange?.(e.target.checked)}
               />

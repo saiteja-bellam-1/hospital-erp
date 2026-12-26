@@ -20,12 +20,14 @@ import {
   Plus,
   Eye,
   Pill,
+  ClipboardList,
 } from 'lucide-react';
 import axios from 'axios';
 import { getEnabledModules } from '../../utils/enabledModules';
 import { localDateString } from '../../utils/localDate';
 import VitalsForm from '../../components/vitals/VitalsForm';
 import NurseAdministrationNote from '../../components/inpatient/NurseAdministrationNote';
+import CaseSheetEditorDialog from './inpatient/CaseSheetEditorDialog';
 
 const NurseDashboard = () => {
   const { toast } = useToast();
@@ -50,6 +52,7 @@ const NurseDashboard = () => {
   const [myPatientsShift, setMyPatientsShift] = useState('');
   const [medsAdmission, setMedsAdmission] = useState(null);
   const [admissionMeds, setAdmissionMeds] = useState([]);
+  const [caseSheetAdmission, setCaseSheetAdmission] = useState(null);
   const [medsLoading, setMedsLoading] = useState(false);
 
   // Load initial data
@@ -501,6 +504,9 @@ const NurseDashboard = () => {
                               <td className="py-2 text-sm text-gray-600">{mp.assignment_notes || '—'}</td>
                               <td className="py-2">
                                 <div className="flex gap-1">
+                                  <Button size="sm" variant="outline" onClick={() => setCaseSheetAdmission({ id: mp.admission_id, patient_name: mp.patient_name })}>
+                                    <ClipboardList className="h-3 w-3 mr-1" /> Case Sheet
+                                  </Button>
                                   <Button size="sm" variant="outline" onClick={() => openMedicines(mp)}>
                                     <Pill className="h-3 w-3 mr-1" /> Medicines
                                   </Button>
@@ -543,6 +549,9 @@ const NurseDashboard = () => {
                             <td className="py-2 text-sm">{adm.admission_date ? Math.max(1, Math.floor((Date.now() - new Date(adm.admission_date).getTime()) / 86400000)) : 0}</td>
                             <td className="py-2">
                               <div className="flex gap-1">
+                                <Button size="sm" variant="outline" onClick={() => setCaseSheetAdmission(adm)}>
+                                  <ClipboardList className="h-3 w-3 mr-1" /> Case Sheet
+                                </Button>
                                 <Button size="sm" variant="outline" onClick={() => openMedicines(adm)}>
                                   <Pill className="h-3 w-3 mr-1" /> Medicines
                                 </Button>
@@ -638,6 +647,13 @@ const NurseDashboard = () => {
           </form>
         </DialogContent>
       </Dialog>
+
+      <CaseSheetEditorDialog
+        open={!!caseSheetAdmission}
+        onClose={() => setCaseSheetAdmission(null)}
+        admissionId={caseSheetAdmission?.id}
+        admissionLabel={caseSheetAdmission?.patient_name}
+      />
 
       {/* Vitals Recording Dialog — fields driven by hospital Print Settings */}
       <VitalsForm

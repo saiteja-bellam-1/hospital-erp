@@ -106,7 +106,7 @@ const EMPTY_DRAFT = {
   admission_id: '',
   admission_number: '',
   activated: false,
-  // Reception clicked "Hand off to doctor / nurse": admitted without case sheet.
+  // Reception clicked "Hand off to doctor / nurse": case sheet is filled after admission.
   case_sheet_handoff: false,
   face_sheet_signed: false,
   case_sheet_signed: false,
@@ -508,7 +508,7 @@ const AdmitPatientWizard = ({
   const validateDeclarations = () => {
     if (!draft.face_sheet_signed) return 'Admission Form must be marked signed.';
     if (!draft.case_sheet_signed) return 'Consent Form must be marked signed.';
-    if (!draft.case_sheet_printed) return 'Case Sheet must be marked printed.';
+    if (!draft.case_sheet_handoff && !draft.case_sheet_printed) return 'Case Sheet must be marked printed.';
     return null;
   };
 
@@ -734,38 +734,26 @@ const AdmitPatientWizard = ({
     return missing.length ? `Fill in: ${missing.join(', ')}.` : null;
   };
 
-  // Reception's exit after the bed is assigned: keep whatever case-sheet text
-  // was entered and make the admission active (status "admitted") right away,
-  // skipping the case sheet and declarations. The doctor / nurse fills the
-  // case sheet from the admission's Discharge Summary; consents can be
-  // recorded from the admission afterwards.
+  // Reception leaves the case sheet to the doctor / nurse: keep whatever text
+  // was entered and go on to the declarations, which are signed at the desk.
+  // The case sheet is filled later from the admission's Operations → Docs tab.
   const handOffDraft = async () => {
     if (!draft.admission_id || !draft.activated) return;
     setSaving(true);
     try {
-      const admissionId = parseInt(draft.admission_id, 10);
       if (hasAnyCaseSheetContent()) {
         await axios.put(
-          `/api/inpatient/admissions/${admissionId}/admission-case-sheet`,
+          `/api/inpatient/admissions/${parseInt(draft.admission_id, 10)}/admission-case-sheet`,
           caseSheetPayload(),
         );
       }
-      await axios.post(`/api/inpatient/admissions/${admissionId}/complete-admission`, {
-        case_sheet_handoff: true,
-      });
-      try { localStorage.removeItem(DRAFT_KEY); } catch {}
       update({ case_sheet_handoff: true });
-      toast({
-        title: 'Patient admitted',
-        description: `${draft.admission_number || 'Admission'} is active. Case sheet handed off — a doctor or nurse completes it from the admission's Discharge Summary.`,
-      });
-      onCreated?.({ id: admissionId, admission_number: draft.admission_number });
-      setStep(6);
+      setStep(5);
     } catch (err) {
       const detail = err.response?.data?.detail;
       const msg = typeof detail === 'string'
         ? detail
-        : (detail?.message || 'Failed to hand off the admission');
+        : (detail?.message || 'Failed to hand off the case sheet');
       toast({ variant: 'destructive', title: 'Error', description: msg });
     } finally {
       setSaving(false);
@@ -788,6 +776,7 @@ const AdmitPatientWizard = ({
         `/api/inpatient/admissions/${draft.admission_id}/admission-case-sheet`,
         caseSheetPayload(),
       );
+      update({ case_sheet_handoff: false });
       setStep(5);
     } catch (err) {
       const detail = err.response?.data?.detail;
@@ -800,20 +789,23 @@ const AdmitPatientWizard = ({
     }
   };
 
-  const finishDeclarations = async () => {
-    const csErr = validateCaseSheet();
+  // `signLater` (hand-off only, e.g. an emergency): admit now, record the forms
+  // already marked signed, and leave the rest pending in Operations → Docs.
+  const finishDeclarations = async ({ signLater = false } = {}) => {
+    const handoff = draft.case_sheet_handoff;
+    const csErr = handoff ? null : validateCaseSheet();
     if (csErr) {
       toast({ variant: 'destructive', title: 'Case sheet incomplete', description: csErr });
       setStep(4);
       return;
     }
-    const err = validateDeclarations();
+    const err = signLater ? null : validateDeclarations();
     if (err) { toast({ variant: 'destructive', title: 'Cannot finish', description: err }); return; }
     if (!draft.admission_id) {
       toast({ variant: 'destructive', title: 'No admission', description: 'Create the admission first.' });
       return;
     }
-    if (!faceTpl || !caseTpl) {
+    if ((draft.face_sheet_signed && !faceTpl) || (draft.case_sheet_signed && !caseTpl)) {
       toast({
         variant: 'destructive',
         title: 'Templates missing',
@@ -824,7 +816,13 @@ const AdmitPatientWizard = ({
     setSaving(true);
     try {
       const admissionId = parseInt(draft.admission_id, 10);
+      // A retry after a failed step must not record the same form twice.
+      const recorded = await axios.get(
+        `/api/inpatient/admissions/${admissionId}/consents`, { params: { active_only: true } },
+      ).then((r) => r.data || []).catch(() => []);
       const recordConsent = async (template, reservedDocNumber, label) => {
+        const existing = recorded.find((c) => c.consent_type === template.consent_type);
+        if (existing) return existing;
         try {
           const res = await axios.post(`/api/inpatient/admissions/${admissionId}/consents`, {
             consent_type: template.consent_type,
@@ -844,27 +842,36 @@ const AdmitPatientWizard = ({
           throw new Error(msg);
         }
       };
-      const faceConsent = await recordConsent(faceTpl, draft.face_sheet_doc_number, 'admission form');
-      const caseConsent = await recordConsent(caseTpl, draft.case_sheet_doc_number, 'consent form');
+      const faceConsent = draft.face_sheet_signed
+        ? await recordConsent(faceTpl, draft.face_sheet_doc_number, 'admission form') : null;
+      const caseConsent = draft.case_sheet_signed
+        ? await recordConsent(caseTpl, draft.case_sheet_doc_number, 'consent form') : null;
 
-      await axios.post(`/api/inpatient/admissions/${admissionId}/complete-admission`);
+      await axios.post(`/api/inpatient/admissions/${admissionId}/complete-admission`, {
+        case_sheet_handoff: handoff,
+      });
 
       try { localStorage.removeItem(DRAFT_KEY); } catch {}
       update({
         face_consent_id: faceConsent?.id ? String(faceConsent.id) : '',
         case_consent_id: caseConsent?.id ? String(caseConsent.id) : '',
       });
+      const pending = [
+        !faceConsent && 'Admission Form', !caseConsent && 'Consent Form', handoff && 'Case Sheet',
+      ].filter(Boolean);
       toast({
         title: 'Patient admitted',
-        description: draft.require_acceptance
+        description: pending.length
+          ? `Still to complete in Operations → Docs: ${pending.join(', ')}.${draft.require_acceptance ? ' Awaiting IP doctor acceptance.' : ''}`
+          : draft.require_acceptance
           ? 'Awaiting IP doctor acceptance. Preview or download the documents on the next step.'
           : 'Admission complete. Preview or download the documents on the next step.',
       });
       onCreated?.({ id: admissionId, admission_number: draft.admission_number });
       setStep(6);
     } catch (err) {
-      const msg = err.message
-        || (typeof err.response?.data?.detail === 'string' ? err.response.data.detail : null)
+      const msg = (typeof err.response?.data?.detail === 'string' ? err.response.data.detail : null)
+        || err.message
         || 'Failed to record declarations';
       toast({ variant: 'destructive', title: 'Error', description: msg });
     } finally {
@@ -1332,9 +1339,9 @@ const AdmitPatientWizard = ({
               required to complete the admission.
             </p>
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              Not filled at the desk? Use <b>Hand off to doctor / nurse</b> — the admission becomes
-              active right away (case sheet and declarations skipped), and a doctor or nurse fills the
-              case sheet afterwards from the admission&apos;s Discharge Summary.
+              Not filled at the desk? Use <b>Hand off to doctor / nurse</b> — you go on to the
+              declarations, and a doctor or nurse fills the case sheet after admission from the
+              admission&apos;s Operations → Docs tab.
             </div>
             <CaseSheetClinicalFields
               values={draft}
@@ -1355,7 +1362,10 @@ const AdmitPatientWizard = ({
               </div>
             )}
             <p className="text-sm text-gray-700">
-              Mark the Admission Form, Consent Form, and Case Sheet once they are signed.
+              {draft.case_sheet_handoff
+                ? 'Mark the Admission Form and Consent Form once they are signed. In an emergency, use Sign later to admit now and record them afterwards from Operations → Docs.'
+                : 'Mark the Admission Form, Consent Form, and Case Sheet once they are signed.'}
+              {' '}
               Preview is available here. Downloads are collected together after the admission is complete.
             </p>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1387,11 +1397,25 @@ const AdmitPatientWizard = ({
                 referringDoctorId={draft.referring_doctor_kind === 'internal' ? draft.referring_doctor_id : ''}
                 admissionReason={draft.admission_reason}
               />
-              <CaseSheetPrintCard
-                admissionId={draft.admission_id}
-                printed={draft.case_sheet_printed}
-                onToggle={v => update({ case_sheet_printed: v })}
-              />
+              {draft.case_sheet_handoff ? (
+                <div className="border-2 border-amber-200 bg-amber-50 rounded-lg p-3">
+                  <div className="flex items-start gap-2">
+                    <FileText className="h-5 w-5 text-amber-700" />
+                    <div className="flex-1">
+                      <div className="font-medium text-sm">Case Sheet</div>
+                      <div className="text-xs text-amber-900">
+                        Handed off to doctor / nurse. Not needed to complete the admission.
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <CaseSheetPrintCard
+                  admissionId={draft.admission_id}
+                  printed={draft.case_sheet_printed}
+                  onToggle={v => update({ case_sheet_printed: v })}
+                />
+              )}
             </div>
             {(!faceTpl || !caseTpl) && (
               <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded p-3 text-sm">
@@ -1450,8 +1474,14 @@ const AdmitPatientWizard = ({
                 <ChevronRight className="h-4 w-4 ml-1" />
               </Button>
             )}
+            {step === 5 && draft.case_sheet_handoff
+              && !(draft.face_sheet_signed && draft.case_sheet_signed) && (
+              <Button variant="outline" onClick={() => finishDeclarations({ signLater: true })} disabled={saving}>
+                Sign later &amp; admit
+              </Button>
+            )}
             {step === 5 && (
-              <Button onClick={finishDeclarations} disabled={saving}>
+              <Button onClick={() => finishDeclarations()} disabled={saving}>
                 {saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
                 Complete admission
               </Button>
