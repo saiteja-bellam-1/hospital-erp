@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { proto } from '@whiskeysockets/baileys';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { proto, initAuthCreds, useMultiFileAuthState } from '@whiskeysockets/baileys';
 import {
   shouldIgnoreJid, shouldSyncHistoryMessage, backoffMs, JidCache, shouldIdle, decodeMeta, encodeMeta, parseUrl,
   QR_IDLE_AFTER_MS, JID_FOUND_TTL_MS, JID_MISS_TTL_MS,
+  shouldWipeSession, statusAck, makeCredsSaver,
 } from '../lib.js';
 
 test('shouldIgnoreJid skips groups, broadcasts, status and channels only', () => {
@@ -96,4 +100,37 @@ test('history sync keeps only the small bootstrap parts', () => {
     assert.equal(shouldSyncHistoryMessage({ syncType: t }), false);
   }
   assert.equal(shouldSyncHistoryMessage(undefined), false);
+});
+
+test('saved login is erased only when the link itself is gone', () => {
+  assert.equal(shouldWipeSession(401), true);
+  assert.equal(shouldWipeSession(411), true);
+  // 500 = any stream error Baileys does not know; 405 = outdated client version
+  for (const code of [500, 405, 408, 428, 440, 503, 515, undefined]) {
+    assert.equal(shouldWipeSession(code, 99), false, `code ${code}`);
+  }
+  assert.equal(shouldWipeSession(403, 4), false);
+  assert.equal(shouldWipeSession(403, 5), true);
+});
+
+test('status stanzas are acked without an error code', () => {
+  const node = { tag: 'status', attrs: { id: 'AC1', from: '919876543210@s.whatsapp.net', type: 'media', offline: '0' } };
+  assert.deepEqual(statusAck(node), {
+    tag: 'ack', attrs: { id: 'AC1', to: '919876543210@s.whatsapp.net', class: 'status', type: 'media' },
+  });
+});
+
+test('saved creds are read back by Baileys, also after overlapping saves', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-auth-'));
+  try {
+    const creds = initAuthCreds();
+    const save = makeCredsSaver(path.join(dir, 'creds.json'), creds);
+    const first = save();
+    creds.me = { id: '919876543210:1@s.whatsapp.net' };
+    await Promise.all([first, save(), save()]);
+    assert.deepEqual(await fs.readdir(dir), ['creds.json']);
+    const { state } = await useMultiFileAuthState(dir);
+    assert.equal(state.creds.me.id, creds.me.id);
+    assert.deepEqual(Buffer.from(state.creds.noiseKey.private), Buffer.from(creds.noiseKey.private));
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

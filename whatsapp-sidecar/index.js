@@ -23,7 +23,7 @@ import QRCode from 'qrcode';
 import pino from 'pino';
 import {
   shouldIgnoreJid, shouldSyncHistoryMessage, backoffMs, JidCache, shouldIdle, decodeMeta, parseUrl,
-  QR_IDLE_AFTER_MS,
+  QR_IDLE_AFTER_MS, shouldWipeSession, statusAck, makeCredsSaver,
 } from './lib.js';
 
 // 4: POST /send-file (raw bytes), GET /status?watch=1, slot state "idle".
@@ -124,7 +124,7 @@ function describeClose(err) {
   switch (status) {
     case DisconnectReason.loggedOut: hint = 'The phone unlinked this device. Scan a new QR code.'; break;
     case DisconnectReason.connectionReplaced: hint = 'Another session using this number took over (opened elsewhere).'; break;
-    case DisconnectReason.badSession: hint = 'Saved session was corrupt; it has been cleared. Scan a new QR code.'; break;
+    case DisconnectReason.badSession: hint = 'WhatsApp dropped the connection. Reconnecting with the saved login.'; break;
     case DisconnectReason.multideviceMismatch: hint = 'Saved session is not compatible; it has been cleared. Scan a new QR code.'; break;
     case DisconnectReason.forbidden: hint = 'WhatsApp refused this number (it may be restricted or banned).'; break;
     case DisconnectReason.restartRequired: hint = 'Restarting after pairing (normal).'; break;
@@ -180,7 +180,7 @@ async function start(slot) {
     // Same on-disk folder format as before (existing links keep working); the
     // in-memory key cache avoids re-reading hundreds of small JSON files, each
     // of which Windows Defender would otherwise scan.
-    const { state: authState, saveCreds } = await useMultiFileAuthState(authDirFor(slot));
+    const { state: authState } = await useMultiFileAuthState(authDirFor(slot));
     const version = await resolveVersion();
     if (gen !== s.gen) return;
     s.creds = authState.creds;
@@ -206,7 +206,15 @@ async function start(slot) {
       //  enableRecentMessageCache: lets Baileys re-send a message when the
       //    patient's phone asks for a retry (decrypt failure); small LRU, 5 min.
     });
-    sock.ev.on('creds.update', saveCreds);
+    const saveCreds = makeCredsSaver(path.join(authDirFor(slot), 'creds.json'), authState.creds);
+    sock.ev.on('creds.update', () => {
+      if (gen !== s.gen) return; // replaced or unlinked: do not bring an erased login back
+      saveCreds().catch((e) => logErr(slot, 'could not save the login', e));
+    });
+    const { ws, sendNode } = sock;
+    ws.on('CB:status', (node) => {
+      sendNode(statusAck(node)).catch((e) => logErr(slot, 'status ack failed', e?.message || e));
+    });
   } catch (e) {
     // Without this the slot would sit in "connecting" forever.
     s.failures += 1;
@@ -246,8 +254,7 @@ async function start(slot) {
         return;
       }
       s.lastError = info;
-      if (code === DisconnectReason.loggedOut || code === DisconnectReason.badSession
-          || code === DisconnectReason.multideviceMismatch) {
+      if (code !== DisconnectReason.forbidden && shouldWipeSession(code)) {
         await wipe(slot);
         s.failures = 0;
         // Primary always offers a fresh QR; other slots wait until asked.
@@ -258,9 +265,9 @@ async function start(slot) {
       s.failures += 1;
       s.state = 'connecting';
       if (code === 405) await resolveVersion({ force: true });
-      // A stale saved session can also get 405/403 forever; after repeated
-      // failures clear it so a fresh QR is offered instead of looping.
-      if ((code === 405 || code === DisconnectReason.forbidden) && s.failures >= 5 && hasCreds(slot)) {
+      // A refused number (403) never recovers; after repeated failures clear it
+      // so a fresh QR is offered. Not on 405: that is the client version.
+      if (shouldWipeSession(code, s.failures) && hasCreds(slot)) {
         logErr(slot, `clearing saved session after ${s.failures} failures`);
         await wipe(slot);
       }

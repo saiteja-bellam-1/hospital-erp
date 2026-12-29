@@ -1,6 +1,9 @@
 // Pure helpers for the WhatsApp sidecar (no sockets, no timers) so they can be
 // unit-tested with `node --test`.
+import fs from 'node:fs/promises';
 import {
+  BufferJSON,
+  DisconnectReason,
   isJidGroup,
   isJidBroadcast,
   isJidStatusBroadcast,
@@ -23,6 +26,51 @@ const HST = proto.HistorySync.HistorySyncType;
 export const ESSENTIAL_HISTORY_TYPES = new Set([HST.INITIAL_BOOTSTRAP, HST.PUSH_NAME, HST.NON_BLOCKING_DATA]);
 export function shouldSyncHistoryMessage(msg) {
   return ESSENTIAL_HISTORY_TYPES.has(msg?.syncType);
+}
+
+// --------------------------------------------------------------------------
+// When to erase the saved login. Erasing forces a new QR scan, so only do it
+// when WhatsApp says the link itself is gone. In particular NOT on 500
+// (Baileys calls it badSession): Baileys also uses 500 for every stream error
+// it does not recognise, and the saved login is still valid then. A login that
+// really is unusable can be cleared from the settings page (Reset session).
+// --------------------------------------------------------------------------
+export function shouldWipeSession(code, failures = 0) {
+  if (code === DisconnectReason.loggedOut || code === DisconnectReason.multideviceMismatch) return true;
+  return code === DisconnectReason.forbidden && failures >= 5;
+}
+
+// Contacts' status updates can arrive as a top-level <status> stanza, which
+// Baileys 7.0.0-rc14 never acks. WhatsApp then drops the connection after ~50
+// minutes and redelivers it on every reconnect (Baileys issue #2858). No error
+// code on purpose: a rejection keeps the stanza pending on the server.
+export function statusAck({ attrs }) {
+  const ack = { id: attrs.id, to: attrs.from, class: 'status' };
+  for (const k of ['participant', 'recipient', 'type']) if (attrs[k]) ack[k] = attrs[k];
+  return { tag: 'ack', attrs: ack };
+}
+
+// Saves creds.json through a temp file + rename. Baileys overwrites it in
+// place, so closing the ERP mid-write (a hard kill on Windows) could leave a
+// truncated file, which Baileys silently treats as "never linked".
+export function makeCredsSaver(file, creds) {
+  let chain = Promise.resolve();
+  const save = async () => {
+    const tmp = `${file}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(creds, BufferJSON.replacer));
+    for (let attempt = 1; ; attempt += 1) {
+      try { await fs.rename(tmp, file); return; } catch (e) {
+        // Windows: antivirus may hold the file for a moment.
+        if (attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+        await new Promise((r) => { setTimeout(r, 50 * attempt); });
+      }
+    }
+  };
+  return () => {
+    const run = chain.then(save);
+    chain = run.catch(() => {}); // one failed save must not block the next
+    return run;
+  };
 }
 
 // 2s, 4s, 8s ... capped at 60s.
