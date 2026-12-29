@@ -110,27 +110,12 @@ const BillDetailDialog = ({ open, onClose, admission, onFinalized }) => {
     }
   };
 
-  // Fetch the bill PDF as a blob (so axios attaches auth headers), then
-  // hand the blob URL to the shared iframe-print helper.
-  const downloadPdf = async () => {
-    try {
-      const res = await axios.get(
-        `/api/inpatient/admissions/${admission.id}/bill/pdf`,
-        { responseType: 'blob', params: {} },
-      );
-      const url = URL.createObjectURL(res.data);
-      printPdfFromUrl(url);
-    } catch (err) {
-      let msg = 'Failed to download bill PDF';
-      try {
-        if (err.response?.data instanceof Blob) {
-          const text = await err.response.data.text();
-          const json = JSON.parse(text);
-          if (typeof json.detail === 'string') msg = json.detail;
-        }
-      } catch { /* keep generic */ }
-      toast({ variant: 'destructive', title: 'Error', description: msg });
-    }
+  const downloadPdf = () => {
+    printPdfFromUrl(`/api/inpatient/admissions/${admission.id}/bill/pdf`, {
+      title: `Bill — ${admission.patient_name || ''}`,
+      filename: `bill_${admission.admission_number || admission.id}.pdf`,
+      onError: (message) => toast({ variant: 'destructive', title: 'Error', description: message }),
+    });
   };
 
   return (

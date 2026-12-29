@@ -152,6 +152,10 @@ NEW_COLUMNS = [
     ("patient_visits", "family_updated", "BOOLEAN DEFAULT 0"),
     # Force-change-password flag (Installer Phase 1 — security baseline)
     ("users", "must_change_password", "BOOLEAN DEFAULT 0"),
+    # Sign-in lockout + super admin's unlock password
+    ("users", "failed_login_count", "INTEGER DEFAULT 0"),
+    ("users", "locked_until", "DATETIME"),
+    ("users", "unlock_password_hash", "VARCHAR(255)"),
     # B7 — Emergency / casualty workflow
     ("admissions", "triage_level", "INTEGER"),
     ("admissions", "chief_complaint", "TEXT"),
@@ -518,6 +522,7 @@ PERFORMANCE_INDEXES = [
     ("pharmacy_purchase_items", "ix_perf_purchase_items_purchase", "purchase_id"),
     ("pharmacy_purchases", "ix_perf_purchases_hosp_entry", "hospital_id, entry_date"),
     ("pharmacy_stock_ledger", "ix_perf_ledger_hosp_created", "hospital_id, created_at"),
+    ("pharmacy_stock_ledger", "ix_perf_ledger_hosp_store_created", "hospital_id, store_id, created_at"),
     ("medicines", "ix_perf_medicines_catalog", "hospital_id, is_active, is_hidden, name"),
     ("pharmacy_sales", "ix_perf_sales_hosp_ip", "hospital_id, patient_ip_id"),
     ("pharmacy_sales", "ix_perf_sales_hosp_phone", "hospital_id, patient_phone"),
@@ -791,6 +796,19 @@ def migrate():
         backfill_patient_referrals()
     except Exception as e:
         print(f"  Note (referral backfill): {e}")
+
+    # Inpatient temperatures typed in °F into the old °C box. Idempotent:
+    # a corrected reading no longer matches.
+    try:
+        from sqlalchemy.orm import Session
+        from app.services.vitals_repair import repair_fahrenheit_temperatures
+        # One real connection: a Session on the lazy engine proxy opens several and locks itself out.
+        with engine.connect() as conn, Session(bind=conn) as session:
+            fixed = repair_fahrenheit_temperatures(session)
+        if fixed:
+            print(f"  Corrected {fixed} inpatient temperature(s) stored in the wrong unit")
+    except Exception as e:
+        print(f"  Note (temperature correction): {e}")
 
     print("Migration complete.")
 

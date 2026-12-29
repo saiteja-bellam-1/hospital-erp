@@ -9,7 +9,8 @@ from datetime import datetime
 
 # Routes that have explicit log_action() in their handlers — skip here to avoid duplicates
 EXPLICIT_LOGGED = {
-    "/api/auth/login", "/api/patients", "/api/appointments",
+    "/api/auth/login", "/api/auth/recover-account", "/api/auth/unlock-password",
+    "/api/patients", "/api/appointments",
     "/api/lab/orders", "/api/admin/users", "/api/license/upload",
     "/api/backup/run", "/api/referrals",
 }

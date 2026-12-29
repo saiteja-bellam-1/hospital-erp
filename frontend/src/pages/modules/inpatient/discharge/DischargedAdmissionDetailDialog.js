@@ -9,6 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../../components
 import { Loader2 } from 'lucide-react';
 import DischargePrintBar from './DischargePrintBar';
 import DischargeSummaryEditor from '../DischargeSummaryEditor';
+import { storedTempToF } from '../../../../utils/bodyTemperature';
 import { printPdfFromUrl } from '../../../../utils/printPdf';
 import AdmissionRecordsPanel from '../../../../components/inpatient/AdmissionRecordsPanel';
 
@@ -207,9 +208,9 @@ const DischargedAdmissionDetailDialog = ({
                         {vitals.map(v => (
                           <tr key={v.id} className="border-b">
                             <td className="p-1.5">{formatDt(v.recorded_at)}</td>
-                            <td className="p-1.5">{v.blood_pressure || '—'}</td>
-                            <td className="p-1.5">{v.pulse ?? '—'}</td>
-                            <td className="p-1.5">{v.temperature ?? '—'}</td>
+                            <td className="p-1.5">{v.bp_systolic || v.bp_diastolic ? `${v.bp_systolic ?? '–'}/${v.bp_diastolic ?? '–'}` : '—'}</td>
+                            <td className="p-1.5">{v.heart_rate ?? '—'}</td>
+                            <td className="p-1.5">{v.temperature_c != null ? `${storedTempToF(v.temperature_c)}°F` : '—'}</td>
                             <td className="p-1.5">{v.spo2 ?? '—'}</td>
                           </tr>
                         ))}

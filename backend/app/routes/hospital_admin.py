@@ -32,6 +32,8 @@ from app.utils.paths import get_uploads_dir
 
 UPLOAD_DIR = os.path.join(get_uploads_dir(), "module-config")
 
+from app.utils.label_pdf_service import LabelPrintRequest, label_print_request
+
 router = APIRouter()
 
 # Pydantic models for API requests/responses
@@ -760,29 +762,10 @@ async def get_print_settings(
     return payload
 
 
-@router.get("/print-settings/test-label.pdf")
-async def download_test_label_pdf(
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
-    label_kind: Optional[str] = Query("pharmacy"),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Calibration sticker PDF (Code128 + 10 mm ruler) for thermal printer setup."""
-    from app.utils.label_pdf_service import (
-        build_label_pdf,
-        layout_overrides_from_params,
-        merge_label_layout,
-    )
+def _test_label(db, current_user, label_kind, label_request, as_html):
+    """One calibration sticker in every slot of the row, so a 2- or 3-across
+    roll can be checked edge to edge."""
+    from app.utils.label_pdf_service import label_response, merge_label_layout
     from app.utils.pdf_settings import (
         get_lab_label_settings,
         get_patient_file_label_settings,
@@ -796,99 +779,33 @@ async def download_test_label_pdf(
         base = get_patient_file_label_settings(db, current_user.hospital_id)
     else:
         base = get_pharmacy_label_settings(db, current_user.hospital_id)
-    layout = merge_label_layout(
-        base,
-        layout_overrides_from_params(
-            width_mm=width_mm,
-            height_mm=height_mm,
-            labels_per_row=labels_per_row,
-            labels_per_column=labels_per_column,
-            margin_top_mm=margin_top_mm,
-            margin_left_mm=margin_left_mm,
-            gutter_mm=gutter_mm,
-            sheet_mode=sheet_mode or "thermal",
-            sheet_width_mm=sheet_width_mm,
-            sheet_height_mm=sheet_height_mm,
-            dpi=dpi,
-        ),
-        single_label=True,
+    across = merge_label_layout(base, label_request.overrides).labels_per_row
+    return label_response(
+        [{}], base, label_request, "test",
+        as_html=as_html, quantities=[across], filename="test_label.pdf",
     )
-    pdf_bytes = build_label_pdf([{}], layout, "test")
-    return StreamingResponse(
-        BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": "inline; filename=test_label.pdf",
-            "Cache-Control": "no-store",
-            "X-Label-Layout-Version": "barcode-fit-v5",
-        },
-    )
+
+
+@router.get("/print-settings/test-label.pdf")
+async def download_test_label_pdf(
+    label_kind: Optional[str] = Query("pharmacy"),
+    label_request: LabelPrintRequest = Depends(label_print_request),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Calibration sticker PDF (barcode + 10 mm ruler) for label printer setup."""
+    return _test_label(db, current_user, label_kind, label_request, False)
 
 
 @router.get("/print-settings/test-label.html")
 async def download_test_label_html(
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
     label_kind: Optional[str] = Query("pharmacy"),
+    label_request: LabelPrintRequest = Depends(label_print_request),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Calibration sticker HTML (@page mm) for browser thermal print."""
-    from fastapi.responses import HTMLResponse
-    from app.utils.label_pdf_service import (
-        build_label_html,
-        layout_overrides_from_params,
-        merge_label_layout,
-    )
-    from app.utils.pdf_settings import (
-        get_lab_label_settings,
-        get_patient_file_label_settings,
-        get_pharmacy_label_settings,
-    )
-
-    kind = (label_kind or "pharmacy").strip().lower()
-    if kind == "lab":
-        base = get_lab_label_settings(db, current_user.hospital_id)
-    elif kind in ("patient_file", "patient"):
-        base = get_patient_file_label_settings(db, current_user.hospital_id)
-    else:
-        base = get_pharmacy_label_settings(db, current_user.hospital_id)
-    layout = merge_label_layout(
-        base,
-        layout_overrides_from_params(
-            width_mm=width_mm,
-            height_mm=height_mm,
-            labels_per_row=labels_per_row,
-            labels_per_column=labels_per_column,
-            margin_top_mm=margin_top_mm,
-            margin_left_mm=margin_left_mm,
-            gutter_mm=gutter_mm,
-            sheet_mode=sheet_mode or "thermal",
-            sheet_width_mm=sheet_width_mm,
-            sheet_height_mm=sheet_height_mm,
-            dpi=dpi,
-        ),
-        single_label=True,
-    )
-    if str(layout.sheet_mode).lower() == "avery":
-        raise HTTPException(
-            status_code=400,
-            detail="HTML thermal print is for roll labels; use the PDF test label for Avery",
-        )
-    html_body = build_label_html([{}], layout, "test")
-    return HTMLResponse(
-        content=html_body,
-        headers={"Cache-Control": "no-store", "X-Label-Layout-Version": "barcode-fit-v5"},
-    )
+    return _test_label(db, current_user, label_kind, label_request, True)
 
 
 @router.get("/vitals-config")
@@ -937,6 +854,7 @@ class PrintSettingsUpdate(BaseModel):
     show_patient_barcode_on_pdfs: Optional[bool] = None
     pdf_layout: Optional[dict] = None
     blank_rx_formats: Optional[list[BlankRxFormatIn]] = Field(None, min_length=1, max_length=8)
+    bill_paper: Optional[dict] = None
 
 
 class PrintSettingsPreviewRequest(BaseModel):
@@ -955,6 +873,7 @@ class PrintSettingsPreviewRequest(BaseModel):
     report_footer_overrides: Optional[dict[str, str]] = None
     pdf_layout: Optional[dict] = None
     blank_rx_sections: Optional[dict[str, bool]] = None  # set: preview a blank slip
+    bill_paper: Optional[dict] = None
 
 
 @router.post("/print-settings/preview")
@@ -1030,6 +949,7 @@ async def preview_print_settings(
         report_footer_overrides=data.report_footer_overrides,
         pdf_layout=data.pdf_layout,
         blank_rx_sections=data.blank_rx_sections,
+        bill_paper=data.bill_paper,
     )
     return Response(
         content=buf.getvalue(),
@@ -1151,6 +1071,7 @@ async def update_print_settings(
             [f.model_dump() for f in data.blank_rx_formats]
             if data.blank_rx_formats is not None else None
         ),
+        bill_paper=data.bill_paper,
         created_by=current_user.id,
     )
     db.commit()

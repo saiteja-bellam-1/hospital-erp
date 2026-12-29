@@ -14,6 +14,7 @@ import {
   FlaskConical, FolderPlus, ChevronRight, Loader2
 } from 'lucide-react';
 import axios from 'axios';
+import { printPdfFromUrl } from '../../utils/printPdf';
 
 const PARAMETER_FIELD_TYPES = [
   { value: 'tiered_numeric', label: 'Tiered Ranges (Multiple Levels)' },
@@ -448,30 +449,11 @@ const LabTestParametersPage = () => {
 
   // ============ Sample report ============
 
-  const handlePrintSampleReport = async () => {
-    try {
-      const res = await axios.get(`/api/lab/tests/${testId}/sample-report`, {
-        responseType: 'blob'
-      });
-      const url = window.URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      window.open(url, '_blank');
-    } catch (err) {
-      console.error('Sample report error:', err);
-      // If blob response, try to read error text
-      if (err.response?.data instanceof Blob) {
-        const text = await err.response.data.text();
-        console.error('Server error:', text);
-        try {
-          const json = JSON.parse(text);
-          showFeedback(json.detail || 'Failed to generate sample report', 'error');
-        } catch {
-          showFeedback('Failed to generate sample report', 'error');
-        }
-      } else {
-        showFeedback(err.response?.data?.detail || 'Failed to generate sample report', 'error');
-      }
-    }
-  };
+  const handlePrintSampleReport = () => printPdfFromUrl(`/api/lab/tests/${testId}/sample-report`, {
+    title: 'Sample report',
+    filename: 'sample_report.pdf',
+    onError: (message) => showFeedback(message, 'error'),
+  });
 
   // ============ Render ============
 

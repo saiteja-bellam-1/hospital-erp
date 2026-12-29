@@ -783,7 +783,9 @@ def sale_return_credit_note_pdf(
     payload["document_title"] = "CREDIT NOTE / SALES RETURN"
     payload["doc_number"] = r.return_number
     hi = _hospital_info(db, current_user.hospital_id)
-    buf = pdf_service.generate_pharmacy_document_pdf(payload, hi, include_header=include_header)
+    from app.utils.pdf_settings import bill_paper_kwargs, get_bill_paper
+    paper = bill_paper_kwargs(get_bill_paper(db, current_user.hospital_id), "credit_note")
+    buf = pdf_service.generate_pharmacy_document_pdf(payload, hi, include_header=include_header, **paper)
     return _pdf_response(buf, f"{r.return_number}.pdf")
 
 

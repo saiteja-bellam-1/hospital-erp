@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -9,6 +9,7 @@ from config.database import get_db
 from app.models.user import User, UserRole
 from app.utils.auth import verify_password, create_access_token, get_password_hash
 from app.utils.dependencies import get_current_user
+from app.services import account_lockout as lockout
 from app.services.license_service import is_license_valid_for_login, get_license_status
 
 router = APIRouter()
@@ -35,6 +36,19 @@ class UserResponse(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str
+
+
+class UnlockPasswordRequest(BaseModel):
+    current_password: str  # the super admin's own sign-in password
+    unlock_password: str
+
+
+class RecoverAccountRequest(BaseModel):
+    username: str
+    unlock_password: str
+    # Left out when the user remembers their password and only needs unlocking
+    new_password: Optional[str] = None
+
 
 class LicenseInfo(BaseModel):
     status: str
@@ -78,6 +92,14 @@ async def login(user_credentials: UserLogin, db: Session = Depends(get_db)):
             detail="Invalid username or password"
         )
 
+    # A locked account refuses even the right password until it is unlocked
+    minutes_left = lockout.locked_minutes_left(user)
+    if minutes_left:
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail=lockout.locked_message(minutes_left),
+        )
+
     # Verify password
     if not verify_password(user_credentials.password, user.password_hash):
         # Log failed attempt
@@ -87,10 +109,22 @@ async def login(user_credentials: UserLogin, db: Session = Depends(get_db)):
                        f"Failed login attempt for user: {user.username} (wrong password)")
         except Exception:
             pass
+        if lockout.record_failed_login(db, user):
+            from app.services.audit_service import log_action
+            log_action(db, user, "account_locked", "auth", "User", user.id,
+                       f"Account locked after {lockout.MAX_FAILED_LOGINS} wrong passwords: {user.username}")
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail=lockout.locked_message(lockout.LOCK_MINUTES),
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password"
         )
+
+    if user.failed_login_count or user.locked_until:
+        lockout.clear_lock(user)
+        db.commit()
 
     # Check license validity — check all roles, allow if ANY role is permitted
     license_allowed = False
@@ -202,3 +236,110 @@ async def change_password(
         pass
 
     return {"success": True, "message": "Password updated"}
+
+
+def _require_super_admin(current_user: User = Depends(get_current_user)) -> User:
+    if not current_user.has_role("super_admin"):
+        raise HTTPException(status_code=403, detail="Super admin access required")
+    return current_user
+
+
+@router.get("/unlock-password")
+async def unlock_password_status(current_user: User = Depends(_require_super_admin)):
+    """Whether the super admin has set the unlock password (never its value)."""
+    return {"is_set": bool(current_user.unlock_password_hash)}
+
+
+@router.put("/unlock-password")
+async def set_unlock_password(
+    payload: UnlockPasswordRequest,
+    current_user: User = Depends(_require_super_admin),
+    db: Session = Depends(get_db),
+):
+    """Set or replace the one password that unlocks any user."""
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=400, detail="Your sign-in password is incorrect")
+    problem = lockout.password_problem(
+        payload.unlock_password, lockout.MIN_UNLOCK_PASSWORD_LENGTH, "Unlock password")
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    if payload.unlock_password == payload.current_password:
+        raise HTTPException(
+            status_code=400,
+            detail="The unlock password must be different from your sign-in password")
+
+    current_user.unlock_password_hash = get_password_hash(payload.unlock_password)
+    db.commit()
+
+    from app.services.audit_service import log_action
+    log_action(db, current_user, "set_unlock_password", "auth", "User", current_user.id,
+               f"{current_user.username} set the unlock password")
+    return {"success": True, "message": "Unlock password saved"}
+
+
+@router.post("/recover-account")
+async def recover_account(
+    payload: RecoverAccountRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """"Forgot password?" on the sign-in page.
+
+    Needs the super admin's unlock password. Unlocks the user and, when
+    ``new_password`` is given, sets it. Does not sign anyone in. The unlock
+    password is checked before the username so that nothing about which
+    accounts exist is revealed to someone who does not have it.
+    """
+    from app.services.audit_service import log_action
+
+    client = request.client.host if request.client else "unknown"
+    if lockout.recovery_blocked(client):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many wrong unlock passwords. Please wait 15 minutes and try again.")
+
+    holder = lockout.unlock_password_holder(db)
+    if holder is None:
+        raise HTTPException(
+            status_code=400,
+            detail="The super admin has not set an unlock password yet. "
+                   "Ask an administrator to reset your password from Users.")
+
+    if not lockout.unlock_password_matches(holder, payload.unlock_password):
+        lockout.record_recovery_failure(client)
+        log_action(db, None, "account_recovery_failed", "auth", "User", None,
+                   f"Wrong unlock password entered for username: {payload.username[:50]}",
+                   ip_address=client)
+        raise HTTPException(status_code=400, detail="Unlock password is incorrect")
+    lockout.record_recovery_success(client)
+
+    user = db.query(User).filter(User.username == payload.username).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="No user with that username")
+    if user.has_role("super_admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="The unlock password cannot be used on the super admin account")
+    if not user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="This account has been disabled. An administrator must restore it from Users.")
+
+    if payload.new_password is not None:
+        problem = lockout.password_problem(
+            payload.new_password, lockout.MIN_PASSWORD_LENGTH, "New password")
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+        if lockout.unlock_password_matches(holder, payload.new_password):
+            raise HTTPException(
+                status_code=400,
+                detail="New password must be different from the unlock password")
+        user.password_hash = get_password_hash(payload.new_password)
+        user.must_change_password = False
+    lockout.clear_lock(user)
+    db.commit()
+
+    done = "Password changed and account unlocked" if payload.new_password is not None else "Account unlocked"
+    log_action(db, None, "account_recovered", "auth", "User", user.id,
+               f"{done} with the unlock password: {user.username}", ip_address=client)
+    return {"success": True, "message": f"{done}. You can sign in now."}

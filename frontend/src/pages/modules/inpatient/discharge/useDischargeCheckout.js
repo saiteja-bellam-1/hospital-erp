@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import axios from 'axios';
 import { useToast } from '../../../../hooks/use-toast';
-import { fetchPdfBlobUrl, printPdfFromUrl } from '../../../../utils/printPdf';
+import { fetchPrintable, printPdfFromUrl } from '../../../../utils/printPdf';
 import {
   EMPTY_CLINICAL_FORM,
   EMPTY_GATE_PASS_FORM,
@@ -513,21 +513,19 @@ export function useDischargeCheckout(admissionId, permissions = {}) {
     }
   };
 
-  const printBill = async () => {
-    try {
-      const res = await axios.get(
-        `/api/inpatient/admissions/${admissionId}/bill/pdf`,
-        { responseType: 'blob' },
-      );
-      printPdfFromUrl(URL.createObjectURL(res.data));
-    } catch {
-      toast({ variant: 'destructive', title: 'Bill print failed' });
-    }
-  };
+  const printBill = () => printPdfFromUrl(`/api/inpatient/admissions/${admissionId}/bill/pdf`, {
+    title: 'Final bill',
+    filename: `${finalBill?.bill_number || `final-bill-${admissionId}`}.pdf`,
+    onError: (message) => toast({ variant: 'destructive', title: 'Bill print failed', description: message }),
+  });
 
   const downloadBill = async () => {
     try {
-      const url = await fetchPdfBlobUrl(`/api/inpatient/admissions/${admissionId}/bill/pdf`);
+      const { blob } = await fetchPrintable({
+        path: `/api/inpatient/admissions/${admissionId}/bill/pdf`,
+        params: { paper: 'standard' },
+      });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `${finalBill?.bill_number || `final-bill-${admissionId}`}.pdf`;
@@ -544,17 +542,11 @@ export function useDischargeCheckout(admissionId, permissions = {}) {
     }
   };
 
-  const printGatePassPdf = async () => {
-    try {
-      const res = await axios.get(
-        `/api/inpatient/admissions/${admissionId}/gate-pass/pdf`,
-        { responseType: 'blob' },
-      );
-      printPdfFromUrl(URL.createObjectURL(res.data));
-    } catch {
-      toast({ variant: 'destructive', title: 'Gate pass print failed' });
-    }
-  };
+  const printGatePassPdf = () => printPdfFromUrl(`/api/inpatient/admissions/${admissionId}/gate-pass/pdf`, {
+    title: 'Gate pass',
+    filename: 'gate-pass.pdf',
+    onError: (message) => toast({ variant: 'destructive', title: 'Gate pass print failed', description: message }),
+  });
 
   const printGatePass = printGatePassPdf;
 
@@ -600,13 +592,10 @@ export function useDischargeCheckout(admissionId, permissions = {}) {
         notes: depositForm.notes || null,
       });
       toast({ title: 'Deposit recorded', description: `${rupee(amt)} received.` });
-      try {
-        const pdfRes = await axios.get(
-          `/api/inpatient/deposits/${res.data.id}/receipt/pdf`,
-          { responseType: 'blob' },
-        );
-        printPdfFromUrl(URL.createObjectURL(pdfRes.data));
-      } catch { /* best-effort */ }
+      await printPdfFromUrl(`/api/inpatient/deposits/${res.data.id}/receipt/pdf`, {
+        title: 'Deposit receipt',
+        filename: 'deposit-receipt.pdf',
+      }); // best-effort: the deposit is saved either way
       setDepositForm(null);
       await fetchAll();
     } catch (err) {

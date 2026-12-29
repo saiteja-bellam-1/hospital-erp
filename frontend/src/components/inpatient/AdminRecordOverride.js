@@ -7,6 +7,7 @@ import {
   AdminReasonDialog, AdminRowActions, adminOverrideDelete, adminOverrideUpdate,
 } from '../admin/AdminOverride';
 import { useToast } from '../../hooks/use-toast';
+import { fahrenheitToC, isMisfiledFahrenheit, storedTempToF, temperatureError } from '../../utils/bodyTemperature';
 import { localDateString, localDateTimeString, localDateTimeToApi } from '../../utils/localDate';
 
 /**
@@ -193,7 +194,7 @@ export const ADMIN_OVERRIDE_FIELDS = {
     { name: 'bp_diastolic', label: 'BP diastolic', type: 'number' },
     { name: 'heart_rate', label: 'Heart rate', type: 'number' },
     { name: 'respiratory_rate', label: 'Resp. rate', type: 'number' },
-    { name: 'temperature_c', label: 'Temp (°C)', type: 'number' },
+    { name: 'temperature_c', label: 'Temp (°F)', type: 'number', fromApi: storedTempToF, toApi: fahrenheitToC, check: temperatureError, resave: isMisfiledFahrenheit },
     { name: 'spo2', label: 'SpO₂', type: 'number' },
     { name: 'blood_glucose', label: 'Blood glucose', type: 'number' },
     { name: 'pain_score', label: 'Pain score', type: 'number' },
@@ -388,6 +389,7 @@ const normOption = (o) => (typeof o === 'string' ? { value: o, label: o.replace(
 const toInput = (f, v) => {
   if (f.type === 'checkbox') return !!v;
   if (v === null || v === undefined) return '';
+  if (f.fromApi) return String(f.fromApi(v));
   if (f.type === 'datetime') return localDateTimeString(v);
   if (f.type === 'date') return typeof v === 'string' ? v.slice(0, 10) : localDateString(new Date(v));
   return String(v);
@@ -396,6 +398,7 @@ const toInput = (f, v) => {
 const toApi = (f, v) => {
   if (f.type === 'checkbox') return !!v;
   if (v === '' || v === null || v === undefined) return null;
+  if (f.toApi) return f.toApi(v);
   if (f.type === 'number' || f.numeric) return Number(v);
   if (f.type === 'datetime') return localDateTimeToApi(v);
   return v;
@@ -437,7 +440,11 @@ export const useAdminRecordOverride = (onDone) => {
     if (mode === 'edit') {
       const payload = {};
       (ADMIN_OVERRIDE_FIELDS[entity] || []).forEach((f) => {
-        if (form[f.name] !== initial[f.name]) payload[f.name] = toApi(f, form[f.name]);
+        // An old °F number stored as °C reads right on screen but still needs saving.
+        if (form[f.name] === initial[f.name] && !f.resave?.(row?.[f.name])) return;
+        const problem = f.check?.(form[f.name]);
+        if (problem) throw new Error(problem);
+        payload[f.name] = toApi(f, form[f.name]);
       });
       if (!Object.keys(payload).length) throw new Error('Nothing changed');
       res = await adminOverrideUpdate(url, reason, payload);

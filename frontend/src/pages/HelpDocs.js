@@ -769,6 +769,35 @@ When a patient requests a specific doctor or time, use this page to:
 3. Navigate to Appointments to book the slot
         `
       },
+      'certificates': {
+        title: 'Certificates',
+        content: `
+# Certificates
+
+Open **Certificates** in the sidebar to issue certificates, consent forms and assessment forms on the hospital letterhead.
+
+## Issue one
+
+1. Choose the form
+2. Choose the patient. The father or husband is filled in when it is saved as the emergency contact
+3. Choose the doctor and fill in what you know. **Anything left empty prints as a blank** to complete by hand
+4. Click **Preview draft** to check it, or **Issue and print**
+
+Each form gets its own number, for example MC-2026-0001 for a medical certificate.
+
+## Reprint, correct or cancel
+
+Open the **Issued** tab and search by number, patient, MRN or phone.
+
+- **Print** prints the same certificate again, with the details as they were when it was issued
+- **Copy** starts a new one with the same details. Use it to correct a mistake
+- **Cancel** needs a reason. The certificate stays in the list and prints with CANCELLED across it
+
+## Letterhead
+
+The letterhead follows **Customisations**. To change it only for these forms, use *Certificates & Forms (Reception)* in the per-document list.
+        `
+      },
       'reports': {
         title: 'Reports',
         content: `
@@ -863,7 +892,7 @@ When a checked-in patient is ready, click their appointment to begin the consult
 Record patient vital signs:
 - Blood Pressure (systolic/diastolic)
 - Heart Rate (BPM)
-- Temperature (°F/°C)
+- Temperature (°F)
 - Weight (kg)
 - Height (cm)
 - Respiratory Rate
@@ -1289,7 +1318,7 @@ The Nurse Station is the primary workspace for nurses.
 |------------|------|-------------|
 | Blood Pressure | mmHg | Systolic/Diastolic (e.g., 120/80) |
 | Heart Rate | BPM | Beats per minute |
-| Temperature | °F/°C | Body temperature |
+| Temperature | °F | Body temperature |
 | Weight | kg | Patient weight |
 | Height | cm | Patient height |
 | Respiratory Rate | breaths/min | Breathing rate |

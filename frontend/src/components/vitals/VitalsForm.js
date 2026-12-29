@@ -23,6 +23,9 @@ import {
   showWeightInput,
   useConfiguredVitalFields,
 } from '../../hooks/useConfiguredVitalFields';
+import TemperatureInput from './TemperatureInput';
+import VitalNumberInput from './VitalNumberInput';
+import { VITAL_LIMITS, vitalSignsError } from '../../utils/vitalLimits';
 
 const emptyForm = () => ({
   blood_pressure_systolic: '',
@@ -81,14 +84,16 @@ const VitalsForm = ({
 
   const handleSave = async () => {
     if (!selectedPatient) return;
+    const vitalsData = buildVitalSignsPayload(vitalsForm, vitalFields, { recordedBy: userRole });
+    const problem = vitalSignsError(vitalsData);
+    if (problem) {
+      toast({ variant: 'destructive', title: 'Check the vitals', description: problem });
+      return;
+    }
 
     setLoading(true);
     try {
       const token = localStorage.getItem('token');
-      const vitalsData = buildVitalSignsPayload(vitalsForm, vitalFields, {
-        recordedBy: userRole,
-      });
-
       const patientId =
         selectedPatient.patient_id ||
         selectedPatient.patient_uuid ||
@@ -178,8 +183,7 @@ const VitalsForm = ({
                         <div className="grid grid-cols-2 gap-4">
                           <div>
                             <Label>Systolic BP (mmHg)</Label>
-                            <Input
-                              type="number"
+                            <VitalNumberInput {...VITAL_LIMITS.bp_systolic}
                               placeholder="120"
                               value={vitalsForm.blood_pressure_systolic}
                               onChange={(e) =>
@@ -192,8 +196,7 @@ const VitalsForm = ({
                           </div>
                           <div>
                             <Label>Diastolic BP (mmHg)</Label>
-                            <Input
-                              type="number"
+                            <VitalNumberInput {...VITAL_LIMITS.bp_diastolic}
                               placeholder="80"
                               value={vitalsForm.blood_pressure_diastolic}
                               onChange={(e) =>
@@ -209,8 +212,7 @@ const VitalsForm = ({
                       {isEnabled('heart_rate') && (
                         <div>
                           <Label>Heart Rate (BPM)</Label>
-                          <Input
-                            type="number"
+                          <VitalNumberInput {...VITAL_LIMITS.heart_rate}
                             placeholder="72"
                             value={vitalsForm.heart_rate}
                             onChange={(e) =>
@@ -235,8 +237,7 @@ const VitalsForm = ({
                       {isEnabled('respiratory_rate') && (
                         <div>
                           <Label>Respiratory Rate (per min)</Label>
-                          <Input
-                            type="number"
+                          <VitalNumberInput {...VITAL_LIMITS.respiratory_rate}
                             placeholder="16"
                             value={vitalsForm.respiratory_rate}
                             onChange={(e) =>
@@ -251,11 +252,8 @@ const VitalsForm = ({
                       {isEnabled('spo2') && (
                         <div>
                           <Label>Oxygen Saturation (%)</Label>
-                          <Input
-                            type="number"
+                          <VitalNumberInput {...VITAL_LIMITS.spo2}
                             placeholder="98"
-                            min="0"
-                            max="100"
                             value={vitalsForm.oxygen_saturation}
                             onChange={(e) =>
                               setVitalsForm((prev) => ({
@@ -284,18 +282,10 @@ const VitalsForm = ({
                     </CardHeader>
                     <CardContent className="space-y-4">
                       {isEnabled('temperature') && (
-                        <div>
-                          <Label>Temperature (°F)</Label>
-                          <Input
-                            type="number"
-                            step="0.1"
-                            placeholder="98.6"
-                            value={vitalsForm.temperature}
-                            onChange={(e) =>
-                              setVitalsForm((prev) => ({ ...prev, temperature: e.target.value }))
-                            }
-                          />
-                        </div>
+                        <TemperatureInput
+                          value={vitalsForm.temperature}
+                          onChange={(value) => setVitalsForm((prev) => ({ ...prev, temperature: value }))}
+                        />
                       )}
                       {isEnabled('pain_scale') && (
                         <div>
@@ -342,9 +332,8 @@ const VitalsForm = ({
                       {showWeightInput(vitalFields) && (
                         <div>
                           <Label>Weight (kg)</Label>
-                          <Input
-                            type="number"
-                            step="0.1"
+                          <VitalNumberInput {...VITAL_LIMITS.weight}
+                            decimals={2}
                             placeholder="70.0"
                             value={vitalsForm.weight}
                             onChange={(e) =>
@@ -356,8 +345,8 @@ const VitalsForm = ({
                       {showHeightInput(vitalFields) && (
                         <div>
                           <Label>Height (cm)</Label>
-                          <Input
-                            type="number"
+                          <VitalNumberInput {...VITAL_LIMITS.height}
+                            decimals={1}
                             placeholder="170"
                             value={vitalsForm.height}
                             onChange={(e) =>

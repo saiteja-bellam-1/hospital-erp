@@ -10,6 +10,7 @@ from app.models.user import User, UserRole, UserPermission
 from app.models.system import SystemModule, SystemSettings
 from app.utils.dependencies import get_current_user
 from app.utils.auth import get_password_hash
+from app.services.account_lockout import clear_lock, locked_minutes_left
 from app.services.user_csv_import import USER_ROUNDTRIP_HEADERS as _USER_EXPORT_HEADERS
 
 router = APIRouter()
@@ -92,6 +93,7 @@ class UserResponse(BaseModel):
     is_active: bool
     user_role: dict
     user_roles: Optional[list] = None
+    is_locked: bool = False  # locked out after too many wrong passwords
 
 class RoleCreateRequest(BaseModel):
     name: str
@@ -442,6 +444,7 @@ async def get_all_users(
             qualification=user.qualification,
             experience_years=user.experience_years,
             is_active=user.is_active,
+            is_locked=locked_minutes_left(user) > 0,
             user_role={"id": user.role.id, "name": user.role.name, "description": user.role.description},
         user_roles=[{"id": r.id, "name": r.name} for r in user.roles] if user.roles else [{"id": user.role.id, "name": user.role.name}]
         )
@@ -860,6 +863,7 @@ async def reset_user_password(
     user.password_hash = get_password_hash(data.new_password)
     # Force the recipient to choose their own password on next login
     user.must_change_password = True
+    clear_lock(user)
     db.commit()
 
     try:
@@ -871,6 +875,27 @@ async def reset_user_password(
         pass
 
     return {"message": f"Password reset successfully for {user.username}"}
+
+
+@router.put("/users/{user_id}/unlock")
+async def unlock_user(
+    user_id: int,
+    current_user: User = Depends(require_admin_access),
+    db: Session = Depends(get_db)
+):
+    """Unlock a user locked out by wrong passwords. Their password is unchanged."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    _guard_super_admin_target(user, current_user)
+
+    clear_lock(user)
+    db.commit()
+
+    from app.services.audit_service import log_action
+    log_action(db, current_user, "unlock_user", "admin", "User", user.id,
+        f"Unlocked user {user.username}")
+    return {"message": f"{user.username} can sign in again"}
 
 
 @router.put("/users/{user_id}/roles")

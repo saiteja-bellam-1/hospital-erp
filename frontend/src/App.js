@@ -9,6 +9,7 @@ import HelpDocs from './pages/HelpDocs';
 import ProtectedRoute from './components/ProtectedRoute';
 import ForcePasswordChangeDialog from './components/ForcePasswordChangeDialog';
 import MaintenanceModal from './components/MaintenanceModal';
+import PrintPreviewHost from './components/print/PrintPreviewHost';
 
 function App() {
   const { loading, user } = useAuth();
@@ -59,6 +60,7 @@ function App() {
       </Routes>
       {user?.must_change_password && <ForcePasswordChangeDialog />}
       <MaintenanceModal />
+      <PrintPreviewHost />
       <Toaster />
     </>
   );

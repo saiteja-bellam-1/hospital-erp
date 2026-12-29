@@ -49,6 +49,11 @@ class User(Base):
     experience_years = Column(Integer)     # Years of experience
     is_active = Column(Boolean, default=True)
     must_change_password = Column(Boolean, default=False, nullable=False)
+    # Sign-in lockout — see app/services/account_lockout.py
+    failed_login_count = Column(Integer, default=0)
+    locked_until = Column(DateTime)  # naive system-local time
+    # Set only on the super admin: hash of the one password that unlocks any user
+    unlock_password_hash = Column(String(255))
     role_id = Column(Integer, ForeignKey("user_roles.id"), nullable=False)
     hospital_id = Column(Integer, ForeignKey("hospitals.id"))
     created_at = Column(DateTime(timezone=True), default=system_now)

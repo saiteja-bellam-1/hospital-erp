@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { getEnabledModules } from '../../../utils/enabledModules';
-import WhatsAppPdfButton from '../../../components/WhatsAppPdfButton';
+import { printPdfFromUrl } from '../../../utils/printPdf';
 import { Link, useNavigate } from 'react-router-dom';
 import LabTestBookingDialog from '../../../components/LabTestBookingDialog';
 import QuickAppointmentWizard from '../../../components/QuickAppointmentWizard';
@@ -29,10 +29,8 @@ import {
   Activity,
   TestTube,
   Printer,
-  Receipt,
   FileText,
   RefreshCw,
-  Eye,
   Download,
   ArrowRight,
   Package,
@@ -91,9 +89,6 @@ const ReceptionDashboard = () => {
   }, []);
 
   // Dialog states
-  const [showPrescriptionDialog, setShowPrescriptionDialog] = useState(false);
-  const [prescriptionPdfUrl, setPrescriptionPdfUrl] = useState(null);
-  const [prescriptionData, setPrescriptionData] = useState(null);
 
   useEffect(() => {
     fetchDashboardData();
@@ -228,9 +223,6 @@ const ReceptionDashboard = () => {
   const [labDiscount, setLabDiscount] = useState('');
   const [labPayment, setLabPayment] = useState(defaultPaymentValue('cash'));
   const [partialLabOrders, setPartialLabOrders] = useState([]);
-  const [labBillPdfUrl, setLabBillPdfUrl] = useState(null);
-  const [labBillOrderIds, setLabBillOrderIds] = useState([]);
-  const [showLabBillPreview, setShowLabBillPreview] = useState(false);
   const [allLabOrdersForPatient, setAllLabOrdersForPatient] = useState([]);
   const [showLabCancelDialog, setShowLabCancelDialog] = useState(false);
   const [labCancelOrder, setLabCancelOrder] = useState(null);
@@ -295,13 +287,13 @@ const ReceptionDashboard = () => {
       if (res.ok) {
         const orderIdsHeader = res.headers.get('X-Order-Ids');
         const ids = orderIdsHeader ? orderIdsHeader.split(',').map(Number) : [];
-        setLabBillOrderIds(ids);
-
-        const blob = await res.blob();
-        if (labBillPdfUrl) window.URL.revokeObjectURL(labBillPdfUrl);
-        const url = window.URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
-        setLabBillPdfUrl(url);
-        setShowLabBillPreview(true);
+        printPdfFromUrl('/api/lab/orders/regenerate-bill', {
+          method: 'post',
+          body: { order_ids: ids },
+          title: 'Lab bill',
+          filename: 'lab-bill.pdf',
+          onError: (message) => toast({ variant: 'destructive', title: 'Could not show the bill', description: message }),
+        });
         setPendingLabOrders([]);
         setLabDiscount(0);
         toast({
@@ -404,53 +396,15 @@ const ReceptionDashboard = () => {
     }
   };
 
-  // Prescription preview
-  const fetchRxPdf = async (prescriptionId) => {
-    try {
-      const token = localStorage.getItem('token');
-      const pdfResponse = await fetch(`/api/prescriptions-simple/${prescriptionId}/download`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (pdfResponse.ok) {
-        const blob = await pdfResponse.blob();
-        if (prescriptionPdfUrl) window.URL.revokeObjectURL(prescriptionPdfUrl);
-        setPrescriptionPdfUrl(window.URL.createObjectURL(blob));
-        setShowPrescriptionDialog(true);
-      } else {
-        toast({ title: 'Error', description: 'Failed to load prescription PDF', variant: 'destructive' });
-      }
-    } catch (error) {
-      console.error('Error fetching prescription:', error);
-      toast({ title: 'Error', description: 'Error loading prescription', variant: 'destructive' });
-    }
-  };
-
-  const showPrescriptionPreview = async (prescription) => {
-    setPrescriptionData(prescription);
-    await fetchRxPdf(prescription.prescription_id);
-  };
-
-  const printPrescription = () => {
-    if (prescriptionPdfUrl) {
-      const iframe = document.createElement('iframe');
-      iframe.style.display = 'none';
-      document.body.appendChild(iframe);
-      iframe.src = prescriptionPdfUrl;
-      iframe.onload = () => {
-        iframe.contentWindow.print();
-        setTimeout(() => document.body.removeChild(iframe), 1000);
-      };
-    }
-  };
-
-  const closePrescriptionDialog = () => {
-    setShowPrescriptionDialog(false);
-    if (prescriptionPdfUrl) {
-      window.URL.revokeObjectURL(prescriptionPdfUrl);
-      setPrescriptionPdfUrl(null);
-    }
-    setPrescriptionData(null);
-  };
+  const showPrescriptionPreview = (prescription) => printPdfFromUrl(
+    `/api/prescriptions-simple/${prescription.prescription_id}/download`,
+    {
+      title: `Prescription ${prescription.prescription_id} — ${prescription.patient_name || ''}`,
+      filename: `prescription_${prescription.prescription_id}.pdf`,
+      whatsapp: { kind: 'prescription', phone: prescription.patient_phone, patientName: prescription.patient_name },
+      onError: (message) => toast({ title: 'Error', description: message, variant: 'destructive' }),
+    },
+  );
 
   const getLabStatusColor = (status) => {
     const colors = {
@@ -1256,59 +1210,6 @@ const ReceptionDashboard = () => {
         </DialogContent>
       </Dialog>
 
-      {/* Prescription Preview Dialog */}
-      <Dialog open={showPrescriptionDialog} onOpenChange={closePrescriptionDialog}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileText className="h-5 w-5" />
-              Prescription - {prescriptionData?.prescription_id}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex flex-col space-y-4 h-full">
-            {prescriptionData && (
-              <div className="grid grid-cols-2 gap-4 p-4 bg-gray-50 rounded-lg">
-                <div>
-                  <p className="text-sm text-gray-600">Patient</p>
-                  <p className="font-semibold">{prescriptionData.patient_name}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-gray-600">Doctor</p>
-                  <p className="font-semibold">{prescriptionData.doctor_name}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-gray-600">Date</p>
-                  <p className="font-semibold">{new Date(prescriptionData.prescription_date).toLocaleDateString()}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-gray-600">Medicines</p>
-                  <p className="font-semibold">{prescriptionData.medicines?.length || 0} items</p>
-                </div>
-              </div>
-            )}
-            <div className="flex-1 min-h-[400px] border rounded-lg overflow-hidden">
-              {prescriptionPdfUrl && (
-                <iframe src={prescriptionPdfUrl} className="w-full h-full border-0" title="Prescription Preview" />
-              )}
-            </div>
-            <div className="flex justify-end gap-2 pt-4">
-              <Button variant="outline" onClick={closePrescriptionDialog}>Close</Button>
-              <WhatsAppPdfButton
-                size="default"
-                kind="prescription"
-                phone={prescriptionData?.patient_phone}
-                patientName={prescriptionData?.patient_name}
-                blobUrl={prescriptionPdfUrl}
-                filename="prescription.pdf"
-              />
-              <Button onClick={printPrescription} className="bg-purple-600 hover:bg-purple-700">
-                <Printer className="h-4 w-4 mr-2" />Print
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
       {/* Register Patient Dialog */}
       <Dialog open={showRegisterDialog} onOpenChange={setShowRegisterDialog}>
         <DialogContent className="w-[98vw] max-w-7xl max-h-[95vh] flex flex-col gap-3 p-4 overflow-hidden">
@@ -1340,46 +1241,6 @@ const ReceptionDashboard = () => {
         onClose={(success) => { setShowLabBooking(false); if (success) fetchDashboardData(); }}
       />
 
-      {/* Lab Bill Preview Dialog */}
-      <Dialog open={showLabBillPreview} onOpenChange={() => {
-        if (labBillPdfUrl) { window.URL.revokeObjectURL(labBillPdfUrl); setLabBillPdfUrl(null); }
-        setShowLabBillPreview(false);
-      }}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Receipt className="h-5 w-5" /> Lab Bill Preview
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex flex-col space-y-4">
-            <div className="flex-1 min-h-[400px] border rounded-lg overflow-hidden">
-              {labBillPdfUrl && (
-                <iframe src={labBillPdfUrl} className="w-full h-full min-h-[400px] border-0" title="Lab Bill Preview" />
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <Button variant="outline" onClick={() => {
-                if (labBillPdfUrl) { window.URL.revokeObjectURL(labBillPdfUrl); setLabBillPdfUrl(null); }
-                setShowLabBillPreview(false);
-              }} className="flex-1">Close</Button>
-              <Button onClick={() => {
-                if (labBillPdfUrl) {
-                  const iframe = document.createElement('iframe');
-                  iframe.style.display = 'none';
-                  document.body.appendChild(iframe);
-                  iframe.src = labBillPdfUrl;
-                  iframe.onload = () => {
-                    iframe.contentWindow.print();
-                    setTimeout(() => document.body.removeChild(iframe), 1000);
-                  };
-                }
-              }} className="flex-1 bg-blue-600 hover:bg-blue-700">
-                <Printer className="h-4 w-4 mr-2" /> Print Bill
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 };

@@ -53,12 +53,14 @@ from app.models.art import (  # noqa: F401
 from app.models.settlement import Settlement, SettlementConfig  # noqa: F401
 from app.models.whatsapp import WhatsAppMessageLog  # noqa: F401
 from app.models.expense import FrontDeskExpense  # noqa: F401
+from app.models.certificate import IssuedCertificate  # noqa: F401
 
 # Import route modules
-from app.routes import auth, patients, admin, system, module_admin, hospital_admin, onboarding, appointments, prescriptions, medicines, consultations, prescriptions_simple, doctor_availability, lab, ehr, license, backup, referrals, audit, inpatient, outpatient_procedures, pharmacy, canteen, catch_up, physiotherapy, art, expenses, whatsapp
+from app.routes import auth, patients, admin, system, module_admin, hospital_admin, onboarding, appointments, prescriptions, medicines, consultations, prescriptions_simple, doctor_availability, lab, ehr, license, backup, referrals, audit, inpatient, outpatient_procedures, pharmacy, canteen, catch_up, physiotherapy, art, expenses, whatsapp, certificates
 from app.middleware.license_middleware import LicenseMiddleware
 from app.middleware.audit_middleware import AuditMiddleware
 from app.middleware.maintenance import MaintenanceMiddleware
+from app.utils.print_paper import PrintPaperMiddleware
 
 app = FastAPI(
     title=settings.app_name,
@@ -73,7 +75,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-License-Status", "X-Total-Count"],
+    expose_headers=[
+        "X-License-Status", "X-Total-Count",
+        "X-Label-Symbol", "X-Label-Count", "X-Print-Paper", "X-Print-Papers", "X-Print-Document",
+    ],
 )
 
 # Middleware. Order matters: MaintenanceMiddleware runs first so writes get
@@ -81,6 +86,7 @@ app.add_middleware(
 app.add_middleware(LicenseMiddleware)
 app.add_middleware(AuditMiddleware)
 app.add_middleware(MaintenanceMiddleware)
+app.add_middleware(PrintPaperMiddleware)  # outermost: labels the finished response
 
 security = HTTPBearer()
 
@@ -552,6 +558,7 @@ app.include_router(system.router, prefix="/api/system", tags=["System"])
 app.include_router(module_admin.router, prefix="/api/modules", tags=["Module Administration"])
 app.include_router(hospital_admin.router, prefix="/api/hospital", tags=["Hospital Administration"])
 app.include_router(expenses.router, prefix="/api/hospital", tags=["Front desk expenses"])
+app.include_router(certificates.router, prefix="/api/certificates", tags=["Certificates"])
 from app.routes import billing_audit_reports as _billing_audit_reports  # noqa: E402
 app.include_router(_billing_audit_reports.router, prefix="/api/hospital", tags=["Billing audit reports"])
 from app.routes import billing_finance_reports as _billing_finance_reports  # noqa: E402

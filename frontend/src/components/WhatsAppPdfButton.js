@@ -36,7 +36,7 @@ const WhatsAppPdfButton = ({
         filename={filename}
         getFile={blobUrl
           ? async () => (await fetch(blobUrl)).blob()
-          : pdfPath ? async () => (await axios.get(pdfPath, { params: pdfParams, responseType: 'blob' })).data : null}
+          : pdfPath ? async () => (await axios.get(pdfPath, { params: { ...pdfParams, paper: 'standard' }, responseType: 'blob' })).data : null}
       />
     </>
   );

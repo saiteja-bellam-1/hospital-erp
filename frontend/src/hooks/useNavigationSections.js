@@ -156,6 +156,7 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
       add(items, make('Lab Packages', Package, '/dashboard/reception/packages'));
       add(items, make('Lab Orders', TestTube, '/dashboard/reception/lab-orders'));
     }
+    add(items, make('Certificates', FileCheck, '/dashboard/reception/certificates'));
     add(items, make('Day Book', BookOpen, '/dashboard/reception/day-book'));
     if (enabledModules.pharmacy) {
       add(items, make('H1 Report', Pill, '/dashboard/reception/h1-report'));
@@ -166,6 +167,7 @@ export function useNavigationSections({ roles: rawRoles, enabledModules }) {
 
   if (hasRole('frontdesk') && !hasAnyRole('receptionist', 'hospital_admin', 'super_admin')) {
     const items = [];
+    add(items, make('Certificates', FileCheck, '/dashboard/reception/certificates'));
     add(items, make('Day Book', BookOpen, '/dashboard/reception/day-book'));
     add(items, make('Expenses', Wallet, '/dashboard/reception/expenses'));
     if (items.length > 0) sections.push({ label: 'Front desk', items });

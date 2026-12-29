@@ -201,3 +201,47 @@ def test_inventory_tabs_search_by_displayed_fields(client, auth_headers):
     assert ledger.json()
     assert all(row["batch_number"] == alpha_batch for row in ledger.json())
     assert all(row["medicine_name"] == alpha_name for row in ledger.json())
+
+
+def test_stock_lists_page_with_total(client, auth_headers):
+    """offset turns on paging; without it callers still get every row."""
+    tag = _suffix()
+    supplier_id, hsn_id, category_id, company_id = _create_catalog(client, auth_headers, tag)
+    soon = str(date.today() + timedelta(days=15))
+    ids = []
+    for n in range(5):
+        mid = _create_medicine(
+            client, auth_headers, code=f"P{n}{tag}"[:20], name=f"ZqPage {tag} {n}", manufacturer="M",
+            category_id=category_id, company_id=company_id, hsn_id=hsn_id, min_qty=20,
+        )
+        ids.append(mid)
+        _confirm_purchase(
+            client, auth_headers, supplier_id=supplier_id, medicine_id=mid, hsn_id=hsn_id,
+            batch=f"P{n}{tag}", qty=5 + n, expiry=soon,
+        )
+
+    for path, key in (
+        ("/api/pharmacy/inventory", "medicine_id"),
+        ("/api/pharmacy/inventory/low-stock", "medicine_id"),
+        ("/api/pharmacy/inventory/batches", "medicine_id"),
+        ("/api/pharmacy/inventory/expiring", "medicine_id"),
+        ("/api/pharmacy/inventory/ledger", "medicine_id"),
+    ):
+        everything = client.get(path, params={"search": tag}, headers=auth_headers)
+        assert everything.status_code == 200, everything.text
+        newest_first = path.endswith("/ledger")
+        assert [r[key] for r in everything.json()] == (ids[::-1] if newest_first else ids), path
+
+        paged = []
+        for offset in (0, 2, 4):
+            page = client.get(path, params={"search": tag, "limit": 2, "offset": offset}, headers=auth_headers)
+            assert page.headers["X-Total-Count"] == "5", path
+            paged += page.json()
+        assert paged == everything.json(), path
+
+    # A supplier name finds the medicines it supplied, and stock is per page row.
+    rows = client.get(
+        "/api/pharmacy/inventory", params={"search": f"Sup {tag}", "limit": 3, "offset": 0}, headers=auth_headers,
+    ).json()
+    assert [r["total_stock"] for r in rows] == [5, 6, 7]
+    assert rows[0]["supplier_name"] == f"Sup {tag}"

@@ -6,6 +6,7 @@ import { Label } from '../ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 import { Badge } from '../ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '../ui/dialog';
+import { printPdfFromUrl } from '../../utils/printPdf';
 import { 
   Receipt, 
   CreditCard, 
@@ -148,45 +149,11 @@ const BillingManager = ({ consultation, onPaymentUpdate }) => {
     }
   };
 
-  const handlePrint = () => {
-    window.print();
-  };
-
-  const handleDirectPrint = async () => {
-    try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/consultations/${consultation.id}/bill/download`, {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-        }
-      });
-
-      if (response.ok) {
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        
-        // Create iframe for direct printing
-        const iframe = document.createElement('iframe');
-        iframe.style.display = 'none';
-        document.body.appendChild(iframe);
-        iframe.src = url;
-        
-        iframe.onload = () => {
-          iframe.contentWindow.print();
-          // Clean up after printing
-          setTimeout(() => {
-            document.body.removeChild(iframe);
-            window.URL.revokeObjectURL(url);
-          }, 1000);
-        };
-      } else {
-        toast({ variant: 'destructive', title: 'Error', description: 'Failed to print bill' });
-      }
-    } catch (error) {
-      console.error('Error printing bill:', error);
-      toast({ variant: 'destructive', title: 'Error', description: 'Error printing bill' });
-    }
-  };
+  const handlePrint = () => printPdfFromUrl(`/api/consultations/${consultation.id}/bill/download`, {
+    title: 'Consultation bill',
+    filename: 'consultation-bill.pdf',
+    onError: (message) => toast({ variant: 'destructive', title: 'Error', description: message }),
+  });
 
   const getPaymentMethodIcon = (method) => {
     switch (method) {
@@ -434,7 +401,7 @@ const BillingManager = ({ consultation, onPaymentUpdate }) => {
 
               <Button
                 variant="outline"
-                onClick={handleDirectPrint}
+                onClick={handlePrint}
                 className="flex items-center gap-2"
               >
                 <Printer className="h-4 w-4" />

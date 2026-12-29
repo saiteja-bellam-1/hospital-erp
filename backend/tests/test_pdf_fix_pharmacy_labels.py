@@ -374,9 +374,10 @@ def test_html_avery_pages_margins_and_gutters():
     html = build_label_html(labels, layout, "pharmacy_batch")
     # 2 columns × 7 rows = 14 per sheet → 2 sheets
     assert html.count('<div class="page">') == 2
-    assert "repeat(2, 70.000mm)" in html
-    assert "column-gap: 3.000mm" in html and "row-gap: 1.000mm" in html
-    assert "padding: 6.000mm 0 0 5.000mm" in html
+    slots = {(float(x) / mm, float(y) / mm) for x, y in re.findall(
+        r'<svg x="([\d.]+)" y="([\d.]+)" width="[\d.]+" height="[\d.]+" viewBox="[^"]+" overflow="hidden">', html)}
+    assert sorted({round(x) for x, _ in slots}) == [5, 78]  # margin, + 70 wide + 3 gutter
+    assert sorted({round(y) for _, y in slots})[:2] == [6, 44]  # margin, + 37 high + 1 gutter
     assert "page-break-after: always" in html
 
 
@@ -386,7 +387,8 @@ def test_html_thermal_margins_and_lab_mrn_omitted():
     html = build_label_html([{"patient_name": "A", "sample_id": "S1", "sample_ean13": "2100000000107"}],
                             layout, "lab_sample")
     assert "MRN:" not in html
-    assert "padding: 3." in html  # top inset folded into sticker padding
+    left = min(float(x) for x in re.findall(r'<text x="([\d.]+)"', html))
+    assert left >= 4 * mm  # margin_left keeps text off the sticker edge
     html2 = build_label_html([{"patient_name": "A", "sample_id": "S1", "mrn": "KTH-1"}], layout, "lab_sample")
     assert "MRN: KTH-1" in html2
 
@@ -414,4 +416,4 @@ def test_labels_still_build_with_unencodable_values():
     assert pdf[:4] == b"%PDF"
     assert "MÄRZ-7" in "".join(_pages(pdf))
     html = build_label_html([{"mrn": "MÄRZ-7"}], layout, "patient_file")
-    assert "<svg" not in html and "MÄRZ-7" in html
+    assert "<rect" not in html and "MÄRZ-7" in html  # the value, never unreadable bars

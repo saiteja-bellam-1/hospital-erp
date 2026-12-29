@@ -7,6 +7,7 @@ import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { useToast } from '../hooks/use-toast';
 import axios from 'axios';
+import ForgotPasswordDialog from '../components/ForgotPasswordDialog';
 import HospitalLogo from '../components/HospitalLogo';
 import {
   BedDouble,
@@ -33,7 +34,8 @@ const Login = () => {
   const { login } = useAuth();
   const { toast } = useToast();
 
-  const { register, handleSubmit, formState: { errors } } = useForm();
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const { register, handleSubmit, getValues, formState: { errors } } = useForm();
 
   useEffect(() => {
     const fetchHospitalInfo = async () => {
@@ -177,7 +179,21 @@ const Login = () => {
                     </span>
                   ) : 'Sign in'}
                 </Button>
+                <div className="text-center">
+                  <button
+                    type="button"
+                    className="text-sm font-medium text-primary hover:underline"
+                    onClick={() => setForgotOpen(true)}
+                  >
+                    Forgot password?
+                  </button>
+                </div>
               </FormNavContainer>
+              <ForgotPasswordDialog
+                open={forgotOpen}
+                onOpenChange={setForgotOpen}
+                initialUsername={forgotOpen ? getValues('username') : ''}
+              />
             </div>
 
             {hospitalInfo && (

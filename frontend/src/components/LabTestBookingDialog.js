@@ -6,8 +6,8 @@ import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Badge } from './ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
-import { Search, X, TestTube, Loader2, Plus, Printer } from 'lucide-react';
-import { printPdfFromUrl } from '../utils/printPdf';
+import { Search, X, TestTube, Loader2, Plus } from 'lucide-react';
+import DocumentPreview from './print/DocumentPreview';
 import PatientSearchPicker from './PatientSearchPicker';
 import ReferralSelectWithCreate from './ReferralSelectWithCreate';
 import { useAuth } from '../contexts/AuthContext';
@@ -42,7 +42,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
   const [submitting, setSubmitting] = useState(false);
   const [duplicateWarning, setDuplicateWarning] = useState(null);
 
-  const [billPdfUrl, setBillPdfUrl] = useState(null);
+  const [billOrderIds, setBillOrderIds] = useState([]);
   const [showBillPreview, setShowBillPreview] = useState(false);
 
   useEffect(() => {
@@ -54,7 +54,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
       setPayment(defaultPaymentValue('cash'));
       setDoctorId('');
       setReferredBy(patientReferralName(patient));
-      setBillPdfUrl(null);
+      setBillOrderIds([]);
       setShowBillPreview(false);
       fetchDoctors();
       fetchTests();
@@ -141,9 +141,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
         }),
       });
       if (res.ok) {
-        const blob = await res.blob();
-        if (billPdfUrl) window.URL.revokeObjectURL(billPdfUrl);
-        setBillPdfUrl(window.URL.createObjectURL(new Blob([blob], { type: 'application/pdf' })));
+        setBillOrderIds((res.headers.get('X-Order-Ids') || '').split(',').filter(Boolean).map(Number));
         setShowBillPreview(true);
       } else if (res.status === 409) {
         const err = await res.json();
@@ -159,15 +157,7 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
     }
   };
 
-  const handlePrintBill = () => {
-    printPdfFromUrl(billPdfUrl);
-  };
-
   const closeBillPreview = () => {
-    if (billPdfUrl) {
-      window.URL.revokeObjectURL(billPdfUrl);
-      setBillPdfUrl(null);
-    }
     setShowBillPreview(false);
     onClose(true);
   };
@@ -188,9 +178,6 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
             </DialogTitle>
           </DialogHeader>
           <div className="flex flex-col space-y-4">
-            <p className="text-xs text-muted-foreground">
-              Letterhead follows Administration → Customisations.
-            </p>
             <div className="grid grid-cols-2 gap-4 p-4 bg-gray-50 rounded-lg">
               <div>
                 <p className="text-sm text-gray-600">Patient</p>
@@ -201,37 +188,27 @@ const LabTestBookingDialog = ({ open, onClose, patient = null, referralList, onR
                 <p className="font-semibold text-green-600">₹{total.toFixed(2)}</p>
               </div>
             </div>
-            <div className="flex-1 min-h-[400px] border rounded-lg overflow-hidden">
-              {billPdfUrl && (
-                <iframe src={billPdfUrl} className="w-full h-full min-h-[400px] border-0" title="Bill Preview" />
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <Button variant="outline" onClick={closeBillPreview} className="flex-1">Close</Button>
+            <DocumentPreview
+              source={{ path: '/api/lab/orders/regenerate-bill', method: 'post', body: { order_ids: billOrderIds } }}
+              filename="lab-invoice.pdf"
+              whatsapp={{
+                kind: 'lab_invoice',
+                phone: selectedPatient?.primary_phone,
+                patientName: `${selectedPatient?.first_name || ''} ${selectedPatient?.last_name || ''}`.trim(),
+                patientId: selectedPatient?.patient_id,
+              }}
+              previewClassName="h-[48vh]"
+              onClose={closeBillPreview}
+              autoFocusPrint
+            >
               <WhatsAppPdfButton
-                size="default"
-                className="flex-1 h-10"
                 kind="lab_order_confirmation"
-                label="Confirm"
+                label="Send confirmation"
                 phone={selectedPatient?.primary_phone}
                 patientName={`${selectedPatient?.first_name || ''} ${selectedPatient?.last_name || ''}`.trim()}
                 patientId={selectedPatient?.patient_id}
               />
-              <WhatsAppPdfButton
-                size="default"
-                className="flex-1 h-10"
-                kind="lab_invoice"
-                label="Invoice"
-                phone={selectedPatient?.primary_phone}
-                patientName={`${selectedPatient?.first_name || ''} ${selectedPatient?.last_name || ''}`.trim()}
-                patientId={selectedPatient?.patient_id}
-                blobUrl={billPdfUrl}
-                filename="lab-invoice.pdf"
-              />
-              <Button onClick={handlePrintBill} className="flex-1 bg-blue-600 hover:bg-blue-700">
-                <Printer className="h-4 w-4 mr-2" /> Print Bill
-              </Button>
-            </div>
+            </DocumentPreview>
           </div>
         </DialogContent>
       </Dialog>

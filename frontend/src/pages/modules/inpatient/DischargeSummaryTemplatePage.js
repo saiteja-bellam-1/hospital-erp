@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
+import PdfPages from '../../../components/print/PdfPages';
+import { fetchPrintable } from '../../../utils/printPdf';
 import { Button } from '../../../components/ui/button';
 import { Input } from '../../../components/ui/input';
 import { Label } from '../../../components/ui/label';
@@ -62,19 +64,11 @@ const DischargeSummaryTemplatePage = () => {
   const [catalog, setCatalog] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [addKind, setAddKind] = useState('');
-  const [previewUrl, setPreviewUrl] = useState(null);
+  const [previewBlob, setPreviewBlob] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState(null);
-  const blobRef = useRef(null);
   const debounceRef = useRef(null);
   const previewReqId = useRef(0);
-
-  const revokeBlob = useCallback(() => {
-    if (blobRef.current) {
-      try { URL.revokeObjectURL(blobRef.current); } catch { /* ignore */ }
-      blobRef.current = null;
-    }
-  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -98,9 +92,8 @@ const DischargeSummaryTemplatePage = () => {
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => () => {
-    revokeBlob();
     if (debounceRef.current) clearTimeout(debounceRef.current);
-  }, [revokeBlob]);
+  }, []);
 
   const selected = useMemo(
     () => (template?.blocks || []).find((b) => b.id === selectedId) || null,
@@ -243,49 +236,25 @@ const DischargeSummaryTemplatePage = () => {
     setPreviewLoading(true);
     setPreviewError(null);
     try {
-      const res = await axios.post(
-        '/api/inpatient/discharge-summary-template/preview',
-        {
+      const { blob } = await fetchPrintable({
+        path: '/api/inpatient/discharge-summary-template/preview',
+        method: 'post',
+        body: {
           version: tpl.version || 1,
           document_title: tpl.document_title || 'DISCHARGE SUMMARY',
           show_department_line: !!tpl.show_department_line,
           blocks: tpl.blocks || [],
         },
-        { responseType: 'blob' },
-      );
-      if (reqId !== previewReqId.current) return;
-      const contentType = (res.headers['content-type'] || '').toLowerCase();
-      if (contentType.includes('application/json')) {
-        const text = await res.data.text();
-        let detail = 'Failed to generate preview';
-        try {
-          const parsed = JSON.parse(text);
-          detail = typeof parsed.detail === 'string' ? parsed.detail : detail;
-        } catch { /* ignore */ }
-        throw new Error(detail);
-      }
-      revokeBlob();
-      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      blobRef.current = url;
-      setPreviewUrl(url);
+      });
+      if (reqId === previewReqId.current) setPreviewBlob(blob);
     } catch (err) {
       if (reqId !== previewReqId.current) return;
-      console.error(err);
-      let msg = err?.message || errorDetail(err) || 'Failed to generate preview';
-      // Axios blob errors often wrap JSON in a Blob
-      if (err?.response?.data instanceof Blob) {
-        try {
-          const text = await err.response.data.text();
-          const parsed = JSON.parse(text);
-          if (typeof parsed.detail === 'string') msg = parsed.detail;
-        } catch { /* ignore */ }
-      }
-      setPreviewError(msg);
-      setPreviewUrl(null);
+      setPreviewError(err.message);
+      setPreviewBlob(null);
     } finally {
       if (reqId === previewReqId.current) setPreviewLoading(false);
     }
-  }, [revokeBlob]);
+  }, []);
 
   // Live preview: debounce template edits so typing doesn't spam the API
   useEffect(() => {
@@ -538,25 +507,12 @@ const DischargeSummaryTemplatePage = () => {
               </span>
             )}
           </div>
-          <div className="flex-1 min-h-0 relative bg-gray-100">
-            {previewError && (
-              <div className="absolute inset-0 flex items-center justify-center p-4">
-                <p className="text-sm text-red-600 text-center">{previewError}</p>
-              </div>
-            )}
-            {!previewUrl && !previewError && previewLoading && (
-              <div className="absolute inset-0 flex items-center justify-center text-gray-500 text-sm">
-                <Loader2 className="h-5 w-5 animate-spin mr-2" /> Generating preview…
-              </div>
-            )}
-            {previewUrl && (
-              <iframe
-                title="Discharge summary preview"
-                src={previewUrl}
-                className="w-full h-full border-0"
-              />
-            )}
-          </div>
+          <PdfPages
+            blob={previewBlob}
+            loading={previewLoading && !previewBlob}
+            emptyText={previewError || ''}
+            className="min-h-0 flex-1 rounded-none border-0"
+          />
         </div>
       </div>
     </div>

@@ -56,6 +56,10 @@ import {
 import axios from 'axios';
 import { getMyPermissions } from '../../utils/myPermissions';
 import { localDateString, localDateTimeString, localDateTimeToApi } from '../../utils/localDate';
+import { fahrenheitToC, storedTempToF, temperatureError } from '../../utils/bodyTemperature';
+import TemperatureInput from '../../components/vitals/TemperatureInput';
+import VitalNumberInput from '../../components/vitals/VitalNumberInput';
+import { VITAL_LIMITS } from '../../utils/vitalLimits';
 import ActionKpiCard from '../../components/dashboard/ActionKpiCard';
 import DashboardDrillDialog from '../../components/dashboard/DashboardDrillDialog';
 
@@ -356,11 +360,6 @@ const InpatientModule = () => {
   const docUploadInputRef = useRef(null);
   const [pdfPreview, setPdfPreview] = useState(null);
   // Bill PDF preview dialog
-  const [showBillPdfDialog, setShowBillPdfDialog] = useState(false);
-  const [billPdfUrl, setBillPdfUrl] = useState(null);
-  const [billPdfAdmissionId, setBillPdfAdmissionId] = useState(null);
-  const [billPdfIncludeHeader, setBillPdfIncludeHeader] = useState(false);
-  const [billPdfLoading, setBillPdfLoading] = useState(false);
   const [nursingNotes, setNursingNotes] = useState([]);
   // LOA dialog state
   const [loaDialog, setLoaDialog] = useState({ open: false, admissionId: null,
@@ -378,7 +377,7 @@ const InpatientModule = () => {
   const [showVitalsDialog, setShowVitalsDialog] = useState(false);
   const VITALS_BLANK = {
     shift: 'morning', bp_systolic: '', bp_diastolic: '', heart_rate: '', respiratory_rate: '',
-    temperature_c: '', spo2: '', blood_glucose: '', pain_score: '', gcs_score: '',
+    temperature_f: '', spo2: '', blood_glucose: '', pain_score: '', gcs_score: '',
     consciousness: '', on_supplemental_o2: false,
     weight_kg: '', height_cm: '', position: '', notes: '',
   };
@@ -2201,6 +2200,11 @@ const InpatientModule = () => {
       });
       return;
     }
+    const tempError = temperatureError(vitalsForm.temperature_f);
+    if (tempError) {
+      toast({ variant: 'destructive', title: 'Check the temperature', description: tempError });
+      return;
+    }
     setLoading(true);
     try {
       const payload = {};
@@ -2208,7 +2212,9 @@ const InpatientModule = () => {
         if (v === '' || v === null) return;
         if (['bp_systolic', 'bp_diastolic', 'heart_rate', 'respiratory_rate', 'spo2', 'pain_score', 'gcs_score'].includes(k)) {
           payload[k] = parseInt(v, 10);
-        } else if (['temperature_c', 'blood_glucose', 'weight_kg', 'height_cm'].includes(k)) {
+        } else if (k === 'temperature_f') {
+          payload.temperature_c = fahrenheitToC(v);
+        } else if (['blood_glucose', 'weight_kg', 'height_cm'].includes(k)) {
           payload[k] = parseFloat(v);
         } else {
           payload[k] = v;
@@ -2355,18 +2361,12 @@ const InpatientModule = () => {
     } finally { setLoading(false); }
   };
 
-  const handlePrintDepositReceipt = async (depositId) => {
-    try {
-      const res = await axios.get(
-        `/api/inpatient/deposits/${depositId}/receipt/pdf`,
-        { responseType: 'blob' },
-      );
-      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      printPdfFromUrl(url);
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    } catch (err) {
-      toast({ variant: 'destructive', title: 'Could not load receipt' });
-    }
+  const handlePrintDepositReceipt = (depositId) => {
+    printPdfFromUrl(`/api/inpatient/deposits/${depositId}/receipt/pdf`, {
+      title: 'Deposit receipt',
+      filename: 'deposit-receipt.pdf',
+      onError: (message) => toast({ variant: 'destructive', title: 'Could not load receipt', description: message }),
+    });
   };
 
   // Phase 2: Ancillary charge
@@ -3263,46 +3263,18 @@ const InpatientModule = () => {
     }
   };
 
-  const handlePrintBillPdf = async (admissionId, billId = null, opts = {}) => {
-    setBillPdfLoading(true);
-    try {
-      const params = {};
-      if (billId) params.bill_id = billId;
-      if (opts.asInterim) params.as_interim = true;
-      const res = await axios.get(
-        `/api/inpatient/admissions/${admissionId}/bill/pdf`,
-        { responseType: 'blob', params: Object.keys(params).length ? params : undefined },
-      );
-      if (billPdfUrl) URL.revokeObjectURL(billPdfUrl);
-      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      setBillPdfUrl(url);
-      setBillPdfAdmissionId(admissionId);
-      setShowBillPdfDialog(true);
-    } catch (err) {
-      let msg = 'Failed to generate bill PDF';
-      try {
-        if (err.response?.data instanceof Blob) {
-          const text = await err.response.data.text();
-          const json = JSON.parse(text);
-          if (typeof json.detail === 'string') msg = json.detail;
-          else if (json.detail?.message) msg = json.detail.message;
-        } else if (typeof err.response?.data?.detail === 'string') {
-          msg = err.response.data.detail;
-        }
-      } catch { /* keep default msg */ }
-      toast({ variant: 'destructive', title: 'Error', description: msg });
-    } finally { setBillPdfLoading(false); }
-  };
-
-  const closeBillPdfDialog = () => {
-    setShowBillPdfDialog(false);
-    if (billPdfUrl) { URL.revokeObjectURL(billPdfUrl); setBillPdfUrl(null); }
-    setBillPdfAdmissionId(null);
-  };
-
-  const printBillPdf = () => {
-    if (billPdfUrl) printPdfFromUrl(billPdfUrl);
-  };
+  const handlePrintBillPdf = (admissionId, billId = null, opts = {}) => printPdfFromUrl(
+    `/api/inpatient/admissions/${admissionId}/bill/pdf`,
+    {
+      params: {
+        ...(billId ? { bill_id: billId } : {}),
+        ...(opts.asInterim ? { as_interim: true } : {}),
+      },
+      title: opts.asInterim ? 'Interim bill' : 'Inpatient bill',
+      filename: 'inpatient-bill.pdf',
+      onError: (message) => toast({ variant: 'destructive', title: 'Error', description: message }),
+    },
+  );
 
   // Filtered admissions — sub-tab also hides pending-acceptance rows from
   // the Active sub-tab so they only appear under Pending Acceptance.
@@ -5260,7 +5232,7 @@ const InpatientModule = () => {
                         <div className="flex justify-between items-center">
                           <div className="text-sm text-gray-600">
                             {latestVitals ? (
-                              <>Latest: BP {latestVitals.bp_systolic || '–'}/{latestVitals.bp_diastolic || '–'} · HR {latestVitals.heart_rate || '–'} · SpO₂ {latestVitals.spo2 || '–'}% · Temp {latestVitals.temperature_c || '–'}°C{latestVitals.is_abnormal && <span className="ml-2 inline-flex items-center text-red-600 font-medium"><AlertTriangle className="h-3.5 w-3.5 mr-0.5" />Abnormal</span>}</>
+                              <>Latest: BP {latestVitals.bp_systolic || '–'}/{latestVitals.bp_diastolic || '–'} · HR {latestVitals.heart_rate || '–'} · SpO₂ {latestVitals.spo2 || '–'}% · Temp {storedTempToF(latestVitals.temperature_c) ?? '–'}°F{latestVitals.is_abnormal && <span className="ml-2 inline-flex items-center text-red-600 font-medium"><AlertTriangle className="h-3.5 w-3.5 mr-0.5" />Abnormal</span>}</>
                             ) : 'No vitals recorded yet'}
                           </div>
                           {canRecordVitals && (
@@ -5309,7 +5281,7 @@ const InpatientModule = () => {
                                       </td>
                                       {cell('heart_rate', v.heart_rate)}
                                       {cell('respiratory_rate', v.respiratory_rate)}
-                                      {cell('temperature_c', v.temperature_c, '°')}
+                                      {cell('temperature_c', storedTempToF(v.temperature_c), '°F')}
                                       {cell('spo2', v.spo2, '%')}
                                       {cell('blood_glucose', v.blood_glucose)}
                                       {cell('pain_score', v.pain_score)}
@@ -7249,39 +7221,39 @@ const InpatientModule = () => {
               </div>
               <div>
                 <Label>BP Systolic (mmHg)</Label>
-                <Input type="number" value={vitalsForm.bp_systolic} onChange={e => setVitalsForm(p => ({ ...p, bp_systolic: e.target.value }))} placeholder="120" />
+                <VitalNumberInput {...VITAL_LIMITS.bp_systolic} value={vitalsForm.bp_systolic} onChange={e => setVitalsForm(p => ({ ...p, bp_systolic: e.target.value }))} placeholder="120" />
               </div>
               <div>
                 <Label>BP Diastolic (mmHg)</Label>
-                <Input type="number" value={vitalsForm.bp_diastolic} onChange={e => setVitalsForm(p => ({ ...p, bp_diastolic: e.target.value }))} placeholder="80" />
+                <VitalNumberInput {...VITAL_LIMITS.bp_diastolic} value={vitalsForm.bp_diastolic} onChange={e => setVitalsForm(p => ({ ...p, bp_diastolic: e.target.value }))} placeholder="80" />
               </div>
               <div>
                 <Label>Heart Rate (bpm)</Label>
-                <Input type="number" value={vitalsForm.heart_rate} onChange={e => setVitalsForm(p => ({ ...p, heart_rate: e.target.value }))} placeholder="72" />
+                <VitalNumberInput {...VITAL_LIMITS.heart_rate} value={vitalsForm.heart_rate} onChange={e => setVitalsForm(p => ({ ...p, heart_rate: e.target.value }))} placeholder="72" />
               </div>
               <div>
                 <Label>Resp. Rate (/min)</Label>
-                <Input type="number" value={vitalsForm.respiratory_rate} onChange={e => setVitalsForm(p => ({ ...p, respiratory_rate: e.target.value }))} placeholder="16" />
+                <VitalNumberInput {...VITAL_LIMITS.respiratory_rate} value={vitalsForm.respiratory_rate} onChange={e => setVitalsForm(p => ({ ...p, respiratory_rate: e.target.value }))} placeholder="16" />
               </div>
               <div>
                 <Label>SpO₂ (%)</Label>
-                <Input type="number" value={vitalsForm.spo2} onChange={e => setVitalsForm(p => ({ ...p, spo2: e.target.value }))} placeholder="98" />
+                <VitalNumberInput {...VITAL_LIMITS.spo2} value={vitalsForm.spo2} onChange={e => setVitalsForm(p => ({ ...p, spo2: e.target.value }))} placeholder="98" />
               </div>
-              <div>
-                <Label>Temperature (°C)</Label>
-                <Input type="number" step="0.1" value={vitalsForm.temperature_c} onChange={e => setVitalsForm(p => ({ ...p, temperature_c: e.target.value }))} placeholder="36.8" />
-              </div>
+              <TemperatureInput
+                value={vitalsForm.temperature_f}
+                onChange={v => setVitalsForm(p => ({ ...p, temperature_f: v }))}
+              />
               <div>
                 <Label>Blood Glucose (mg/dL)</Label>
-                <Input type="number" step="0.1" value={vitalsForm.blood_glucose} onChange={e => setVitalsForm(p => ({ ...p, blood_glucose: e.target.value }))} placeholder="110" />
+                <VitalNumberInput {...VITAL_LIMITS.blood_glucose} decimals={1} value={vitalsForm.blood_glucose} onChange={e => setVitalsForm(p => ({ ...p, blood_glucose: e.target.value }))} placeholder="110" />
               </div>
               <div>
                 <Label>Pain (0-10)</Label>
-                <Input type="number" min="0" max="10" value={vitalsForm.pain_score} onChange={e => setVitalsForm(p => ({ ...p, pain_score: e.target.value }))} />
+                <VitalNumberInput {...VITAL_LIMITS.pain} value={vitalsForm.pain_score} onChange={e => setVitalsForm(p => ({ ...p, pain_score: e.target.value }))} />
               </div>
               <div>
                 <Label>GCS (3-15)</Label>
-                <Input type="number" min="3" max="15" value={vitalsForm.gcs_score} onChange={e => setVitalsForm(p => ({ ...p, gcs_score: e.target.value }))} />
+                <VitalNumberInput {...VITAL_LIMITS.gcs} value={vitalsForm.gcs_score} onChange={e => setVitalsForm(p => ({ ...p, gcs_score: e.target.value }))} />
               </div>
               <div>
                 <Label>Consciousness (AVPU)</Label>
@@ -7305,11 +7277,11 @@ const InpatientModule = () => {
               </div>
               <div>
                 <Label>Weight (kg)</Label>
-                <Input type="number" step="0.1" value={vitalsForm.weight_kg} onChange={e => setVitalsForm(p => ({ ...p, weight_kg: e.target.value }))} />
+                <VitalNumberInput {...VITAL_LIMITS.weight} decimals={2} value={vitalsForm.weight_kg} onChange={e => setVitalsForm(p => ({ ...p, weight_kg: e.target.value }))} />
               </div>
               <div>
                 <Label>Height (cm)</Label>
-                <Input type="number" step="0.1" value={vitalsForm.height_cm} onChange={e => setVitalsForm(p => ({ ...p, height_cm: e.target.value }))} />
+                <VitalNumberInput {...VITAL_LIMITS.height} decimals={1} value={vitalsForm.height_cm} onChange={e => setVitalsForm(p => ({ ...p, height_cm: e.target.value }))} />
               </div>
             </div>
             <div>
@@ -9732,35 +9704,6 @@ const InpatientModule = () => {
             <p className="text-xs text-gray-400">
               {roomBeds.length} bed{roomBeds.length !== 1 ? 's' : ''} total, {roomBeds.filter(b => b.status === 'available').length} available
             </p>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Bill PDF Preview Dialog */}
-      <Dialog open={showBillPdfDialog} onOpenChange={(open) => { if (!open) closeBillPdfDialog(); }}>
-        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileText className="h-5 w-5" />
-              Bill Preview
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex-1 min-h-[500px] border rounded-lg overflow-hidden">
-            {billPdfLoading ? (
-              <div className="flex items-center justify-center h-full text-gray-500">Loading PDF…</div>
-            ) : billPdfUrl ? (
-              <iframe src={billPdfUrl} className="w-full h-full border-0" title="Bill Preview" style={{ minHeight: 500 }} />
-            ) : null}
-          </div>
-          <p className="text-xs text-muted-foreground pt-3 border-t">
-            Letterhead follows Administration → Customisations.
-          </p>
-          <div className="flex items-center gap-3 pt-3">
-            <div className="flex-1" />
-            <Button variant="outline" onClick={printBillPdf} disabled={!billPdfUrl}>
-              <Printer className="h-4 w-4 mr-1" /> Print
-            </Button>
-            <Button variant="ghost" onClick={closeBillPdfDialog}>Close</Button>
           </div>
         </DialogContent>
       </Dialog>

@@ -3,6 +3,7 @@ import axios from 'axios';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../../components/ui/card';
 import { Button } from '../../../../components/ui/button';
 import { Input } from '../../../../components/ui/input';
+import { TablePager, usePageSize } from '../../../../components/ui/table-pager';
 import { Badge } from '../../../../components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../../components/ui/select';
 import { useToast } from '../../../../hooks/use-toast';
@@ -30,7 +31,8 @@ import { costPcsFromMrp, formatMoney } from '../../../../utils/pharmacyUnits';
 export default function MedicinesTab() {
   const { toast } = useToast();
   const [rows, setRows] = useState([]);
-  const PAGE_SIZE = 500;
+  const [pageSize, setPageSize] = usePageSize('pharmacy_medicines_page_size');
+  const [searchText, setSearchText] = useState('');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
@@ -59,27 +61,47 @@ export default function MedicinesTab() {
   const { masters, setMasters, reload: loadMasters } = usePharmacyMedicineMasters(true);
   const { categories } = masters;
 
+  useEffect(() => {
+    if (searchText.trim() === search) return undefined;
+    const timer = setTimeout(() => { setSearch(searchText.trim()); setPage(0); }, 300);
+    return () => clearTimeout(timer);
+  }, [searchText, search]);
+
+  const requestRef = useRef(null);
+  const tableRef = useRef(null);
+  useEffect(() => () => requestRef.current?.abort(), []);
+
   const load = useCallback(async () => {
+    // Only the newest request may fill the table.
+    requestRef.current?.abort();
+    const request = new AbortController();
+    requestRef.current = request;
     setLoading(true);
     try {
       const params = {
         include_hidden: true,
         active_only: true,
-        limit: PAGE_SIZE,
-        offset: page * PAGE_SIZE,
+        limit: pageSize,
+        offset: page * pageSize,
       };
       if (search) params.search = search;
       if (scheduleFilter) params.schedule = scheduleFilter;
       if (categoryFilter) params.category_id = categoryFilter;
-      const r = await axios.get('/api/pharmacy/medicines', { params });
+      const r = await axios.get('/api/pharmacy/medicines', { params, signal: request.signal });
       const list = r.data || [];
+      const count = Number(r.headers['x-total-count']) || 0;
+      if (list.length === 0 && page > 0 && count > 0) {
+        // The last row of the last page was deleted: step back.
+        setPage(Math.ceil(count / pageSize) - 1);
+        return;
+      }
       setRows(list);
-      const reported = Number(r.headers['x-total-count']);
-      setTotal(Number.isFinite(reported) ? reported : list.length);
+      setTotal(count);
     } catch (e) {
+      if (axios.isCancel(e)) return;
       toast({ variant: 'destructive', title: 'Failed to load medicines', description: errMsg(e) });
-    } finally { setLoading(false); }
-  }, [search, scheduleFilter, categoryFilter, page, toast]);
+    } finally { if (requestRef.current === request) setLoading(false); }
+  }, [search, scheduleFilter, categoryFilter, page, pageSize, toast]);
 
   useEffect(() => { loadMasters(); }, [loadMasters]);
   useEffect(() => { load(); }, [load]);
@@ -226,6 +248,22 @@ export default function MedicinesTab() {
     }
   };
 
+  const goToPage = (next) => {
+    setPage(next);
+    tableRef.current?.scrollIntoView({ block: 'nearest' });
+  };
+  const pager = total > 0 ? (
+    <TablePager
+      page={page}
+      pageSize={pageSize}
+      total={total}
+      loading={loading}
+      noun="medicines"
+      onPage={goToPage}
+      onPageSize={(size, next) => { setPageSize(size); goToPage(next); }}
+    />
+  ) : null;
+
   return (
     <Card>
       <CardHeader>
@@ -235,7 +273,7 @@ export default function MedicinesTab() {
             <div className="relative">
               <Search className="absolute left-2 top-2.5 h-4 w-4 text-gray-400" />
               <Input className="pl-8 h-8 w-56" placeholder="Search name / code / barcode…"
-                value={search} onChange={e => { setSearch(e.target.value); setPage(0); }} />
+                value={searchText} onChange={e => setSearchText(e.target.value)} />
             </div>
             <Select value={scheduleFilter || 'any'} onValueChange={v => { setScheduleFilter(v === 'any' ? '' : v); setPage(0); }}>
               <SelectTrigger className="w-40 h-8"><SelectValue placeholder="Any schedule" /></SelectTrigger>
@@ -306,12 +344,14 @@ export default function MedicinesTab() {
             onDismiss={() => setDismissedJobId(activeJob.job_id)}
           />
         )}
-        {loading ? (
+        {loading && rows.length === 0 ? (
           <p className="text-center py-6 text-gray-500 text-sm">Loading…</p>
         ) : rows.length === 0 ? (
-          <p className="text-center py-6 text-gray-500 text-sm">No medicines yet</p>
+          <p className="text-center py-6 text-gray-500 text-sm">{search || scheduleFilter || categoryFilter ? 'No matching medicines' : 'No medicines yet'}</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div ref={tableRef} className="scroll-mt-4">
+          {pager}
+          <div className={`overflow-x-auto ${loading ? 'opacity-50 transition-opacity' : ''}`} aria-busy={loading}>
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b text-left text-gray-600">
@@ -382,20 +422,7 @@ export default function MedicinesTab() {
               </tbody>
             </table>
           </div>
-        )}
-        {total > PAGE_SIZE && (
-          <div className="flex items-center justify-between gap-3 mt-3 text-sm text-gray-600">
-            <span>
-              Showing {(page * PAGE_SIZE + 1).toLocaleString()}–{Math.min(total, (page + 1) * PAGE_SIZE).toLocaleString()} of {total.toLocaleString()}
-            </span>
-            <div className="flex gap-2">
-              <Button size="sm" variant="outline" disabled={page === 0 || loading} onClick={() => setPage((p) => p - 1)}>
-                Previous
-              </Button>
-              <Button size="sm" variant="outline" disabled={(page + 1) * PAGE_SIZE >= total || loading} onClick={() => setPage((p) => p + 1)}>
-                Next
-              </Button>
-            </div>
+          {pager}
           </div>
         )}
       </CardContent>

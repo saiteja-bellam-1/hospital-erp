@@ -7,12 +7,15 @@ module widths are snapped to the printer DPI (203, 300, or 600).
 """
 from __future__ import annotations
 
-from typing import Literal, Optional, Tuple
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Iterable, Literal, Optional, Tuple
 
-from reportlab.graphics import renderPDF, renderSVG
 from reportlab.graphics.barcode.eanbc import Ean13BarcodeWidget
+from reportlab.graphics.barcode.qr import QrCodeWidget
 from reportlab.graphics.barcode.widgets import BarcodeCode128
-from reportlab.graphics.shapes import Drawing, Group
+from reportlab.graphics.shapes import Drawing, Group, Rect
+from reportlab.lib.colors import black
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
@@ -23,6 +26,7 @@ from app.services.barcode_service import (
     PREFIX_PHARMACY_ITEM,
     validate_ean13,
 )
+from app.utils.svg_canvas import paint_drawing
 
 Symbology = Literal["code128", "ean13"]
 
@@ -55,8 +59,6 @@ def dot_size_pt(dpi: int = DEFAULT_LABEL_DPI) -> float:
     """Width of one printer dot in PDF points."""
     return (25.4 / normalize_label_dpi(dpi)) * mm
 DEFAULT_BAR_WIDTH_PT = 0.33 * mm  # GS1 nominal X before fit/snap
-# Share of a barcode band reserved for the digits under the bars.
-DIGIT_BAND_RATIO = 0.22
 # Narrowest bar a typical handheld scanner still reads (~0.21 mm). Below
 # this the symbol is unreadable, so callers get None and print text only.
 MIN_READABLE_MODULE_PT = 0.6
@@ -371,93 +373,140 @@ def draw_linear_barcode(
         draw_x = x + max(0.0, (box_w - dw) / 2)
     elif align == "right":
         draw_x = x + max(0.0, (box_w - dw))
-    renderPDF.draw(drawing, c, draw_x, y)
+    paint_drawing(c, drawing, draw_x, y)
     return dw, dh, sym
 
 
-def draw_barcode_with_digits_below(
-    c: canvas.Canvas,
-    value: str,
-    center_x: float,
-    zone_bottom: float,
-    zone_width: float,
-    zone_height: float,
-    *,
-    symbology: Optional[Symbology] = None,
-    dpi: int = DEFAULT_LABEL_DPI,
-) -> Optional[Symbology]:
-    """Pharmacy-style: bars centered in zone, human-readable digits under bars.
+# How a label may encode its value. "auto" prefers bars and only falls back to
+# a QR code when no scannable bar code fits the sticker.
+LABEL_CODE_TYPES = ("auto", "bars", "qr")
+DEFAULT_LABEL_CODE_TYPE = "auto"
+# 2D scanners want roughly 0.3 mm squares from a thermal head.
+MIN_QR_MODULE_MM = 0.3
+QR_QUIET_MODULES = 2
 
-    Digit glyph box and bars stay inside [zone_bottom, zone_bottom+zone_height].
+
+def normalize_label_code_type(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in LABEL_CODE_TYPES else DEFAULT_LABEL_CODE_TYPE
+
+
+@dataclass(frozen=True)
+class LabelSymbol:
+    """A barcode sized for one sticker."""
+
+    drawing: Drawing
+    kind: str  # code128 | ean13 | qr
+    value: str
+
+    @property
+    def is_qr(self) -> bool:
+        return self.kind == "qr"
+
+
+def _whole_dot_bars(
+    value: str, sym: Symbology, max_width: float, max_height: float, dpi: int,
+) -> Optional[Drawing]:
+    """Bars whose narrowest element is a whole number of printer dots, or None.
+
+    A fractional module is rounded unevenly by the thermal head (some bars one
+    dot, some two), which is what makes a symbol look right and fail to scan.
     """
-    if zone_height < 2.0 * mm or zone_width < 4.0 * mm:
+    payload = barcode_payload(value, sym)
+    if not payload or max_height < 2.5 * mm:
         return None
-    payload_preview = (value or "").strip()
-    # Digits take a fixed share of the band so they grow with the sticker.
-    digit_band = zone_height * DIGIT_BAND_RATIO
-    digit_pt = (digit_band / mm) * 0.78 * 72.0 / 25.4
-    ascent = digit_pt * 0.72 * (25.4 / 72.0)
-    descent = digit_pt * 0.28 * (25.4 / 72.0)
-    bars_h = max(1.0, zone_height - digit_band)
-    max_bar_w = zone_width
-    built = build_barcode_drawing(
-        value,
-        max_width=max_bar_w,
-        max_height=bars_h,
-        symbology=symbology,
-        human_readable=False,
-        dpi=dpi,
-    )
-    text = payload_preview[:32]
-    if not built:
-        # Unencodable / too long to scan: print the value as text only, so
-        # the sticker never carries bars that read as something else.
-        if text:
-            c.setFont("Helvetica", digit_pt)
-            c.drawCentredString(center_x, zone_bottom + descent, text)
-        return None
-    drawing, sym, _module = built
-    dw = float(drawing.width)
-    dh = float(drawing.height)
-    bar_x = center_x - dw / 2
-    bars_bottom = zone_bottom + digit_band
-    bar_y = bars_bottom + max(0.0, (bars_h - dh) / 2)
-    # Never let bars climb past the zone top.
-    if bar_y + dh > zone_bottom + zone_height:
-        bar_y = max(bars_bottom, zone_bottom + zone_height - dh)
-    renderPDF.draw(drawing, c, bar_x, bar_y)
-    if text:
-        c.setFont("Helvetica", digit_pt)
-        digit_baseline = zone_bottom + descent
-        c.drawCentredString(center_x, digit_baseline, text)
-    return sym
+    dot = dot_size_pt(dpi)
+    dots = MIN_MODULE_DOTS
+    while dots * dot + 1e-9 < MIN_READABLE_MODULE_PT:
+        dots += 1
+    best = None
+    while dots <= MAX_MODULE_DOTS:
+        src = _raw_barcode_drawing(
+            payload, sym, bar_width=dots * dot, bar_height=max_height, human_readable=False,
+        )
+        if src is None or src.width > max_width + 1e-6:
+            break
+        best = src
+        dots += 1
+    return best
 
 
-def barcode_svg_markup(
-    value: str,
-    *,
-    max_width_mm: float,
-    max_height_mm: float,
-    symbology: Optional[Symbology] = None,
-    human_readable: bool = False,
-    dpi: int = DEFAULT_LABEL_DPI,
-) -> Optional[str]:
-    """SVG fragment for HTML thermal print (same fit rules as PDF)."""
-    built = build_barcode_drawing(
-        value,
-        max_width=max_width_mm * mm,
-        max_height=max_height_mm * mm,
-        symbology=symbology,
-        human_readable=human_readable,
-        dpi=dpi,
-    )
-    if not built:
-        return None
-    drawing, _sym, _module = built
+def _qr_drawing(value: str, max_size: float, dpi: int) -> Optional[Drawing]:
+    dot = dot_size_pt(dpi)
     try:
-        return renderSVG.drawToString(drawing)
+        widget = QrCodeWidget(value, barLevel="M")
+        widget.draw()  # builds the module matrix
+        qr = widget.qr
+        count = qr.getModuleCount()
     except Exception:
         return None
+    side = count + 2 * QR_QUIET_MODULES
+    dots = int((max_size + 1e-6) / (side * dot))
+    if dots * dot + 1e-9 < MIN_QR_MODULE_MM * mm:
+        return None
+    unit = dots * dot
+    drawing = Drawing(side * unit, side * unit)
+    for row in range(count):
+        col = 0
+        while col < count:
+            if not qr.isDark(row, col):
+                col += 1
+                continue
+            start = col
+            while col < count and qr.isDark(row, col):
+                col += 1
+            drawing.add(Rect(
+                (start + QR_QUIET_MODULES) * unit,
+                (count - 1 - row + QR_QUIET_MODULES) * unit,
+                (col - start) * unit,
+                unit,
+                fillColor=black, strokeColor=None, strokeWidth=0,
+            ))
+    return drawing
+
+
+def fit_label_symbol(
+    values: Iterable[str],
+    *,
+    bars_width: float,
+    bars_height: float,
+    qr_size: float,
+    dpi: int = DEFAULT_LABEL_DPI,
+    code_type: str = DEFAULT_LABEL_CODE_TYPE,
+) -> Optional[LabelSymbol]:
+    """Best scannable symbol for a sticker (sizes in points).
+
+    `values` are interchangeable identifiers, most preferred first (a patient's
+    MRN, then their shorter numeric code). Internal 13-digit codes are valid
+    EAN-13 numbers, and EAN-13 needs 113 modules against 143 for Code128, so it
+    is the next thing to try when Code128 is too wide. Quiet zones are part of
+    the measured width.
+    """
+    key = tuple(v for v in ((x or "").strip() for x in values) if v)
+    return _fit_label_symbol(
+        key, round(bars_width, 3), round(bars_height, 3), round(qr_size, 3),
+        normalize_label_dpi(dpi), normalize_label_code_type(code_type),
+    )
+
+
+@lru_cache(maxsize=256)
+def _fit_label_symbol(values, bars_width, bars_height, qr_size, dpi, code_type) -> Optional[LabelSymbol]:
+    if code_type != "qr":
+        for value in values:
+            first = resolve_label_symbology(value)
+            order = [first] + [s for s in ("code128", "ean13") if s != first]
+            for sym in order:
+                drawing = _whole_dot_bars(value, sym, bars_width, bars_height, dpi)
+                if drawing is not None:
+                    return LabelSymbol(drawing, sym, value)
+    if code_type != "bars":
+        for value in values:
+            if not code128_encodable(value):
+                continue
+            drawing = _qr_drawing(value, qr_size, dpi)
+            if drawing is not None:
+                return LabelSymbol(drawing, "qr", value)
+    return None
 
 
 def vertical_mrn_barcode_drawing(

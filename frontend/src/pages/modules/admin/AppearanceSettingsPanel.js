@@ -467,12 +467,12 @@ export default function AppearanceSettingsPanel() {
             <CardContent className="space-y-4">
               <p className="text-sm text-muted-foreground">
                 The same sizes are on Customisations → Labels, saved separately for
-                outpatient, laboratory, and pharmacy. Match the preset to your physical roll.
-                Match Printer DPI to the label printer (203 standard, 300 or 600 for a sharper barcode).
-                EAN-13 stickers need about 30&nbsp;mm+ width to stay scannable.
+                outpatient, laboratory, and pharmacy. Pick the sticker size and how many sit
+                side by side on your roll, then print test stickers to check the alignment.
               </p>
               <LabelSettingsFields
                 title="Lab sample labels"
+                labelKind="lab"
                 settings={labLabelSettings}
                 onChange={setLabLabelSettings}
                 showLabName
@@ -484,6 +484,7 @@ export default function AppearanceSettingsPanel() {
               />
               <LabelSettingsFields
                 title="Outpatient labels"
+                labelKind="patient_file"
                 settings={patientFileLabelSettings}
                 onChange={setPatientFileLabelSettings}
               />

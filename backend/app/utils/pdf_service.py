@@ -28,6 +28,7 @@ import json
 import os
 import re
 
+from app.utils.temperature import stored_c_to_f
 from app.utils.patient_age import age_display_from_data
 from app.utils.pdf_layout import active_pdf_layout, section_on as _section_on, use_pdf_layout
 from app.utils.prescription_schedule import frequency_schedule_label
@@ -1164,6 +1165,10 @@ def _build_lab_results_table(results_list, *, page_width, cell_label, cell_value
     return results_table
 
 
+from app.utils.print_paper import THERMAL_WIDTHS_MM, current_print_request, resolve_paper  # noqa: E402
+from app.utils.thermal_receipt import RECEIPT_BUILDERS, build_receipt  # noqa: E402
+
+
 class PDFService:
     def __init__(self):
         self.styles = getSampleStyleSheet()
@@ -1175,6 +1180,23 @@ class PDFService:
 
             def wrapped(*args, **kwargs):
                 layout = kwargs.pop("pdf_layout", None)
+                paper = kwargs.pop("paper", None)
+                receipt_options = kwargs.pop("receipt_options", None)
+                if paper is not None and name in RECEIPT_BUILDERS:
+                    paper = resolve_paper(paper, name[len("generate_"):-len("_pdf")])
+                    if paper in THERMAL_WIDTHS_MM:
+                        req = current_print_request()
+                        as_html = bool(req and req.html)
+                        params = inspect.signature(fn).bind_partial(*args, **kwargs).arguments
+                        data, hospital = list(params.values())[:2]
+                        with use_pdf_layout(layout):
+                            receipt = build_receipt(
+                                name, data, hospital, paper,
+                                html=as_html, options=receipt_options, kwargs=kwargs,
+                            )
+                        if as_html:
+                            req.served_html = True
+                        return receipt
                 ctx = {}
                 try:
                     bound = inspect.signature(fn).bind_partial(*args, **kwargs)
@@ -4344,7 +4366,7 @@ class PDFService:
         vitals = payload.get('vitals') or []
         if vitals:
             elements.append(Paragraph("Vitals Record", section_heading))
-            v_headers = ['Date/Time', 'BP', 'HR', 'RR', 'Temp', 'SpO2', 'Glucose', 'Pain', 'GCS', 'Flags']
+            v_headers = ['Date/Time', 'BP', 'HR', 'RR', 'Temp °F', 'SpO2', 'Glucose', 'Pain', 'GCS', 'Flags']
             v_rows = []
             for v in vitals:
                 v_rows.append([
@@ -4352,7 +4374,7 @@ class PDFService:
                     _str(v.get('bp')),
                     _str(v.get('heart_rate')),
                     _str(v.get('respiratory_rate')),
-                    _str(v.get('temperature_c')),
+                    _str(stored_c_to_f(v.get('temperature_c'))),
                     _str(v.get('spo2')),
                     _str(v.get('blood_glucose')),
                     _str(v.get('pain_score')),
@@ -4960,28 +4982,10 @@ class PDFService:
         buffer.seek(0)
         return buffer
 
-    def generate_consent_pdf(self, consent_data, hospital_info, include_header=True, letterhead_gap_pt=DEFAULT_LETTERHEAD_GAP_PT, footer_gap_pt=0):
-        """Signed consent form PDF."""
-        buffer = BytesIO()
-        doc = _doc_template(buffer, pagesize=A4, rightMargin=40, leftMargin=40, topMargin=PDF_TOP_MARGIN_PT, bottomMargin=_bottom_margin(30, footer_gap_pt))
-        elements = []
-        page_width = _usable_width(80)
-
-        title_style = _paragraph_style('Title', parent=self.styles['Title'],
-            fontSize=14, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
-        sub_style = _paragraph_style('Sub', parent=self.styles['Normal'],
-            fontSize=9, alignment=1, fontName='Helvetica', textColor=colors.black, spaceAfter=2)
-        heading = _paragraph_style('Heading', parent=self.styles['Normal'],
-            fontSize=11, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
-        body = _paragraph_style('Body', parent=self.styles['Normal'],
-            fontSize=10, fontName='Helvetica', textColor=colors.black, spaceAfter=4)
-        label_small = _paragraph_style('Label', parent=self.styles['Normal'],
-            fontSize=9, fontName='Helvetica-Bold', textColor=colors.black)
-        footer_style = _paragraph_style('Footer', parent=self.styles['Normal'],
-            fontSize=8, alignment=1, fontName='Helvetica', textColor=colors.black)
-
-        doc_number = consent_data.get('doc_number') or ''
-
+    def _form_letterhead(self, elements, hospital_info, include_header, letterhead_gap_pt, page_width,
+                         title_style, sub_style, doc_number=''):
+        """Hospital letterhead for consents and certificates, or the gap for
+        pre-printed stationery."""
         if include_header:
             # Header: hospital logo (left) + name/subname/address/contact (centre)
             # + doc number (right) — mirrors the OPD/bill header layout.
@@ -5050,6 +5054,94 @@ class PDFService:
                     _paragraph_style('DocNumNoH', parent=self.styles['Normal'],
                         fontSize=9, fontName='Helvetica-Bold', alignment=2, textColor=colors.black)
                 ))
+
+    def generate_certificate_pdf(self, cert_data, hospital_info, include_header=True, letterhead_gap_pt=DEFAULT_LETTERHEAD_GAP_PT, footer_gap_pt=0, watermark=None):
+        """Front-desk certificate, consent or assessment form. Wording and
+        layout come from services/certificate_catalog.py."""
+        from app.utils.certificate_pdf import body_flowables, certificate_title, info_rows
+
+        page_width = _usable_width(80)
+        title_style = _paragraph_style('CertHospital', parent=self.styles['Title'],
+            fontSize=14, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
+        sub_style = _paragraph_style('CertSub', parent=self.styles['Normal'],
+            fontSize=9, alignment=1, fontName='Helvetica', textColor=colors.black, spaceAfter=2)
+        name_style = _paragraph_style('CertTitle', parent=self.styles['Normal'],
+            fontSize=13, leading=16, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
+        info_style = _paragraph_style('CertInfo', parent=self.styles['Normal'],
+            fontSize=9.5, leading=12, fontName='Helvetica', textColor=colors.black)
+        title = certificate_title(cert_data)
+        patient = (cert_data.get('patient') or {}).get('name') or ''
+        running = "  |  ".join(x for x in (title, cert_data.get('number'), patient) if x)
+
+        def build(pages):
+            buffer = BytesIO()
+            doc = _doc_template(buffer, pagesize=A4, rightMargin=40, leftMargin=40,
+                                topMargin=PDF_TOP_MARGIN_PT, bottomMargin=_bottom_margin(36, footer_gap_pt),
+                                title=title, author=str(hospital_info.get('name') or ''))
+            elements = []
+            self._form_letterhead(elements, hospital_info, include_header, letterhead_gap_pt, page_width,
+                                  title_style, sub_style)
+            elements.append(_spacer(1, 6))
+            elements.append(Paragraph(_esc(title), name_style))
+            elements.append(_hr_flowable(width="100%", thickness=0.5, color=colors.black))
+            info = Table(
+                [[Paragraph(f"<b>{label}:</b> {_esc(value)}", info_style) for label, value in row]
+                 for row in info_rows(cert_data)],
+                colWidths=[page_width / 2] * 2,
+            )
+            info.setStyle(_table_style([
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                ('LEFTPADDING', (0, 0), (-1, -1), 0), ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+                ('TOPPADDING', (0, 0), (-1, -1), 2), ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+            ]))
+            elements += [_spacer(1, 3), info, _spacer(1, 3),
+                         _hr_flowable(width="100%", thickness=0.5, color=colors.black), _spacer(1, 10)]
+            elements += body_flowables(self, cert_data, page_width)
+
+            def page_footer(canvas_obj, doc_obj):
+                """Ties loose pages of a long form to their patient."""
+                y = doc_obj.bottomMargin - 14
+                canvas_obj.setFont(_canvas_font('Helvetica'), 8)
+                canvas_obj.setFillColor(colors.black)
+                canvas_obj.drawString(doc_obj.leftMargin, y, running[:95])
+                canvas_obj.drawRightString(doc_obj.pagesize[0] - doc_obj.rightMargin, y,
+                                           f"Page {canvas_obj.getPageNumber()} of {pages}")
+
+            _finalize(doc, elements, hospital_info, header_cb=page_footer if pages > 1 else None, watermark=watermark)
+            return buffer, doc.page
+
+        buffer, pages = build(1)
+        if pages > 1:
+            buffer, _ = build(pages)
+        buffer.seek(0)
+        return buffer
+
+    def generate_consent_pdf(self, consent_data, hospital_info, include_header=True, letterhead_gap_pt=DEFAULT_LETTERHEAD_GAP_PT, footer_gap_pt=0):
+        """Signed consent form PDF."""
+        buffer = BytesIO()
+        doc = _doc_template(buffer, pagesize=A4, rightMargin=40, leftMargin=40, topMargin=PDF_TOP_MARGIN_PT, bottomMargin=_bottom_margin(30, footer_gap_pt))
+        elements = []
+        page_width = _usable_width(80)
+
+        title_style = _paragraph_style('Title', parent=self.styles['Title'],
+            fontSize=14, alignment=1, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
+        sub_style = _paragraph_style('Sub', parent=self.styles['Normal'],
+            fontSize=9, alignment=1, fontName='Helvetica', textColor=colors.black, spaceAfter=2)
+        heading = _paragraph_style('Heading', parent=self.styles['Normal'],
+            fontSize=11, fontName='Helvetica-Bold', textColor=colors.black, spaceAfter=4)
+        body = _paragraph_style('Body', parent=self.styles['Normal'],
+            fontSize=10, fontName='Helvetica', textColor=colors.black, spaceAfter=4)
+        label_small = _paragraph_style('Label', parent=self.styles['Normal'],
+            fontSize=9, fontName='Helvetica-Bold', textColor=colors.black)
+        footer_style = _paragraph_style('Footer', parent=self.styles['Normal'],
+            fontSize=8, alignment=1, fontName='Helvetica', textColor=colors.black)
+
+        doc_number = consent_data.get('doc_number') or ''
+
+        self._form_letterhead(
+            elements, hospital_info, include_header, letterhead_gap_pt, page_width,
+            title_style, sub_style, doc_number,
+        )
 
         elements.append(_spacer(1, 8))
         ctype = _esc(str(consent_data.get('consent_type') or '').replace('_', ' ').upper(), newlines=False)

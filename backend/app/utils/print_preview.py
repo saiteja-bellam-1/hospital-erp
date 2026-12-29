@@ -12,7 +12,7 @@ from app.utils.pdf_settings import VALID_REPORT_KEYS, resolve_print_options_draf
 
 pdf_service = PDFService()
 
-_LAB_REPORT_TYPES = {"lab_report", "lab_bill"}
+_LAB_REPORT_TYPES = {"lab_report"}
 
 
 def _hospital_info(db: Session, hospital_id: int | None) -> dict:
@@ -364,6 +364,18 @@ def _sample_admission_detail() -> dict:
     }
 
 
+def _sample_certificate() -> dict:
+    now = datetime.now()
+    return {
+        "type": "medical", "number": "MC-PREVIEW", "date": now.date(), "date_time": now,
+        "guardian_relation": "S/o", "guardian_name": "Sample Father",
+        "patient": {"name": "Sample Patient", "mrn": "MRN-PREVIEW", "age": "45Y", "gender": "Male",
+                    "phone": "9876543210", "address": "Sample Village, Sample District"},
+        "doctor": {"name": "Dr. Sample Doctor", "qualification": "MBBS, MD"},
+        "values": {"diagnosis": "viral fever", "rest_days": "5"},
+    }
+
+
 def _sample_consent() -> dict:
     now = datetime.now()
     return {
@@ -486,6 +498,7 @@ def generate_print_preview_pdf(
     footer_gap_mm: float = 0.0,
     pdf_layout: dict | None = None,
     blank_rx_sections: dict | None = None,
+    bill_paper: dict | None = None,
 ):
     if report_type not in VALID_REPORT_KEYS:
         report_type = "opd_bill"
@@ -548,6 +561,10 @@ def generate_print_preview_pdf(
         kwargs["pdf_layout"] = normalize_pdf_layout(pdf_layout)
     else:
         kwargs["pdf_layout"] = get_pdf_layout(db, hospital_id)
+    from app.utils.pdf_settings import bill_paper_kwargs, get_bill_paper, normalize_bill_paper
+
+    paper = normalize_bill_paper(bill_paper) if bill_paper is not None else get_bill_paper(db, hospital_id)
+    kwargs.update(bill_paper_kwargs(paper, report_type))
     hi = _hospital_info(db, hospital_id)
 
     if report_type == "prescription":
@@ -594,7 +611,8 @@ def generate_print_preview_pdf(
                 "dispensed_at": datetime.now().isoformat(),
                 "patient_name": "Sample Patient",
                 "doctor_name": "Dr. Sample",
-                "items": [{"medicine_name": "Sample Medicine", "quantity": 10, "dosage": "1-0-1"}],
+                "prescription_number": "RX-PREVIEW",
+                "lines": [{"medicine_name": "Sample Medicine", "batch_number": "B1", "quantity": 10}],
             },
             hi,
             **kwargs,
@@ -637,6 +655,41 @@ def generate_print_preview_pdf(
             **kwargs,
         )
 
+    if report_type == "credit_note":
+        return pdf_service.generate_credit_note_pdf(
+            {
+                "credit_note_number": "CN-PREVIEW",
+                "credit_note_date": datetime.now().strftime("%d/%m/%Y"),
+                "amount": 500,
+                "reason": "Sample preview",
+                "patient_name": "Sample Patient",
+                "parent_bill_number": "BILL-PREVIEW",
+                "parent_bill_total": 1400,
+                "items": [{"name": "Sample consultation", "qty": 1, "unit_price": 500, "total": 500}],
+            },
+            hi,
+            **kwargs,
+        )
+
+    if report_type == "canteen_sale_receipt":
+        return pdf_service.generate_canteen_sale_receipt_pdf(
+            {
+                "sale_number": "CAN-PREVIEW",
+                "sale_date": datetime.now().isoformat(),
+                "payment_type": "cash",
+                "status": "completed",
+                "items": [
+                    {"item_name": "Tea", "quantity": 2, "unit_price": 10, "line_total": 20},
+                    {"item_name": "Idli (plate)", "quantity": 1, "unit_price": 40, "line_total": 40},
+                ],
+                "subtotal": 60,
+                "discount_amount": 0,
+                "grand_total": 60,
+            },
+            hi,
+            **kwargs,
+        )
+
     if report_type == "deposit_receipt":
         return pdf_service.generate_deposit_receipt_pdf(
             {
@@ -667,6 +720,9 @@ def generate_print_preview_pdf(
             hi,
             **kwargs,
         )
+
+    if report_type == "certificate":
+        return pdf_service.generate_certificate_pdf(_sample_certificate(), hi, **kwargs)
 
     if report_type == "consent":
         return pdf_service.generate_consent_pdf(_sample_consent(), hi, **kwargs)

@@ -24,6 +24,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import PdfPreviewDialog from '../../../components/PdfPreviewDialog';
+import { printPdfFromUrl } from '../../../utils/printPdf';
 import { localDateString, localDateStringOffset } from '../../../utils/localDate';
 import { matchesLabOrderSearch } from '../../../utils/barcodeSearch';
 import PaymentCollectionFields, {
@@ -114,8 +115,6 @@ const ReceptionLabOrdersPage = () => {
   const [labDiscount, setLabDiscount] = useState('');
   const [labPayment, setLabPayment] = useState(defaultPaymentValue('cash'));
   const [partialLabOrders, setPartialLabOrders] = useState([]);
-  const [labBillPdfUrl, setLabBillPdfUrl] = useState(null);
-  const [showLabBillPreview, setShowLabBillPreview] = useState(false);
   const [showLabCancelDialog, setShowLabCancelDialog] = useState(false);
   const [labCancelOrder, setLabCancelOrder] = useState(null);
   const [labCancelReason, setLabCancelReason] = useState('');
@@ -230,11 +229,14 @@ const ReceptionLabOrdersPage = () => {
         body: JSON.stringify(body),
       });
       if (res.ok) {
-        const blob = await res.blob();
-        if (labBillPdfUrl) window.URL.revokeObjectURL(labBillPdfUrl);
-        const url = window.URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
-        setLabBillPdfUrl(url);
-        setShowLabBillPreview(true);
+        const ids = (res.headers.get('X-Order-Ids') || '').split(',').filter(Boolean).map(Number);
+        printPdfFromUrl('/api/lab/orders/regenerate-bill', {
+          method: 'post',
+          body: { order_ids: ids },
+          title: 'Lab bill',
+          filename: 'lab-bill.pdf',
+          onError: (message) => toast({ variant: 'destructive', title: 'Could not show the bill', description: message }),
+        });
         setShowLabPaymentDialog(false);
         setPendingLabOrders([]);
         toast({
@@ -286,14 +288,6 @@ const ReceptionLabOrdersPage = () => {
     } finally {
       setLabCancelLoading(false);
     }
-  };
-
-  const closeBillPreview = () => {
-    if (labBillPdfUrl) {
-      window.URL.revokeObjectURL(labBillPdfUrl);
-      setLabBillPdfUrl(null);
-    }
-    setShowLabBillPreview(false);
   };
 
   const searchedOrders = useMemo(
@@ -757,42 +751,6 @@ const ReceptionLabOrdersPage = () => {
               </Button>
               <Button variant="destructive" disabled={labCancelLoading} onClick={confirmCancelLabOrder}>
                 {labCancelLoading ? 'Cancelling…' : 'Cancel order'}
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={showLabBillPreview} onOpenChange={(open) => { if (!open) closeBillPreview(); }}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Receipt className="h-5 w-5" /> Lab bill preview
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex flex-col space-y-4">
-            <div className="flex-1 min-h-[400px] border rounded-lg overflow-hidden">
-              {labBillPdfUrl && (
-                <iframe src={labBillPdfUrl} className="w-full h-full min-h-[400px] border-0" title="Lab bill preview" />
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <Button variant="outline" onClick={closeBillPreview} className="flex-1">Close</Button>
-              <Button
-                className="flex-1 bg-blue-600 hover:bg-blue-700"
-                onClick={() => {
-                  if (!labBillPdfUrl) return;
-                  const iframe = document.createElement('iframe');
-                  iframe.style.display = 'none';
-                  document.body.appendChild(iframe);
-                  iframe.src = labBillPdfUrl;
-                  iframe.onload = () => {
-                    iframe.contentWindow.print();
-                    setTimeout(() => document.body.removeChild(iframe), 1000);
-                  };
-                }}
-              >
-                <Printer className="h-4 w-4 mr-2" /> Print bill
               </Button>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { useSearchParams } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../../components/ui/card';
@@ -6,6 +6,7 @@ import { Button } from '../../../../components/ui/button';
 import { Input } from '../../../../components/ui/input';
 import { Label } from '../../../../components/ui/label';
 import { Textarea } from '../../../../components/ui/textarea';
+import { TablePager, usePageSize } from '../../../../components/ui/table-pager';
 import { Badge } from '../../../../components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../../../../components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../../components/ui/select';
@@ -57,7 +58,9 @@ const LEDGER_TXN_TYPES = [
 export default function InventoryTab() {
   const { toast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { storeParams } = usePharmacyStore();
+  const { storeParams, activeStoreId, loading: storesLoading } = usePharmacyStore();
+  // The first request must already know the store, or everything loads twice.
+  const storeReady = Boolean(activeStoreId) || !storesLoading;
   const { hasPerm } = usePharmacyPermissions();
   const canAdjustStock = hasPerm('adjust_stock');
   const canViewInsights = hasPerm('view_reports');
@@ -72,7 +75,7 @@ export default function InventoryTab() {
     return 'stock';
   })();
   const [view, setView] = useState(initialView); // stock | batches | ledger | low | expiring
-  const [data, setData] = useState([]);
+  const [result, setResult] = useState({ view: null, rows: [], total: null });
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -137,34 +140,65 @@ export default function InventoryTab() {
     return () => { cancelled = true; };
   }, [view, ledgerMedicine, storeParams]);
 
+  // The page belongs to one list: a new tab, search or store starts at page 1.
+  const listKey = [
+    view, debouncedSearch, activeStoreId, expiringDays,
+    ledgerMedicine?.id, ledgerBatchId, ledgerTxnType, ledgerDateFrom, ledgerDateTo,
+  ].join('|');
+  const [pageSize, setPageSize] = usePageSize('pharmacy_stock_page_size');
+  const tableRef = useRef(null);
+  const [pageState, setPageState] = useState({ key: listKey, page: 0 });
+  const page = pageState.key === listKey ? pageState.page : 0;
+  const goToPage = (next) => {
+    setPageState({ key: listKey, page: next });
+    tableRef.current?.scrollIntoView({ block: 'nearest' });
+  };
+  const requestRef = useRef(null);
+
   const load = useCallback(async () => {
+    if (!storeReady) return;
+    // Only the newest request may fill the table.
+    requestRef.current?.abort();
+    const request = new AbortController();
+    requestRef.current = request;
     setLoading(true);
     try {
-      let url; const params = {};
+      let url; const params = { limit: pageSize, offset: page * pageSize };
       if (debouncedSearch) params.search = debouncedSearch;
-      if (view === 'stock') { url = '/api/pharmacy/inventory'; }
-      else if (view === 'low') { url = '/api/pharmacy/inventory/low-stock'; }
-      else if (view === 'expiring') {
-        url = '/api/pharmacy/inventory/expiring';
-        params.days = expiringDays;
-      }
-      else if (view === 'batches') { url = '/api/pharmacy/inventory/batches'; }
-      else if (view === 'ledger') {
+      if (view === 'ledger') {
         url = '/api/pharmacy/inventory/ledger';
-        params.limit = 200;
         if (ledgerMedicine?.id) params.medicine_id = ledgerMedicine.id;
         if (ledgerBatchId) params.batch_id = Number(ledgerBatchId);
         if (ledgerTxnType) params.txn_type = ledgerTxnType;
         if (ledgerDateFrom) params.date_from = ledgerDateFrom;
         if (ledgerDateTo) params.date_to = ledgerDateTo;
+      } else {
+        if (view === 'low') url = '/api/pharmacy/inventory/low-stock';
+        else if (view === 'batches') url = '/api/pharmacy/inventory/batches';
+        else if (view === 'expiring') {
+          url = '/api/pharmacy/inventory/expiring';
+          params.days = expiringDays;
+        } else url = '/api/pharmacy/inventory';
       }
-      const r = await axios.get(url, { params: { ...params, ...storeParams } });
-      setData(r.data || []);
+      const r = await axios.get(url, { params: { ...params, ...storeParams }, signal: request.signal });
+      const rows = r.data || [];
+      const total = Number(r.headers['x-total-count']) || 0;
+      if (rows.length === 0 && page > 0 && total > 0) {
+        // The last row of the last page is gone (written off, filtered): step back.
+        setPageState({ key: listKey, page: Math.ceil(total / pageSize) - 1 });
+        return;
+      }
+      setResult({ view, rows, total });
     } catch (e) {
+      if (axios.isCancel(e)) return;
+      setResult({ view, rows: [], total: null });
       toast({ variant: 'destructive', title: 'Load failed', description: errMsg(e) });
-    } finally { setLoading(false); }
-  }, [view, debouncedSearch, toast, storeParams, ledgerMedicine, ledgerBatchId, ledgerTxnType, ledgerDateFrom, ledgerDateTo, expiringDays]);
+    } finally {
+      if (requestRef.current === request) setLoading(false);
+    }
+  }, [view, debouncedSearch, toast, storeParams, storeReady, listKey, page, pageSize, ledgerMedicine, ledgerBatchId, ledgerTxnType, ledgerDateFrom, ledgerDateTo, expiringDays]);
 
+  useEffect(() => () => requestRef.current?.abort(), []);
   useEffect(() => { load(); }, [load]);
 
   const selectLedgerMedicine = (m) => {
@@ -294,6 +328,18 @@ export default function InventoryTab() {
       <Icon className="h-3 w-3 mr-1" /> {label}
     </Button>
   );
+
+  const pager = result.total > 0 ? (
+    <TablePager
+      page={page}
+      pageSize={pageSize}
+      total={result.total}
+      loading={loading}
+      noun={{ stock: 'medicines', low: 'medicines', expiring: 'batches', batches: 'batches', ledger: 'entries' }[view]}
+      onPage={goToPage}
+      onPageSize={(size, next) => { setPageSize(size); goToPage(next); }}
+    />
+  ) : null;
 
   return (
     <div className="space-y-3">
@@ -485,16 +531,19 @@ export default function InventoryTab() {
             ) : null}
             </div>
           )}
-          {loading ? <p className="text-center py-6 text-sm text-gray-500">Loading…</p>
-            : data.length === 0 ? (
+          {result.view !== view ? <p className="text-center py-6 text-sm text-gray-500">Loading…</p>
+            : result.rows.length === 0 ? (
               <p className="text-center py-6 text-sm text-gray-500">
-                {debouncedSearch ? 'No matching records' : 'No records'}
+                {loading ? 'Loading…' : debouncedSearch ? 'No matching records' : 'No records'}
               </p>
             )
             : (
+              <div ref={tableRef} className="scroll-mt-4">
+              {pager}
+              <div className={`overflow-x-auto ${loading ? 'opacity-50 transition-opacity' : ''}`} aria-busy={loading}>
               <TableForView
                 view={view}
-                data={data}
+                data={result.rows}
                 onAdjust={canAdjustStock ? openAdjust : null}
                 onCorrect={canAdjustStock ? openCorrect : null}
                 canAdjust={canAdjustStock}
@@ -505,6 +554,9 @@ export default function InventoryTab() {
                 onInsights={canViewInsights ? setInsightsFor : null}
                 onEditRates={canEditRates && view === 'batches' ? setRateEditBatch : null}
               />
+              </div>
+              {pager}
+              </div>
             )}
         </CardContent>
       </Card>
@@ -690,7 +742,6 @@ export default function InventoryTab() {
         filename={labelPreview?.filename || 'label.pdf'}
         bulkBody={labelPreview?.bulk ? { inventory_ids: labelPreview.inventoryIds } : null}
         labelKind="pharmacy"
-        allowMultiUp={!!labelPreview?.bulk}
       />
     </div>
   );

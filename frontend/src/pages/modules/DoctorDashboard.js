@@ -16,6 +16,7 @@ import {
   History, Stethoscope, AlertCircle, ChevronRight, ChevronDown, Bed, Plus, ClipboardList
 } from 'lucide-react';
 import axios from 'axios';
+import { storedTempToF } from '../../utils/bodyTemperature';
 import { getEnabledModules } from '../../utils/enabledModules';
 import { format } from 'date-fns';
 import VitalsForm from '../../components/vitals/VitalsForm';
@@ -52,7 +53,6 @@ const DoctorDashboard = () => {
   const [showLabOrderDialog, setShowLabOrderDialog] = useState(false);
   const [labDuplicateWarning, setLabDuplicateWarning] = useState(null);
   const [showVitalsDialog, setShowVitalsDialog] = useState(false);
-  const [showPrintPreviewDialog, setShowPrintPreviewDialog] = useState(false);
   const [activeTab, setActiveTab] = useState('appointments');
   const [appointmentStatusFilter, setAppointmentStatusFilter] = useState('all');
   const [drill, setDrill] = useState(null);
@@ -90,8 +90,6 @@ const DoctorDashboard = () => {
   const [inpatientDoctorsList, setInpatientDoctorsList] = useState([]);
 
   // Preview state
-  const [previewPrescription, setPreviewPrescription] = useState(null);
-  const [previewPdfUrl, setPreviewPdfUrl] = useState(null);
 
   // Success feedback state
   const [successMessage, setSuccessMessage] = useState('');
@@ -723,56 +721,14 @@ const DoctorDashboard = () => {
   };
 
   // --- Prescription ---
-  const showPrintPreview = async (prescription) => {
-    try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/prescriptions-simple/${prescription.prescription_id}/download`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (response.ok) {
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        setPreviewPrescription(prescription);
-        setPreviewPdfUrl(url);
-        setShowPrintPreviewDialog(true);
-      } else {
-        toast({ variant: 'destructive', title: 'Error', description: 'Failed to load prescription preview' });
-      }
-    } catch (error) {
-      console.error('Error loading prescription preview:', error);
-    }
-  };
-
-  const refreshPreview = async () => {
-    if (previewPrescription) {
-      if (previewPdfUrl) {
-        window.URL.revokeObjectURL(previewPdfUrl);
-        setPreviewPdfUrl(null);
-      }
-      await showPrintPreview(previewPrescription);
-    }
-  };
-
-  const printFromPreview = () => {
-    if (previewPdfUrl) {
-      const iframe = document.createElement('iframe');
-      iframe.style.display = 'none';
-      document.body.appendChild(iframe);
-      iframe.src = previewPdfUrl;
-      iframe.onload = () => {
-        iframe.contentWindow.print();
-        setTimeout(() => document.body.removeChild(iframe), 1000);
-      };
-      closePrintPreview();
-    }
-  };
-
-  const closePrintPreview = () => {
-    if (previewPdfUrl) window.URL.revokeObjectURL(previewPdfUrl);
-    setPreviewPdfUrl(null);
-    setPreviewPrescription(null);
-    setShowPrintPreviewDialog(false);
-  };
+  const showPrintPreview = (prescription) => printPdfFromUrl(
+    `/api/prescriptions-simple/${prescription.prescription_id}/download`,
+    {
+      title: `Prescription ${prescription.prescription_id} — ${prescription.patient_name || ''}`,
+      filename: `prescription_${prescription.prescription_id}.pdf`,
+      onError: (message) => toast({ variant: 'destructive', title: 'Error', description: message }),
+    },
+  );
 
   const submitPrescription = async () => {
     if (!selectedAppointment) return;
@@ -2134,7 +2090,7 @@ const DoctorDashboard = () => {
                               <td className="p-1.5 border-b text-center">{v.heart_rate || '—'}</td>
                               <td className="p-1.5 border-b text-center">{v.respiratory_rate || '—'}</td>
                               <td className="p-1.5 border-b text-center">{v.spo2 || '—'}</td>
-                              <td className="p-1.5 border-b text-center">{v.temperature_c ? `${v.temperature_c}°C` : '—'}</td>
+                              <td className="p-1.5 border-b text-center">{v.temperature_c ? `${storedTempToF(v.temperature_c)}°F` : '—'}</td>
                               <td className="p-1.5 border-b text-center">{v.pain_score != null ? v.pain_score : '—'}</td>
                               <td className="p-1.5 border-b">{v.recorded_by_name || '—'}</td>
                             </tr>
@@ -3066,53 +3022,6 @@ const DoctorDashboard = () => {
                   <Eye className="h-4 w-4" /> Preview & Print
                 </Button>
               )}
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Print Preview Dialog */}
-      <Dialog open={showPrintPreviewDialog} onOpenChange={(open) => { if (!open) closePrintPreview(); }}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Eye className="h-5 w-5" />
-              Prescription Preview
-              {previewPrescription && (
-                <span className="text-sm font-normal text-gray-600">- {previewPrescription.prescription_id}</span>
-              )}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex-1 overflow-hidden">
-            {previewPdfUrl && (
-              <iframe src={previewPdfUrl} className="w-full h-[60vh] border rounded-lg" title="Prescription Preview" />
-            )}
-          </div>
-          <div className="pt-4 border-t space-y-3">
-            <p className="text-xs text-muted-foreground">
-              Letterhead follows Administration → Customisations.
-            </p>
-            <div className="flex items-center gap-4">
-              <Button variant="outline" size="sm" onClick={refreshPreview}>
-                <RefreshCw className="h-3 w-3 mr-1" /> Refresh Preview
-              </Button>
-            </div>
-            <div className="flex justify-between items-center">
-              <div className="text-sm text-gray-600">
-                {previewPrescription && (
-                  <span>
-                    Patient: {previewPrescription.patient_name} |
-                    Doctor: {previewPrescription.doctor_name} |
-                    Date: {new Date(previewPrescription.prescription_date).toLocaleDateString()}
-                  </span>
-                )}
-              </div>
-              <div className="flex gap-3">
-                <Button variant="outline" onClick={closePrintPreview}>Cancel</Button>
-                <Button onClick={printFromPreview}>
-                  <Printer className="h-4 w-4 mr-2" /> Print Now
-                </Button>
-              </div>
             </div>
           </div>
         </DialogContent>

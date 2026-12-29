@@ -18,12 +18,15 @@ import {
   X,
   RefreshCw,
   KeyRound,
+  Lock,
   Upload,
   FileSpreadsheet
 } from 'lucide-react';
 import axios from 'axios';
+import { errorDetail } from '../../utils/apiErrors';
 import { invalidateEnabledModules } from '../../utils/enabledModules';
 import BulkUserImportDialog from './admin/BulkUserImport';
+import UnlockPasswordDialog from './admin/UnlockPasswordDialog';
 import ModuleConfigForm from './ModuleConfigForm';
 import RolePermissionsEditor from './admin/RolePermissionsEditor';
 import WhatsAppSettings from './admin/WhatsAppSettings';
@@ -55,6 +58,7 @@ const AdminModule = () => {
   const [confirmState, setConfirmState] = useState({ open: false });
   const [passwordResetUser, setPasswordResetUser] = useState(null);
   const [newPassword, setNewPassword] = useState('');
+  const [showUnlockPassword, setShowUnlockPassword] = useState(false);
   const [userLimit, setUserLimit] = useState(null);
   const [selectedConfigModule, setSelectedConfigModule] = useState('lab');
 
@@ -384,6 +388,16 @@ const AdminModule = () => {
     }
   };
 
+  const unlockUser = async (target) => {
+    try {
+      const { data } = await axios.put(`/api/admin/users/${target.id}/unlock`);
+      toast({ title: 'Unlocked', description: data.message });
+      fetchUsers();
+    } catch (error) {
+      toast({ variant: 'destructive', title: 'Error', description: errorDetail(error, 'Failed to unlock user') });
+    }
+  };
+
   const handleResetPassword = async () => {
     if (!passwordResetUser || !newPassword || newPassword.length < 4) {
       toast({ variant: 'destructive', title: 'Error', description: 'Password must be at least 4 characters' });
@@ -394,6 +408,7 @@ const AdminModule = () => {
       toast({ title: 'Success', description: `Password reset for ${passwordResetUser.username}` });
       setPasswordResetUser(null);
       setNewPassword('');
+      fetchUsers();
     } catch (error) {
       toast({ variant: 'destructive', title: 'Error', description: error.response?.data?.detail || 'Failed to reset password' });
     }
@@ -623,6 +638,17 @@ const AdminModule = () => {
               {userLimit && !userLimit.unlimited && userLimit.remaining === 0 && (
                 <p className="text-xs text-red-600">Limit reached. Upgrade license to add more.</p>
               )}
+              {hasRole('super_admin') && (
+                <Button
+                  variant="outline"
+                  onClick={() => setShowUnlockPassword(true)}
+                  className="flex items-center"
+                  title="Set the one password that unlocks any user from the sign-in page"
+                >
+                  <Lock className="h-4 w-4 mr-2" />
+                  Unlock Password
+                </Button>
+              )}
               <Button
                 variant="outline"
                 onClick={exportUsersExcel}
@@ -675,6 +701,8 @@ const AdminModule = () => {
               </Button>
             </div>
           </div>
+
+          <UnlockPasswordDialog open={showUnlockPassword} onOpenChange={setShowUnlockPassword} />
 
           <BulkUserImportDialog
             open={showBulkImport}
@@ -991,11 +1019,27 @@ const AdminModule = () => {
                           }`}>
                             {user.is_active ? 'Active' : 'Inactive'}
                           </span>
+                          {user.is_locked && (
+                            <span className="ml-1 px-2 py-1 rounded-full text-xs bg-amber-100 text-amber-800">
+                              Locked
+                            </span>
+                          )}
                         </td>
                         <td className="py-2">
                           <div className="flex space-x-2">
                             {canManageRow && (
                               <>
+                                {user.is_locked && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="text-amber-700 border-amber-300 hover:bg-amber-50"
+                                    onClick={() => unlockUser(user)}
+                                    title="Unlock user"
+                                  >
+                                    <Lock className="h-4 w-4 mr-1" /> Unlock
+                                  </Button>
+                                )}
                                 <Button
                                   size="sm"
                                   variant="outline"

@@ -166,15 +166,7 @@ const ProceduresBillingPage = () => {
           + (r.data.balance_due > 0 ? ` · balance ${fmt(r.data.balance_due)}` : ''),
       });
       if (print && r.data.bill_id) {
-        try {
-          const pdf = await axios.get(
-            `/api/hospital/billing/bills/${r.data.bill_id}/pdf`,
-            { responseType: 'blob' },
-          );
-          const url = URL.createObjectURL(new Blob([pdf.data], { type: 'application/pdf' }));
-          printPdfFromUrl(url);
-          setTimeout(() => URL.revokeObjectURL(url), 60_000);
-        } catch (_) { /* receipt is best-effort */ }
+        printBill(r.data.bill_id);
       }
       resetBuilder();
       fetchRecent();
@@ -229,18 +221,12 @@ const ProceduresBillingPage = () => {
   };
 
   // ------- Print existing bill -------
-  const printBill = async (billId) => {
-    try {
-      const pdf = await axios.get(
-        `/api/hospital/billing/bills/${billId}/pdf`,
-        { responseType: 'blob' },
-      );
-      const url = URL.createObjectURL(new Blob([pdf.data], { type: 'application/pdf' }));
-      printPdfFromUrl(url);
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    } catch (_) {
-      toast({ variant: 'destructive', title: 'Could not load PDF' });
-    }
+  const printBill = (billId) => {
+    printPdfFromUrl(`/api/hospital/billing/bills/${billId}/pdf`, {
+      title: 'Procedure bill',
+      filename: 'procedure-bill.pdf',
+      onError: (message) => toast({ variant: 'destructive', title: 'Could not load the bill', description: message }),
+    });
   };
 
   return (

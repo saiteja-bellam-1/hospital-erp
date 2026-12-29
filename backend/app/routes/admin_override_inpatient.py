@@ -59,6 +59,7 @@ from app.routes.inpatient import (
     _compute_admission_charges, _compute_draft_final_bill_total, _evaluate_vitals, _scoped_admission_query,
     compute_news2, reconcile_admission_bill_statuses,
 )
+from app.utils.temperature import MAX_BODY_C, MAX_BODY_F, MIN_BODY_C, MIN_BODY_F
 from app.utils.admin_override import (
     OverrideEdit, OverrideReason, apply_changes, audit_override, changes,
     require_admin_override, snapshot,
@@ -736,6 +737,8 @@ def _room_type_delete(db: Session, user, rt: RoomType):
 
 def _vitals_edit(db: Session, user, v: VitalSigns, data):
     diff = apply_changes(v, data)
+    if "temperature_c" in diff and v.temperature_c is not None and not MIN_BODY_C <= v.temperature_c <= MAX_BODY_C:
+        raise HTTPException(status_code=400, detail=f"Temperature must be between {MIN_BODY_F:.0f} and {MAX_BODY_F:.0f} °F")
     merged = {col.name: getattr(v, col.name) for col in v.__table__.columns}
     is_abnormal, flags = _evaluate_vitals(merged)
     v.is_abnormal = is_abnormal

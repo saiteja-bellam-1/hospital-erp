@@ -33,13 +33,7 @@ from app.models.lab import (
 from app.utils.dependencies import get_current_user, require_permission
 from app.utils.auth import Modules
 from app.utils.pdf_service import pdf_service
-from app.utils.label_pdf_service import (
-    LabelLayoutConfig,
-    build_label_html,
-    build_label_pdf,
-    layout_overrides_from_params,
-    merge_label_layout,
-)
+from app.utils.label_pdf_service import LabelPrintRequest, label_print_request, label_response
 from fastapi.responses import HTMLResponse
 from app.utils.lab_reference import (
     match_reference_range as _match_reference_range,
@@ -51,16 +45,6 @@ from app.utils.lab_reference import (
     uses_tiered_abnormal_check,
     _coerce_float,
 )
-
-_LABEL_PDF_HEADERS = {
-    "Cache-Control": "no-store, no-cache, must-revalidate",
-    "Pragma": "no-cache",
-    "X-Label-Layout-Version": "barcode-fit-v5",
-}
-_LABEL_HTML_HEADERS = {
-    **_LABEL_PDF_HEADERS,
-    "Content-Type": "text/html; charset=utf-8",
-}
 
 router = APIRouter()
 
@@ -2188,24 +2172,36 @@ def _lab_labels_for_order(db: Session, order: PatientLabOrder, hospital_id: int)
     return [_lab_label_dict(siblings[0])]
 
 
-@router.get("/orders/{order_id}/sample-label.pdf")
-async def download_sample_label_pdf(
-    order_id: int,
-    reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
-    current_user: User = Depends(require_permission(Modules.LAB, "read")),
-    db: Session = Depends(get_db),
+def _sample_label_response(
+    db: Session, current_user: User, labels: list[dict], order_ids: list[int],
+    label_request: LabelPrintRequest, *, as_html: bool, reprint: bool, filename: str,
 ):
+    hospital = db.query(Hospital).filter(Hospital.id == current_user.hospital_id).first()
+    response = label_response(
+        labels,
+        get_lab_label_settings(db, current_user.hospital_id),
+        label_request,
+        "lab_sample",
+        as_html=as_html,
+        filename=filename,
+        lab_display_name=hospital.name if hospital else "Laboratory",
+    )
+    if not label_request.preview:
+        log_action(
+            db, current_user, "lab_sample_label_printed", "lab",
+            resource_type="patient_lab_order", resource_id=order_ids[0],
+            description=f"Sample labels printed: {', '.join(l['sample_id'] for l in labels[:5])}",
+            details={
+                "order_ids": order_ids, "reprint": reprint,
+                "count": int(response.headers["X-Label-Count"]),
+                "format": "html" if as_html else "pdf",
+            },
+        )
+    db.commit()
+    return response
+
+
+def _order_sample_label(db, current_user, order_id, label_request, *, as_html, reprint):
     order = db.query(PatientLabOrder).join(Patient).filter(
         PatientLabOrder.id == order_id,
         Patient.hospital_id == current_user.hospital_id,
@@ -2213,134 +2209,40 @@ async def download_sample_label_pdf(
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     labels = _lab_labels_for_order(db, order, current_user.hospital_id)
-    hospital = db.query(Hospital).filter(Hospital.id == current_user.hospital_id).first()
-    layout = merge_label_layout(
-        get_lab_label_settings(db, current_user.hospital_id),
-        layout_overrides_from_params(
-            width_mm=width_mm,
-            height_mm=height_mm,
-            labels_per_row=labels_per_row,
-            labels_per_column=labels_per_column,
-            margin_top_mm=margin_top_mm,
-            margin_left_mm=margin_left_mm,
-            gutter_mm=gutter_mm,
-            sheet_mode=sheet_mode,
-            sheet_width_mm=sheet_width_mm,
-            sheet_height_mm=sheet_height_mm,
-            dpi=dpi,
-        ),
-        single_label=len(labels) <= 1,
+    return _sample_label_response(
+        db, current_user, labels, [order.id], label_request,
+        as_html=as_html, reprint=reprint, filename=f"sample_label_{order.sample_id}.pdf",
     )
-    pdf_bytes = build_label_pdf(
-        labels,
-        layout,
-        "lab_sample",
-        lab_display_name=hospital.name if hospital else "Laboratory",
-    )
-    log_action(
-        db, current_user, "lab_sample_label_printed", "lab",
-        resource_type="patient_lab_order", resource_id=order.id,
-        description=f"Sample label PDF for {order.sample_id}",
-        details={"order_id": order.id, "sample_id": order.sample_id, "reprint": reprint},
-    )
-    db.commit()
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f"inline; filename=sample_label_{order.sample_id}.pdf",
-            **_LABEL_PDF_HEADERS,
-        },
-    )
+
+
+@router.get("/orders/{order_id}/sample-label.pdf")
+async def download_sample_label_pdf(
+    order_id: int,
+    reprint: bool = False,
+    label_request: LabelPrintRequest = Depends(label_print_request),
+    current_user: User = Depends(require_permission(Modules.LAB, "read")),
+    db: Session = Depends(get_db),
+):
+    return _order_sample_label(db, current_user, order_id, label_request, as_html=False, reprint=reprint)
 
 
 @router.get("/orders/{order_id}/sample-label.html", response_class=HTMLResponse)
 async def download_sample_label_html(
     order_id: int,
     reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
+    label_request: LabelPrintRequest = Depends(label_print_request),
     current_user: User = Depends(require_permission(Modules.LAB, "read")),
     db: Session = Depends(get_db),
 ):
     """Thermal HTML print sheet (@page mm size) for a lab sample sticker."""
-    order = db.query(PatientLabOrder).join(Patient).filter(
-        PatientLabOrder.id == order_id,
-        Patient.hospital_id == current_user.hospital_id,
-    ).first()
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    labels = _lab_labels_for_order(db, order, current_user.hospital_id)
-    hospital = db.query(Hospital).filter(Hospital.id == current_user.hospital_id).first()
-    layout = merge_label_layout(
-        get_lab_label_settings(db, current_user.hospital_id),
-        layout_overrides_from_params(
-            width_mm=width_mm,
-            height_mm=height_mm,
-            labels_per_row=labels_per_row,
-            labels_per_column=labels_per_column,
-            margin_top_mm=margin_top_mm,
-            margin_left_mm=margin_left_mm,
-            gutter_mm=gutter_mm,
-            sheet_mode=sheet_mode or "thermal",
-            sheet_width_mm=sheet_width_mm,
-            sheet_height_mm=sheet_height_mm,
-            dpi=dpi,
-        ),
-        single_label=len(labels) <= 1,
-    )
-    if str(layout.sheet_mode).lower() == "avery":
-        raise HTTPException(
-            status_code=400,
-            detail="HTML thermal print is for roll labels; use Download PDF for Avery sheets",
-        )
-    html_body = build_label_html(
-        labels,
-        layout,
-        "lab_sample",
-        lab_display_name=hospital.name if hospital else "Laboratory",
-    )
-    log_action(
-        db, current_user, "lab_sample_label_printed", "lab",
-        resource_type="patient_lab_order", resource_id=order.id,
-        description=f"Sample label HTML for {order.sample_id}",
-        details={"order_id": order.id, "sample_id": order.sample_id, "reprint": reprint, "format": "html"},
-    )
-    db.commit()
-    return HTMLResponse(content=html_body, headers=_LABEL_HTML_HEADERS)
+    return _order_sample_label(db, current_user, order_id, label_request, as_html=True, reprint=reprint)
 
 
 class SampleLabelBatchIn(BaseModel):
     order_ids: List[int] = Field(..., min_length=1)
 
 
-@router.post("/orders/sample-labels.pdf")
-async def download_sample_labels_batch_pdf(
-    body: SampleLabelBatchIn,
-    reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
-    current_user: User = Depends(require_permission(Modules.LAB, "read")),
-    db: Session = Depends(get_db),
-):
+def _batch_sample_labels(db, current_user, body, label_request, *, as_html, reprint):
     seen_samples: set[str] = set()
     labels: list[dict] = []
     for oid in body.order_ids:
@@ -2359,45 +2261,32 @@ async def download_sample_labels_batch_pdf(
             labels.append(label)
     if not labels:
         raise HTTPException(status_code=400, detail="No collected samples found for label print")
-    hospital = db.query(Hospital).filter(Hospital.id == current_user.hospital_id).first()
-    layout = merge_label_layout(
-        get_lab_label_settings(db, current_user.hospital_id),
-        layout_overrides_from_params(
-            width_mm=width_mm,
-            height_mm=height_mm,
-            labels_per_row=labels_per_row,
-            labels_per_column=labels_per_column,
-            margin_top_mm=margin_top_mm,
-            margin_left_mm=margin_left_mm,
-            gutter_mm=gutter_mm,
-            sheet_mode=sheet_mode,
-            sheet_width_mm=sheet_width_mm,
-            sheet_height_mm=sheet_height_mm,
-            dpi=dpi,
-        ),
-        single_label=len(labels) <= 1,
+    return _sample_label_response(
+        db, current_user, labels, body.order_ids, label_request,
+        as_html=as_html, reprint=reprint, filename="sample_labels.pdf",
     )
-    pdf_bytes = build_label_pdf(
-        labels,
-        layout,
-        "lab_sample",
-        lab_display_name=hospital.name if hospital else "Laboratory",
-    )
-    log_action(
-        db, current_user, "lab_sample_label_printed", "lab",
-        resource_type="patient_lab_order", resource_id=body.order_ids[0],
-        description=f"Batch sample labels ({len(labels)} label(s))",
-        details={"order_ids": body.order_ids, "reprint": reprint, "count": len(labels)},
-    )
-    db.commit()
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": "inline; filename=sample_labels.pdf",
-            **_LABEL_PDF_HEADERS,
-        },
-    )
+
+
+@router.post("/orders/sample-labels.pdf")
+async def download_sample_labels_batch_pdf(
+    body: SampleLabelBatchIn,
+    reprint: bool = False,
+    label_request: LabelPrintRequest = Depends(label_print_request),
+    current_user: User = Depends(require_permission(Modules.LAB, "read")),
+    db: Session = Depends(get_db),
+):
+    return _batch_sample_labels(db, current_user, body, label_request, as_html=False, reprint=reprint)
+
+
+@router.post("/orders/sample-labels.html", response_class=HTMLResponse)
+async def download_sample_labels_batch_html(
+    body: SampleLabelBatchIn,
+    reprint: bool = False,
+    label_request: LabelPrintRequest = Depends(label_print_request),
+    current_user: User = Depends(require_permission(Modules.LAB, "read")),
+    db: Session = Depends(get_db),
+):
+    return _batch_sample_labels(db, current_user, body, label_request, as_html=True, reprint=reprint)
 
 
 @router.post("/orders/{order_id}/cancel", response_model=OrderResponse)
@@ -2595,7 +2484,7 @@ async def regenerate_lab_bill(
         "amount_paid": _pay["amount_paid"],
         "balance_due": _pay["balance_due"],
         "payment_status": _pay["payment_status"],
-        "prepared_by": "",
+        "prepared_by": f"{current_user.first_name} {current_user.last_name}",
     }
 
     from app.utils.pdf_service import pdf_service

@@ -1,24 +1,31 @@
 """Thermal / Avery label PDF + HTML generation (non-A4 page sizes)."""
 from __future__ import annotations
 
-import html
 import io
-import re
 from dataclasses import dataclass, replace
 from typing import Any, List, Optional
+
+from fastapi import HTTPException, Query
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
 from app.utils.barcode_draw import (
+    DEFAULT_LABEL_CODE_TYPE,
     DEFAULT_LABEL_DPI,
-    DIGIT_BAND_RATIO,
-    barcode_svg_markup,
-    draw_barcode_with_digits_below,
+    LabelSymbol,
     draw_linear_barcode,
+    fit_label_symbol,
+    normalize_label_code_type,
     normalize_label_dpi,
-    resolve_label_symbology,
 )
-from app.utils.pdf_settings import apply_thermal_roll_layout
+from app.utils.pdf_settings import (
+    MAX_LABEL_DIM_MM,
+    MAX_LABELS_PER_AXIS,
+    MIN_LABEL_HEIGHT_MM,
+    MIN_LABEL_WIDTH_MM,
+    apply_thermal_roll_layout,
+)
+from app.utils.svg_canvas import SvgCanvas, paint_drawing, print_page_html
 
 # Shares of the full sticker. The barcode band is whatever remains, so a
 # 38×25 mm sticker and a 70×40 mm sticker keep the same arrangement.
@@ -38,6 +45,17 @@ PATIENT_GAP = 0.012
 PATIENT_BARCODE = 0.34
 # Floor so a short sticker still has a scannable bar after text takes its share.
 MIN_BARCODE_SHARE = 0.20
+# Below this a printed line is too small to read, so the least useful lines
+# are dropped instead of shrinking every line further.
+MIN_LINE_MM = 2.1
+# Digits under the bars: tall enough to key in by hand, or not printed at all.
+DIGITS_MM = 2.1
+# Stickers shorter than this have no room for a name line above the bars.
+SHORT_STICKER_MM = 18.0
+# Blank edge kept free of bars so a roll that feeds slightly off still scans.
+EDGE_SAFETY_MM = 0.5
+MAX_COPIES = 500
+MAX_LABELS_PER_JOB = 1000
 # Kept for callers that still want a nominal text-to-bar clearance.
 TEXT_BARCODE_GAP = 0.6 * mm
 # Known Code128 payload for calibration stickers (also a valid EAN-13 check digit).
@@ -169,6 +187,10 @@ LABEL_LAYOUT_OVERRIDE_KEYS = frozenset({
     "sheet_width_mm",
     "sheet_height_mm",
     "dpi",
+    "roll_width_mm",
+    "offset_x_mm",
+    "offset_y_mm",
+    "code_type",
 })
 
 
@@ -191,6 +213,15 @@ class LabelLayoutConfig:
     dpi: int = DEFAULT_LABEL_DPI
     # Vertical gap between label rows. None = same as gutter_mm (horizontal).
     gutter_v_mm: Optional[float] = None
+    # Backing-paper width. 0 = exactly the stickers and the gaps between them.
+    roll_width_mm: float = 0.0
+    # Nudge the whole print: + is right / down.
+    offset_x_mm: float = 0.0
+    offset_y_mm: float = 0.0
+    code_type: str = DEFAULT_LABEL_CODE_TYPE
+    # Sticker area outside the text inset. Bars may use it as quiet zone.
+    bleed_left_mm: float = 0.0
+    bleed_right_mm: float = 0.0
 
     @property
     def gap_v_mm(self) -> float:
@@ -202,9 +233,9 @@ class LabelLayoutConfig:
             return cls()
         normalized = apply_thermal_roll_layout(dict(data))
         return cls(
-            width_mm=float(normalized.get("width_mm", 50)),
-            height_mm=float(normalized.get("height_mm", 30)),
-            labels_per_row=max(1, int(normalized.get("labels_per_row", 1))),
+            width_mm=_clamp(normalized.get("width_mm"), MIN_LABEL_WIDTH_MM, MAX_LABEL_DIM_MM, 50.0),
+            height_mm=_clamp(normalized.get("height_mm"), MIN_LABEL_HEIGHT_MM, MAX_LABEL_DIM_MM, 30.0),
+            labels_per_row=min(MAX_LABELS_PER_AXIS, max(1, int(normalized.get("labels_per_row", 1)))),
             labels_per_column=max(1, int(normalized.get("labels_per_column", 1))),
             margin_top_mm=float(normalized.get("margin_top_mm", 2)),
             margin_left_mm=float(normalized.get("margin_left_mm", 2)),
@@ -218,7 +249,18 @@ class LabelLayoutConfig:
             pharmacy_name_override=normalized.get("pharmacy_name_override") or None,
             dpi=normalize_label_dpi(normalized.get("dpi", DEFAULT_LABEL_DPI)),
             gutter_v_mm=_optional_gutter(normalized.get("gutter_v_mm")),
+            roll_width_mm=_clamp(normalized.get("roll_width_mm"), 0.0, 300.0, 0.0),
+            offset_x_mm=_clamp(normalized.get("offset_x_mm"), -10.0, 10.0, 0.0),
+            offset_y_mm=_clamp(normalized.get("offset_y_mm"), -10.0, 10.0, 0.0),
+            code_type=normalize_label_code_type(normalized.get("code_type")),
         )
+
+
+def _clamp(value: Any, low: float, high: float, default: float) -> float:
+    try:
+        return max(low, min(high, float(value)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _optional_gutter(value: Any) -> Optional[float]:
@@ -230,8 +272,17 @@ def _optional_gutter(value: Any) -> Optional[float]:
         return None
 
 
-def layout_overrides_from_params(
-    *,
+@dataclass(frozen=True)
+class LabelPrintRequest:
+    """Layout overrides and print-run options read from a label URL."""
+
+    overrides: dict[str, Any]
+    copies: int = 1
+    start_slot: int = 1
+    preview: bool = False
+
+
+def label_print_request(
     width_mm: Optional[float] = None,
     height_mm: Optional[float] = None,
     labels_per_row: Optional[int] = None,
@@ -239,13 +290,24 @@ def layout_overrides_from_params(
     margin_top_mm: Optional[float] = None,
     margin_left_mm: Optional[float] = None,
     gutter_mm: Optional[float] = None,
+    gutter_v_mm: Optional[float] = None,
     sheet_mode: Optional[str] = None,
     sheet_width_mm: Optional[float] = None,
     sheet_height_mm: Optional[float] = None,
     dpi: Optional[int] = None,
-    gutter_v_mm: Optional[float] = None,
-) -> dict[str, Any]:
-    """Collect non-None layout query params for merge_label_layout."""
+    roll_width_mm: Optional[float] = None,
+    offset_x_mm: Optional[float] = None,
+    offset_y_mm: Optional[float] = None,
+    code_type: Optional[str] = None,
+    copies: int = Query(1, ge=1, le=MAX_COPIES),
+    start_slot: int = Query(1, ge=1, le=200),
+    preview: bool = False,
+) -> LabelPrintRequest:
+    """FastAPI dependency shared by every label endpoint.
+
+    `start_slot` skips stickers already peeled off the first row; `preview`
+    marks a request that only draws the on-screen preview (not audited).
+    """
     raw = {
         "width_mm": width_mm,
         "height_mm": height_mm,
@@ -254,43 +316,58 @@ def layout_overrides_from_params(
         "margin_top_mm": margin_top_mm,
         "margin_left_mm": margin_left_mm,
         "gutter_mm": gutter_mm,
+        "gutter_v_mm": gutter_v_mm,
         "sheet_mode": sheet_mode,
         "sheet_width_mm": sheet_width_mm,
         "sheet_height_mm": sheet_height_mm,
         "dpi": dpi,
-        "gutter_v_mm": gutter_v_mm,
+        "roll_width_mm": roll_width_mm,
+        "offset_x_mm": offset_x_mm,
+        "offset_y_mm": offset_y_mm,
+        "code_type": code_type,
     }
-    return {k: v for k, v in raw.items() if v is not None}
+    return LabelPrintRequest(
+        overrides={k: v for k, v in raw.items() if v is not None},
+        copies=copies,
+        start_slot=start_slot,
+        preview=preview,
+    )
+
+
+def repeat_labels(
+    labels: List[dict[str, Any]],
+    copies: int = 1,
+    quantities: Optional[List[int]] = None,
+) -> List[dict[str, Any]]:
+    """Repeat each label: its own quantity (when given) times `copies`."""
+    counts = list(quantities) if quantities is not None else [1] * len(labels)
+    if len(counts) != len(labels):
+        raise ValueError("Give one quantity per label")
+    total = sum(max(0, int(n)) for n in counts) * max(1, copies)
+    if total < 1:
+        raise ValueError("Nothing to print: every quantity is zero")
+    if total > MAX_LABELS_PER_JOB:
+        raise ValueError(f"{total} stickers in one print; the limit is {MAX_LABELS_PER_JOB}")
+    out: List[dict[str, Any]] = []
+    for label, count in zip(labels, counts):
+        out.extend([label] * (max(0, int(count)) * max(1, copies)))
+    return out
 
 
 def merge_label_layout(
     base: Optional[dict[str, Any]],
     overrides: Optional[dict[str, Any]] = None,
-    *,
-    single_label: bool = False,
 ) -> LabelLayoutConfig:
-    """
-    Merge hospital defaults with per-print overrides.
+    """Merge hospital defaults with per-print overrides.
 
-    When single_label=True and the caller did not pass labels_per_row, force
-    thermal 1×1 so hospital 2/3-across presets do not widen a solitary reprint.
-    An explicit labels_per_row from the print dialog is always honored.
+    A lone sticker keeps the full row of a 2- or 3-across roll: the page has to
+    match the paper that is loaded, however few stickers carry print.
     """
     data = dict(base or {})
-    explicit_across = overrides is not None and "labels_per_row" in overrides
     if overrides:
         for key, value in overrides.items():
             if key in LABEL_LAYOUT_OVERRIDE_KEYS and value is not None:
                 data[key] = value
-    if single_label:
-        mode = str(data.get("sheet_mode") or "thermal").lower()
-        if mode != "avery":
-            data["sheet_mode"] = "thermal"
-            if not explicit_across:
-                data["labels_per_row"] = 1
-                data["labels_per_column"] = 1
-            else:
-                data["labels_per_column"] = 1
     return LabelLayoutConfig.from_dict(data)
 
 
@@ -444,6 +521,83 @@ def _draw_band_text(
         c.drawString(x, baseline, shown)
 
 
+def _sticker_symbol(
+    layout: LabelLayoutConfig, values: List[str], bars_h: float,
+) -> Optional[LabelSymbol]:
+    """Largest scannable symbol for this sticker (bars, else a QR code)."""
+    full_w = layout.width_mm + layout.bleed_left_mm + layout.bleed_right_mm
+    return fit_label_symbol(
+        values,
+        bars_width=(full_w - 2 * EDGE_SAFETY_MM) * mm,
+        bars_height=bars_h,
+        # A square beside the text: full height, at most half the width.
+        qr_size=min(layout.height_mm, layout.width_mm * 0.5) * mm,
+        dpi=layout.dpi,
+        code_type=layout.code_type,
+    )
+
+
+def _digit_band(band_h: float) -> float:
+    """Height kept for the digits under the bars (0 on very short bands)."""
+    return max(DIGITS_MM * mm, band_h * 0.18) if band_h >= 6.0 * mm else 0.0
+
+
+def _draw_bars(
+    c, layout: LabelLayoutConfig, x0: float, bottom: float, band_h: float,
+    symbol: Optional[LabelSymbol], fallback_text: str, *, digits: bool,
+) -> None:
+    """Bars centred on the whole sticker, with their digits underneath."""
+    full_left = x0 - layout.bleed_left_mm * mm
+    full_w = (layout.width_mm + layout.bleed_left_mm + layout.bleed_right_mm) * mm
+    center = full_left + full_w / 2.0
+    if symbol is None:
+        # Nothing scannable fits: print the value, never unreadable bars.
+        _draw_band_text(
+            c, fallback_text, "Helvetica-Bold", font_pt_for_band(min(4.0, band_h / mm), 0.8),
+            x0, bottom, band_h, layout.width_mm * mm, align="center",
+        )
+        return
+    digit_h = _digit_band(band_h) if digits else 0.0
+    paint_drawing(c, symbol.drawing, center - symbol.drawing.width / 2.0, bottom + digit_h)
+    if digit_h:
+        _draw_band_text(
+            c, symbol.value, "Helvetica", font_pt_for_band(digit_h / mm, 0.80),
+            x0, bottom, digit_h, layout.width_mm * mm, align="center",
+        )
+
+
+def _bars_height(band_h: float, *, digits: bool) -> float:
+    return band_h - (_digit_band(band_h) if digits else 0.0)
+
+
+def _draw_lines(
+    c, lines: List[tuple[str, bool]], x: float, bottom: float, w: float, h: float,
+) -> None:
+    """Equal-height text lines, first line on top. (text, bold) pairs."""
+    if not lines or h <= 0:
+        return
+    line_h = h / len(lines)
+    for index, (text, bold) in enumerate(reversed(lines)):
+        _draw_band_text(
+            c, text, "Helvetica-Bold" if bold else "Helvetica",
+            font_pt_for_band(min(line_h / mm, 6.0), 0.88 if bold else 0.80),
+            x, bottom + index * line_h, line_h, w,
+        )
+
+
+def _draw_qr_sticker(
+    c, layout: LabelLayoutConfig, x0: float, y0: float,
+    symbol: LabelSymbol, lines: List[tuple[str, bool]],
+) -> None:
+    """Small sticker: QR code on the left, the essential lines beside it."""
+    h = layout.height_mm * mm
+    size = symbol.drawing.width
+    paint_drawing(c, symbol.drawing, x0, y0 + (h - size) / 2.0)
+    text_x = x0 + size + 0.4 * mm
+    keep = max(1, int(layout.height_mm / MIN_LINE_MM))
+    _draw_lines(c, lines[:keep], text_x, y0, x0 + layout.width_mm * mm - text_x, h)
+
+
 def _draw_lab_label(
     c: canvas.Canvas,
     layout: LabelLayoutConfig,
@@ -454,60 +608,56 @@ def _draw_lab_label(
 ) -> None:
     """Lab tube sticker: header / barcode / MRN, each a share of the sticker."""
     mrn = (label.get("mrn") or "").strip()
+    patient_name = (label.get("patient_name") or "").strip()
+    sample_id = label.get("sample_id") or ""
+    sample_ean = label.get("sample_ean13") or ""
     bands = lab_sticker_bands(layout.width_mm, layout.height_mm, show_footer=bool(mrn))
-    pad_x = bands.pad_x_mm * mm
     pad_y = bands.pad_y_mm * mm
-    gap = bands.gap_mm * mm
     header_h = bands.header_mm * mm
     footer_h = bands.footer_mm * mm
     bar_h = bands.barcode_mm * mm
-    ix = x0 + pad_x
+    ix = x0 + bands.pad_x_mm * mm
     iw = bands.inner_w_mm * mm
     footer_bottom = y0 + pad_y
-    bar_bottom = footer_bottom + footer_h + (gap if footer_h else 0.0)
+    bar_bottom = footer_bottom + footer_h + (bands.gap_mm * mm if footer_h else 0.0)
     header_bottom = y0 + layout.height_mm * mm - pad_y - header_h
 
-    patient_name = label.get("patient_name") or ""
-    sample_id = label.get("sample_id") or ""
-    sample_ean = label.get("sample_ean13") or ""
+    symbol = _sticker_symbol(layout, [sample_ean], bar_h) if sample_ean else None
+    if symbol and symbol.is_qr:
+        lines = [(patient_name, True), (sample_id, False)]
+        if mrn:
+            lines.append((mrn, False))
+        _draw_qr_sticker(c, layout, x0, y0, symbol, lines)
+        return
+
     line_h = header_h / 2.0
     name_pt = font_pt_for_band(bands.header_mm / 2.0, 0.86)
     meta_pt = font_pt_for_band(bands.header_mm / 2.0, 0.80)
-    name_w = iw * 0.62
+    # The patient's name matters most on a tube: the lab name only gets the
+    # room the name does not need.
+    needed = c.stringWidth(patient_name, "Helvetica-Bold", name_pt * 0.7)
+    name_w = min(iw, max(iw * 0.62, needed))
+    lab_w = iw - name_w - 1.0 * mm
+    show_lab = layout.show_lab_name and lab_w >= iw * 0.2
+    if not show_lab:
+        name_w = iw
     _draw_band_text(
-        c, patient_name, "Helvetica-Bold", name_pt, ix,
-        header_bottom + line_h, line_h, name_w,
+        c, patient_name, "Helvetica-Bold", name_pt, ix, header_bottom + line_h, line_h, name_w,
     )
-    if layout.show_lab_name:
+    if show_lab:
         lab_name = layout.lab_name_override or lab_display_name or "Laboratory"
         _draw_band_text(
-            c, lab_name, "Helvetica-Bold", meta_pt, ix + iw * 0.64,
-            header_bottom + line_h, line_h, iw * 0.36, align="right",
+            c, lab_name, "Helvetica-Bold", meta_pt, ix + iw - lab_w,
+            header_bottom + line_h, line_h, lab_w, align="right",
         )
     _draw_band_text(
-        c, f"Sample: {sample_id}", "Helvetica", meta_pt, ix,
-        header_bottom, line_h, iw,
+        c, f"Sample: {sample_id}", "Helvetica", meta_pt, ix, header_bottom, line_h, iw,
     )
-
-    if sample_ean and bar_h >= 3.0 * mm:
-        draw_linear_barcode(
-            c,
-            sample_ean,
-            ix,
-            bar_bottom,
-            iw,
-            bar_h,
-            symbology=resolve_label_symbology(sample_ean, force="code128"),
-            human_readable=False,
-            align="center",
-            area_width=iw,
-            dpi=layout.dpi,
-        )
-
+    if sample_ean:
+        _draw_bars(c, layout, x0, bar_bottom, bar_h, symbol, sample_ean, digits=False)
     if mrn and footer_h > 0:
-        footer_pt = font_pt_for_band(bands.footer_mm, 0.82)
         _draw_band_text(
-            c, f"MRN: {mrn}", "Helvetica", footer_pt, ix,
+            c, f"MRN: {mrn}", "Helvetica", font_pt_for_band(bands.footer_mm, 0.82), ix,
             footer_bottom, footer_h, iw,
         )
 
@@ -525,59 +675,55 @@ def _draw_pharmacy_label(
     batch = label.get("batch_number") or ""
     expiry = str(label.get("expiry_date") or "").split("T")[0]
     barcode = label.get("batch_barcode") or label.get("barcode") or ""
+    short = layout.height_mm < SHORT_STICKER_MM
     provider = ""
-    if layout.show_pharmacy_name:
+    if layout.show_pharmacy_name and not short:
         provider = (layout.pharmacy_name_override or pharmacy_display_name or "").strip()
 
-    bands = pharmacy_sticker_bands(
-        layout.width_mm, layout.height_mm, show_header=bool(provider),
-    )
-    pad_x = bands.pad_x_mm * mm
+    bands = pharmacy_sticker_bands(layout.width_mm, layout.height_mm, show_header=bool(provider))
     pad_y = bands.pad_y_mm * mm
-    gap = bands.gap_mm * mm
     header_h = bands.header_mm * mm
     footer_h = bands.footer_mm * mm
     bar_h = bands.barcode_mm * mm
-    ix = x0 + pad_x
+    ix = x0 + bands.pad_x_mm * mm
     iw = bands.inner_w_mm * mm
     footer_bottom = y0 + pad_y
-    bar_bottom = footer_bottom + footer_h + gap
+    bar_bottom = footer_bottom + footer_h + bands.gap_mm * mm
     header_bottom = y0 + layout.height_mm * mm - pad_y - header_h
 
+    symbol = _sticker_symbol(layout, [barcode], _bars_height(bar_h, digits=True)) if barcode else None
+    if symbol and symbol.is_qr:
+        _draw_qr_sticker(
+            c, layout, x0, y0, symbol, [(name, True), (f"B: {batch}", False), (f"E: {expiry}", False)],
+        )
+        return
+
     if provider and header_h > 0:
-        header_pt = font_pt_for_band(bands.header_mm, 0.82)
         _draw_band_text(
-            c, provider, "Helvetica-Bold", header_pt, ix,
+            c, provider, "Helvetica-Bold", font_pt_for_band(bands.header_mm, 0.82), ix,
             header_bottom, header_h, iw, align="center",
         )
+    if barcode:
+        _draw_bars(c, layout, x0, bar_bottom, bar_h, symbol, barcode, digits=True)
+    if short:
+        lines = [(name, True), (f"B: {batch}  E: {expiry}", False)]
+    else:
+        lines = [(name, True), (f"Batch: {batch}", False), (f"Expiry: {expiry}", False)]
+    _draw_lines(c, lines, ix, footer_bottom, iw, footer_h)
 
-    if barcode and bar_h >= 3.0 * mm:
-        draw_barcode_with_digits_below(
-            c,
-            barcode,
-            ix + iw / 2.0,
-            bar_bottom,
-            iw,
-            bar_h,
-            symbology=resolve_label_symbology(barcode),
-            dpi=layout.dpi,
-        )
 
-    line_h = footer_h / 3.0
-    name_pt = font_pt_for_band(bands.footer_mm / 3.0, 0.88)
-    detail_pt = font_pt_for_band(bands.footer_mm / 3.0, 0.80)
-    _draw_band_text(
-        c, name, "Helvetica-Bold", name_pt, ix,
-        footer_bottom + 2 * line_h, line_h, iw,
-    )
-    _draw_band_text(
-        c, f"Batch: {batch}", "Helvetica", detail_pt, ix,
-        footer_bottom + line_h, line_h, iw,
-    )
-    _draw_band_text(
-        c, f"Expiry: {expiry}", "Helvetica", detail_pt, ix,
-        footer_bottom, line_h, iw,
-    )
+# Least useful patient lines first; dropped in this order on short stickers.
+_PATIENT_ROW_DROP_ORDER = ("Ref Name", "Pat Type", "Order No", "Bill Date", "Doctor", "Age", "YHNO")
+
+
+def _fit_patient_rows(rows: List[tuple], height_mm: float) -> List[tuple]:
+    keep = max(1, int(height_mm / MIN_LINE_MM + 1e-6))
+    out = list(rows)
+    for prefix in _PATIENT_ROW_DROP_ORDER:
+        if len(out) <= keep:
+            break
+        out = [row for row in out if not row[1].startswith(prefix)]
+    return out
 
 
 def patient_body_rows(label: dict[str, Any]) -> List[tuple]:
@@ -621,54 +767,36 @@ def _draw_patient_file_label(
 ) -> None:
     """Patient file sticker: full-width barcode, then lines that share the rest."""
     mrn = (label.get("mrn") or "").strip()
-    barcode_value = mrn or (label.get("mrn_ean13") or "").strip()
+    # The numeric code finds the same patient and needs a narrower symbol.
+    values = [v for v in (mrn, (label.get("mrn_ean13") or "").strip()) if v]
     bands = patient_sticker_bands(layout.width_mm, layout.height_mm)
-    pad_x = bands.pad_x_mm * mm
-    pad_y = bands.pad_y_mm * mm
-    gap = bands.gap_mm * mm
     footer_h = bands.footer_mm * mm
     bar_h = bands.barcode_mm * mm
-    ix = x0 + pad_x
+    ix = x0 + bands.pad_x_mm * mm
     iw = bands.inner_w_mm * mm
-    footer_bottom = y0 + pad_y
-    bar_bottom = footer_bottom + footer_h + gap
+    footer_bottom = y0 + bands.pad_y_mm * mm
+    bar_bottom = footer_bottom + footer_h + bands.gap_mm * mm
 
-    if barcode_value and bar_h >= 3.0 * mm:
-        draw_barcode_with_digits_below(
-            c,
-            barcode_value,
-            ix + iw / 2.0,
-            bar_bottom,
-            iw,
-            bar_h,
-            symbology="code128",
-            dpi=layout.dpi,
-        )
-
-    rows = patient_body_rows(label)
-    if not rows or footer_h <= 0:
+    symbol = _sticker_symbol(layout, values, _bars_height(bar_h, digits=True)) if values else None
+    if symbol and symbol.is_qr:
+        essentials = [
+            ((label.get("patient_name") or "").strip(), True),
+            (mrn, False),
+            ((label.get("age_gender") or "").strip(), False),
+            ((label.get("doctor_name") or "").strip(), False),
+            ((label.get("bill_date") or "").strip(), False),
+        ]
+        _draw_qr_sticker(c, layout, x0, y0, symbol, [line for line in essentials if line[0]])
         return
-    line_h = footer_h / len(rows)
-    line_mm = bands.footer_mm / len(rows)
-    name_pt = font_pt_for_band(line_mm, 0.88)
-    meta_pt = font_pt_for_band(line_mm, 0.80)
-    left_w = iw * 0.58
-    right_x = ix + iw * 0.62
-    right_w = iw * 0.38
-    for index, (kind, left, right) in enumerate(reversed(rows)):
-        slot_bottom = footer_bottom + index * line_h
-        if kind == "pair":
-            _draw_band_text(
-                c, left, "Helvetica", meta_pt, ix, slot_bottom, line_h, left_w,
-            )
-            _draw_band_text(
-                c, right, "Helvetica", meta_pt, right_x, slot_bottom, line_h, right_w,
-                align="right",
-            )
-        else:
-            font = "Helvetica-Bold" if kind == "name" else "Helvetica"
-            pt = name_pt if kind == "name" else meta_pt
-            _draw_band_text(c, left, font, pt, ix, slot_bottom, line_h, iw)
+    if values:
+        _draw_bars(c, layout, x0, bar_bottom, bar_h, symbol, values[0], digits=True)
+    rows = _fit_patient_rows(patient_body_rows(label), bands.footer_mm)
+    lines = [(left, kind == "name") for kind, left, _right in rows]
+    if layout.width_mm < 45.0:
+        # The words "Patient Name :" would shrink the name itself.
+        name = (label.get("patient_name") or "").strip()
+        lines = [(name, True) if bold else (text, bold) for text, bold in lines]
+    _draw_lines(c, lines, ix, footer_bottom, iw, footer_h)
 
 
 # Smallest bar band worth drawing on the calibration sticker.
@@ -765,6 +893,7 @@ def _draw_test_label(
                 c.setFont("Helvetica", 4)
                 c.drawCentredString(tx, tick_y - 3.6 * mm, f"{i * 10}")
 
+    test_symbol = _sticker_symbol(layout, [TEST_LABEL_BARCODE], max(bar_h, 3.5 * mm))
     if bar_h >= 3.5 * mm:
         draw_linear_barcode(
             c,
@@ -773,7 +902,8 @@ def _draw_test_label(
             bar_bottom,
             max(1.0, w - 2 * pad),
             bar_h,
-            symbology="code128",
+            # Same symbol type the real stickers of this size will carry.
+            symbology="ean13" if test_symbol and test_symbol.kind == "ean13" else "code128",
             human_readable=False,
             align="center",
             area_width=max(1.0, w - 2 * pad),
@@ -788,7 +918,7 @@ def _draw_test_label(
         c.drawCentredString(
             x0 + w / 2,
             usable_bottom + desc(hint_pt),
-            "Scan this Code128 — should read the digits above",
+            "Scan this — should read the digits above",
         )
 
 @dataclass(frozen=True)
@@ -836,7 +966,10 @@ def _page_size(layout: LabelLayoutConfig) -> tuple[float, float]:
     lh = layout.height_mm * mm
     gx = layout.gutter_mm * mm
     gy = layout.gap_v_mm * mm
-    page_w = layout.labels_per_row * lw + max(0, layout.labels_per_row - 1) * gx
+    page_w = max(
+        layout.labels_per_row * lw + max(0, layout.labels_per_row - 1) * gx,
+        layout.roll_width_mm * mm,
+    )
     page_h = layout.labels_per_column * lh + max(0, layout.labels_per_column - 1) * gy
     return page_w, page_h
 
@@ -855,9 +988,12 @@ def _label_positions(layout: LabelLayoutConfig) -> List[tuple[float, float]]:
     gy = layout.gap_v_mm * mm
 
     if layout.sheet_mode != "avery":
+        # Stickers sit centred on a backing paper wider than the row.
+        row_w = layout.labels_per_row * lw + max(0, layout.labels_per_row - 1) * gx
+        edge = (_page_size(layout)[0] - row_w) / 2.0
         for row in range(layout.labels_per_column):
             for col in range(layout.labels_per_row):
-                positions.append((col * (lw + gx), row * (lh + gy)))
+                positions.append((edge + col * (lw + gx), row * (lh + gy)))
         return positions
 
     grid = avery_grid(layout)
@@ -883,41 +1019,47 @@ def _draw_layout(layout: LabelLayoutConfig) -> tuple[LabelLayoutConfig, float, f
     if layout.sheet_mode == "avery":
         return layout, 0.0, 0.0
     cx, cy, cw, ch = _content_rect(layout, 0.0, 0.0)
-    return replace(layout, width_mm=cw / mm, height_mm=ch / mm), cx, cy
+    return replace(
+        layout,
+        width_mm=cw / mm,
+        height_mm=ch / mm,
+        bleed_left_mm=cx / mm,
+        bleed_right_mm=max(0.0, layout.width_mm - (cx + cw) / mm),
+    ), cx, cy
 
 
-def build_label_pdf(
-    labels: List[dict[str, Any]],
-    layout: LabelLayoutConfig,
-    label_type: str,
-    lab_display_name: str = "",
-    pharmacy_display_name: str = "",
-) -> bytes:
-    """Build a PDF for one or more labels. Each label dict is type-specific."""
+def _label_pages(
+    labels: List[dict[str, Any]], layout: LabelLayoutConfig, label_type: str, start_slot: int,
+) -> List[List[Optional[dict[str, Any]]]]:
+    """Labels split into pages of slots. None = a slot left blank."""
     if not labels and label_type != "test":
         raise ValueError("No labels to print")
-    work = labels if labels else [{}]
+    per_page = max(1, len(_label_positions(layout)))
+    skipped = (max(1, start_slot) - 1) % per_page
+    slots: List[Optional[dict[str, Any]]] = [None] * skipped + (list(labels) or [{}])
+    return [slots[i:i + per_page] for i in range(0, len(slots), per_page)]
 
-    buf = io.BytesIO()
-    page_w, page_h = _page_size(layout)
-    slots = _label_positions(layout)
-    slots_per_page = len(slots)
-    lw = layout.width_mm * mm
-    lh = layout.height_mm * mm
+
+def _draw_page(
+    c, page: List[Optional[dict[str, Any]]], layout: LabelLayoutConfig, label_type: str,
+    lab_display_name: str, pharmacy_display_name: str,
+) -> None:
     inner, dx, dy = _draw_layout(layout)
-
-    c = canvas.Canvas(buf, pagesize=(page_w, page_h))
-
-    for idx, label in enumerate(work):
-        if idx > 0 and idx % slots_per_page == 0:
-            c.showPage()
-        slot_idx = idx % slots_per_page
-        sx, sy = slots[slot_idx]
+    lw, lh = layout.width_mm * mm, layout.height_mm * mm
+    off_x, off_y = layout.offset_x_mm * mm, -layout.offset_y_mm * mm
+    for label, (sx, sy) in zip(page, _label_positions(layout)):
+        if label is None:
+            continue
+        sx, sy = sx + off_x, sy + off_y
         x0, y0 = sx + dx, sy + dy
-        c.saveState()
-        clip = c.beginPath()
-        clip.rect(sx, sy, lw, lh)
-        c.clipPath(clip, stroke=0)
+        svg = isinstance(c, SvgCanvas)
+        if svg:
+            c.clip_group(sx, sy, lw, lh)
+        else:
+            c.saveState()
+            clip = c.beginPath()
+            clip.rect(sx, sy, lw, lh)
+            c.clipPath(clip, stroke=0)
         if label_type == "lab_sample":
             _draw_lab_label(c, inner, x0, y0, label, lab_display_name)
         elif label_type == "patient_file":
@@ -926,307 +1068,30 @@ def build_label_pdf(
             _draw_test_label(c, inner, x0, y0, configured=layout)
         else:
             _draw_pharmacy_label(c, inner, x0, y0, label, pharmacy_display_name)
-        c.restoreState()
-
-    c.save()
-    return buf.getvalue()
-
-
-def _svg_inner(svg: str) -> str:
-    """Strip XML declaration / doctype so SVG can be inlined in HTML."""
-    text = (svg or "").strip()
-    if not text:
-        return ""
-    start = text.lower().find("<svg")
-    if start < 0:
-        return text
-    return text[start:]
+        if svg:
+            c.end_group()
+        else:
+            c.restoreState()
 
 
-def _svg_fill(svg: str, width_mm: float, height_mm: float) -> str:
-    """Size the symbol in millimetres. A unitless SVG width is CSS pixels and stays small."""
-    inner = _svg_inner(svg)
-    inner = re.sub(
-        r'\swidth="[^"]*"',
-        f' width="{width_mm:.2f}mm"',
-        inner,
-        count=1,
-    )
-    inner = re.sub(
-        r'\sheight="[^"]*"',
-        f' height="{height_mm:.2f}mm"',
-        inner,
-        count=1,
-    )
-    return inner.replace("xMinYMin meet", "xMidYMid meet")
-
-
-def _fit_html_line(text: str, pt: float, width_mm: float, *, bold: bool = False) -> tuple[float, str]:
-    """Shrink type just enough to keep the line; ellipsis only when it still will not fit."""
-    raw = (text or "").strip()
-    if not raw or pt <= 0 or width_mm <= 0:
-        return pt, raw
-    factor = 0.50 if bold else 0.46
-    em_mm = pt * 25.4 / 72.0
-    need = len(raw) * em_mm * factor
-    if need <= width_mm:
-        return pt, raw
-    fitted = pt * (width_mm / need)
-    floor = pt * 0.70
-    if fitted >= floor:
-        return fitted, raw
-    max_chars = max(4, int(width_mm / (floor * 25.4 / 72.0 * factor)))
-    shown = raw if len(raw) <= max_chars else raw[: max_chars - 1] + "…"
-    return floor, shown
-
-
-def _html_sized(
-    tag_class: str,
-    text: str,
-    pt: float,
-    width_mm: float,
-    *,
-    bold: bool = False,
-    tag: str = "div",
-) -> str:
-    fitted, shown = _fit_html_line(text, pt, width_mm, bold=bold)
-    style = ""
-    if abs(fitted - pt) > 0.3:
-        style = f' style="font-size:{fitted:.2f}pt"'
-    return f'<{tag} class="{tag_class}"{style}>{_esc(shown)}</{tag}>'
-
-
-def _esc(text: Any) -> str:
-    return html.escape(str(text or ""), quote=True)
-
-
-def _html_fonts(kind: str, bands: StickerBands, body_lines: int) -> dict[str, float]:
-    if kind == "pharmacy":
-        line_mm = bands.footer_mm / 3.0
-        header_pt = font_pt_for_band(bands.header_mm or line_mm, 0.82)
-    elif kind == "patient":
-        line_mm = bands.footer_mm / max(1, body_lines)
-        header_pt = font_pt_for_band(line_mm, 0.80)
-    else:
-        line_mm = (bands.header_mm / 2.0) if bands.header_mm else bands.footer_mm
-        header_pt = font_pt_for_band(line_mm, 0.82)
-    return {
-        "header_pt": header_pt,
-        "name_pt": font_pt_for_band(line_mm, 0.88),
-        "meta_pt": font_pt_for_band(line_mm if kind != "lab" else (bands.footer_mm or line_mm), 0.80),
-        "digit_pt": font_pt_for_band(bands.barcode_mm * DIGIT_BAND_RATIO, 0.85),
-    }
-
-
-def _html_layout_for(
+def build_label_pdf(
+    labels: List[dict[str, Any]],
     layout: LabelLayoutConfig,
     label_type: str,
-    labels: List[dict[str, Any]],
-    pharmacy_display_name: str,
-) -> tuple[str, StickerBands, int]:
-    if label_type == "lab_sample":
-        return "lab", lab_sticker_bands(layout.width_mm, layout.height_mm, show_footer=True), 2
-    if label_type == "patient_file":
-        counts = [len(patient_body_rows(label)) for label in labels] or [4]
-        return "patient", patient_sticker_bands(layout.width_mm, layout.height_mm), max(counts)
-    if label_type == "test":
-        bands = sticker_bands(
-            layout.width_mm,
-            layout.height_mm,
-            header=0.30,
-            footer=0.18,
-            pad_x=LAB_PAD_X,
-            pad_y=LAB_PAD_Y,
-            gap=LAB_GAP,
-            gap_count=2,
-        )
-        return "test", bands, 2
-    provider = ""
-    if layout.show_pharmacy_name:
-        provider = (layout.pharmacy_name_override or pharmacy_display_name or "").strip()
-    return (
-        "pharmacy",
-        pharmacy_sticker_bands(layout.width_mm, layout.height_mm, show_header=bool(provider)),
-        3,
-    )
-
-
-def _html_barcode_block(
-    value: str,
-    *,
-    max_width_mm: float,
-    max_height_mm: float,
-    force_code128: bool = False,
-    show_digits: bool = True,
-    dpi: int = DEFAULT_LABEL_DPI,
-) -> str:
-    bars_h = max_height_mm * (1.0 - DIGIT_BAND_RATIO) if show_digits else max_height_mm
-    bars_h = max(2.0, bars_h)
-    digit_h = max(0.0, max_height_mm - bars_h) if show_digits else 0.0
-    sym = resolve_label_symbology(value, force="code128" if force_code128 else None)
-    svg = barcode_svg_markup(
-        value,
-        max_width_mm=max(4.0, max_width_mm),
-        max_height_mm=bars_h,
-        symbology=sym,
-        human_readable=False,
-        dpi=dpi,
-    )
-    digits = (
-        f'<div class="digits" style="height:{digit_h:.2f}mm">{_esc(value)}</div>'
-        if show_digits else ""
-    )
-    if not svg:
-        return f'<div class="barcode" style="height:{max_height_mm:.2f}mm">{digits}</div>'
-    return (
-        f'<div class="barcode" style="height:{max_height_mm:.2f}mm">'
-        f'<div class="bars" style="height:{bars_h:.2f}mm">{_svg_fill(svg, max_width_mm, bars_h)}</div>'
-        f'{digits}</div>'
-    )
-
-
-def _html_lab_sticker(
-    label: dict[str, Any],
-    layout: LabelLayoutConfig,
-    lab_name: str,
-    bands: StickerBands,
-    fonts: dict[str, float],
-) -> str:
-    sample = label.get("sample_ean13") or ""
-    mrn = str(label.get("mrn") or "").strip()
-    if not mrn:
-        # Like the PDF: no "MRN:" line, and the barcode takes the footer's room.
-        bands = lab_sticker_bands(bands.width_mm, bands.height_mm, show_footer=False)
-    bar = ""
-    if sample:
-        bar = _html_barcode_block(
-            sample,
-            max_width_mm=bands.inner_w_mm,
-            max_height_mm=bands.barcode_mm,
-            force_code128=True,
-            show_digits=False,
-            dpi=layout.dpi,
-        )
-    lab = layout.lab_name_override or lab_name or "Laboratory"
-    patient = _html_sized("l name", label.get("patient_name") or "", fonts["name_pt"], bands.inner_w_mm * 0.62, bold=True, tag="span")
-    lab_fit = ""
-    if layout.show_lab_name:
-        lab_fit = _html_sized("r meta", lab, fonts["meta_pt"], bands.inner_w_mm * 0.36, bold=True, tag="span")
-    sample_line = _html_sized("meta", f"Sample: {label.get('sample_id') or ''}", fonts["meta_pt"], bands.inner_w_mm)
-    footer = ""
-    if mrn:
-        mrn_line = _html_sized("meta", f"MRN: {mrn}", fonts["meta_pt"], bands.inner_w_mm)
-        footer = f'<div class="zone-footer">{mrn_line}</div>'
-    return (
-        f'<div class="sticker lab">'
-        f'<div class="zone-header" style="height:{bands.header_mm:.3f}mm">'
-        f'<div class="row">{patient}{lab_fit}</div>'
-        f'{sample_line}'
-        f'</div>'
-        f'{bar}'
-        f'{footer}'
-        f'</div>'
-    )
-
-
-def _html_pharmacy_sticker(
-    label: dict[str, Any],
-    layout: LabelLayoutConfig,
-    pharmacy_name: str,
-    bands: StickerBands,
-    fonts: dict[str, float],
-) -> str:
-    barcode = label.get("batch_barcode") or label.get("barcode") or ""
-    expiry = str(label.get("expiry_date") or "").split("T")[0]
-    provider = ""
-    if layout.show_pharmacy_name:
-        provider = (layout.pharmacy_name_override or pharmacy_name or "").strip()
-    bar = ""
-    if barcode:
-        bar = _html_barcode_block(
-            barcode,
-            max_width_mm=bands.inner_w_mm,
-            max_height_mm=bands.barcode_mm,
-            dpi=layout.dpi,
-        )
-    header = ""
-    if provider and bands.header_mm > 0:
-        header = (
-            '<div class="zone-header">'
-            + _html_sized("provider", provider, fonts["header_pt"], bands.inner_w_mm, bold=True)
-            + "</div>"
-        )
-    name = _html_sized("name", label.get("name") or "", fonts["name_pt"], bands.inner_w_mm, bold=True)
-    batch = _html_sized("meta", f"Batch: {label.get('batch_number') or ''}", fonts["meta_pt"], bands.inner_w_mm)
-    expiry_line = _html_sized("meta", f"Expiry: {expiry}", fonts["meta_pt"], bands.inner_w_mm)
-    return (
-        f'<div class="sticker pharmacy">'
-        f'{header}'
-        f'{bar}'
-        f'<div class="zone-footer">'
-        f'{name}{batch}{expiry_line}'
-        f'</div>'
-        f'</div>'
-    )
-
-
-def _html_patient_sticker(
-    label: dict[str, Any],
-    bands: StickerBands,
-    fonts: dict[str, float],
-    dpi: int = DEFAULT_LABEL_DPI,
-) -> str:
-    mrn = (label.get("mrn") or "").strip()
-    barcode_value = mrn or (label.get("mrn_ean13") or "").strip()
-    bar = ""
-    if barcode_value:
-        bar = _html_barcode_block(
-            barcode_value,
-            max_width_mm=bands.inner_w_mm,
-            max_height_mm=bands.barcode_mm,
-            force_code128=True,
-            dpi=dpi,
-        )
-    lines: List[str] = []
-    for kind, left, _right in patient_body_rows(label):
-        if kind == "name":
-            lines.append(_html_sized("name", left, fonts["name_pt"], bands.inner_w_mm, bold=True))
-        else:
-            lines.append(_html_sized("meta", left, fonts["meta_pt"], bands.inner_w_mm))
-    return (
-        f'<div class="sticker patient">'
-        f'{bar}'
-        f'<div class="zone-footer">{"".join(lines)}</div>'
-        f'</div>'
-    )
-
-
-def _html_test_sticker(layout: LabelLayoutConfig, bands: StickerBands) -> str:
-    """`layout` is the configured layout (ruler + "Configured" line)."""
-    bar = _html_barcode_block(
-        TEST_LABEL_BARCODE,
-        max_width_mm=bands.inner_w_mm,
-        max_height_mm=bands.barcode_mm,
-        force_code128=True,
-        dpi=layout.dpi,
-    )
-    ticks = "".join(
-        f'<span style="left:{i * 10}mm"></span>'
-        for i in range(1, max(1, int(layout.width_mm // 10)) + 1)
-    )
-    return (
-        f'<div class="sticker test">'
-        f'<div class="zone-header">'
-        f'<div class="ruler">{ticks}</div>'
-        f'<div class="name">KT HEALTH — TEST LABEL</div>'
-        f'<div class="meta">Configured {layout.width_mm:.1f}×{layout.height_mm:.1f} mm</div>'
-        f'</div>'
-        f'{bar}'
-        f'<div class="zone-footer">'
-        f'<div class="meta">Scan Code128 — should read {TEST_LABEL_BARCODE}</div>'
-        f'</div>'
-        f'</div>'
-    )
+    lab_display_name: str = "",
+    pharmacy_display_name: str = "",
+    start_slot: int = 1,
+) -> bytes:
+    """Build a PDF for one or more labels. Each label dict is type-specific."""
+    pages = _label_pages(labels, layout, label_type, start_slot)
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=_page_size(layout))
+    for index, page in enumerate(pages):
+        if index:
+            c.showPage()
+        _draw_page(c, page, layout, label_type, lab_display_name, pharmacy_display_name)
+    c.save()
+    return buf.getvalue()
 
 
 def build_label_html(
@@ -1235,163 +1100,91 @@ def build_label_html(
     label_type: str,
     lab_display_name: str = "",
     pharmacy_display_name: str = "",
+    start_slot: int = 1,
 ) -> str:
-    """
-    Browser print sheet with exact @page size in millimetres.
+    """Browser print page: the same drawing as build_label_pdf, as vectors."""
+    svgs = []
+    for page in _label_pages(labels, layout, label_type, start_slot):
+        c = SvgCanvas(*_page_size(layout))
+        _draw_page(c, page, layout, label_type, lab_display_name, pharmacy_display_name)
+        svgs.append(c.markup())
+    return print_page_html(svgs, *page_size_mm(layout), title="Label print")
 
-    Mirrors build_label_pdf: same slots per page (thermal row or the Avery
-    grid that fits the sheet), Avery margins and separate horizontal /
-    vertical gutters, thermal margin insets, and a page break per sheet.
-    """
-    if not labels and label_type != "test":
-        raise ValueError("No labels to print")
-    work = labels if labels else [{}]
-    page_w_mm, page_h_mm = page_size_mm(layout)
-    lw = layout.width_mm
-    lh = layout.height_mm
-    gutter_h = layout.gutter_mm
-    gutter_v = layout.gap_v_mm
-    if layout.sheet_mode == "avery":
-        grid = avery_grid(layout)
-        cols = grid.cols
-        sheet_pad_top, sheet_pad_left = grid.top_mm, grid.left_mm
-    else:
-        cols = max(1, layout.labels_per_row)
-        sheet_pad_top = sheet_pad_left = 0.0
-    slots_per_page = max(1, len(_label_positions(layout)))
 
-    # Thermal margins inset the sticker content (same as the PDF).
-    inner, dx_pt, dy_pt = _draw_layout(layout)
-    inset_l = dx_pt / mm
-    inset_b = dy_pt / mm
-    inset_r = max(0.0, lw - inner.width_mm - inset_l)
-    inset_t = max(0.0, lh - inner.height_mm - inset_b)
-
-    kind, bands, body_lines = _html_layout_for(
-        inner, label_type, work, pharmacy_display_name,
-    )
-    fonts = _html_fonts(kind, bands, body_lines)
-    stickers: List[str] = []
-    for label in work:
+def label_symbol_kind(
+    labels: List[dict[str, Any]], layout: LabelLayoutConfig, label_type: str,
+) -> str:
+    """What the stickers carry: "bars", "qr", or "none" if any would not scan."""
+    inner, _dx, _dy = _draw_layout(layout)
+    kinds = set()
+    for label in labels:
         if label_type == "lab_sample":
-            stickers.append(_html_lab_sticker(label, inner, lab_display_name, bands, fonts))
+            values = [label.get("sample_ean13") or ""]
+            band = lab_sticker_bands(
+                inner.width_mm, inner.height_mm, show_footer=bool(label.get("mrn"))).barcode_mm
+            bars_h = band * mm
         elif label_type == "patient_file":
-            stickers.append(_html_patient_sticker(label, bands, fonts, layout.dpi))
-        elif label_type == "test":
-            stickers.append(_html_test_sticker(layout, bands))
+            values = [label.get("mrn") or "", label.get("mrn_ean13") or ""]
+            band = patient_sticker_bands(inner.width_mm, inner.height_mm).barcode_mm
+            bars_h = _bars_height(band * mm, digits=True)
         else:
-            stickers.append(_html_pharmacy_sticker(label, inner, pharmacy_display_name, bands, fonts))
+            values = [label.get("batch_barcode") or label.get("barcode") or ""]
+            band = pharmacy_sticker_bands(
+                inner.width_mm, inner.height_mm,
+                show_header=layout.show_pharmacy_name and inner.height_mm >= SHORT_STICKER_MM,
+            ).barcode_mm
+            bars_h = _bars_height(band * mm, digits=True)
+        symbol = _sticker_symbol(inner, values, bars_h) if any(values) else None
+        kinds.add("none" if symbol is None else "qr" if symbol.is_qr else "bars")
+    for kind in ("none", "qr"):
+        if kind in kinds:
+            return kind
+    return "bars"
 
-    pages = [
-        "\n".join(stickers[i:i + slots_per_page])
-        for i in range(0, len(stickers), slots_per_page)
-    ]
-    sheets = "\n".join(f'<div class="page"><div class="sheet">\n{p}\n</div></div>' for p in pages)
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<title>Label print</title>
-<style>
-  @page {{
-    size: {page_w_mm:.3f}mm {page_h_mm:.3f}mm;
-    margin: 0;
-  }}
-  html, body {{
-    margin: 0;
-    padding: 0;
-    width: {page_w_mm:.3f}mm;
-    background: #fff;
-    color: #000;
-    font-family: Helvetica, Arial, sans-serif;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }}
-  .page {{
-    width: {page_w_mm:.3f}mm;
-    height: {page_h_mm:.3f}mm;
-    padding: {sheet_pad_top:.3f}mm 0 0 {sheet_pad_left:.3f}mm;
-    box-sizing: border-box;
-    overflow: hidden;
-    break-after: page;
-    page-break-after: always;
-  }}
-  .page:last-child {{ break-after: auto; page-break-after: auto; }}
-  .sheet {{
-    display: grid;
-    grid-template-columns: repeat({cols}, {lw:.3f}mm);
-    grid-auto-rows: {lh:.3f}mm;
-    column-gap: {gutter_h:.3f}mm;
-    row-gap: {gutter_v:.3f}mm;
-    box-sizing: border-box;
-  }}
-  .sticker {{
-    width: {lw:.3f}mm;
-    height: {lh:.3f}mm;
-    box-sizing: border-box;
-    padding: {inset_t + bands.pad_y_mm:.3f}mm {inset_r + bands.pad_x_mm:.3f}mm {inset_b + bands.pad_y_mm:.3f}mm {inset_l + bands.pad_x_mm:.3f}mm;
-    overflow: hidden;
-    page-break-inside: avoid;
-    display: flex;
-    flex-direction: column;
-    gap: {bands.gap_mm:.3f}mm;
-  }}
-  .zone-header {{
-    height: {bands.header_mm:.3f}mm;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-height: 0;
-  }}
-  .zone-footer {{
-    height: {bands.footer_mm:.3f}mm;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-evenly;
-    min-height: 0;
-  }}
-  .row, .pair {{ display: flex; align-items: center; width: 100%; min-width: 0; }}
-  .row .l, .pair .l {{ width: 60%; min-width: 0; }}
-  .row .r, .pair .r {{ width: 36%; margin-left: 4%; text-align: right; min-width: 0; }}
-  .name {{ font-size: {fonts["name_pt"]:.2f}pt; font-weight: 700; line-height: 1; white-space: nowrap; overflow: hidden; }}
-  .provider {{ font-size: {fonts["header_pt"]:.2f}pt; font-weight: 700; text-align: center; line-height: 1; white-space: nowrap; overflow: hidden; }}
-  .meta {{ font-size: {fonts["meta_pt"]:.2f}pt; line-height: 1; white-space: nowrap; overflow: hidden; }}
-  .barcode {{
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-height: 0;
-    overflow: hidden;
-  }}
-  .barcode .bars {{ width: 100%; }}
-  .barcode svg {{ width: 100%; height: 100%; display: block; shape-rendering: crispEdges; }}
-  .digits {{
-    font-size: {fonts["digit_pt"]:.2f}pt;
-    letter-spacing: 0.02em;
-    text-align: center;
-    line-height: 1;
-    white-space: nowrap;
-    overflow: hidden;
-  }}
-  .ruler {{ position: relative; height: 2.5mm; border-top: 0.3mm solid #000; margin-bottom: 1mm; }}
-  .ruler span {{
-    position: absolute; top: 0; width: 0; height: 2.2mm;
-    border-left: 0.25mm solid #000;
-  }}
-  @media print {{
-    body {{ margin: 0; }}
-  }}
-</style>
-</head>
-<body>
-{sheets}
-<script>
-  window.addEventListener('load', function () {{
-    setTimeout(function () {{
-      try {{ window.focus(); window.print(); }} catch (e) {{}}
-    }}, 250);
-  }});
-</script>
-</body>
-</html>
-"""
+
+LABEL_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+    "X-Label-Layout-Version": "one-engine-v6",
+}
+
+
+def label_response(
+    labels: List[dict[str, Any]],
+    settings: dict[str, Any],
+    request: LabelPrintRequest,
+    label_type: str,
+    *,
+    as_html: bool,
+    filename: str = "labels.pdf",
+    quantities: Optional[List[int]] = None,
+    lab_display_name: str = "",
+    pharmacy_display_name: str = "",
+):
+    """Lay out and render labels for any endpoint (PDF, or HTML for roll printers)."""
+    from fastapi.responses import Response
+
+    try:
+        work = repeat_labels(labels, request.copies, quantities)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    layout = merge_label_layout(settings, request.overrides)
+    if as_html and layout.sheet_mode == "avery":
+        raise HTTPException(
+            status_code=400,
+            detail="HTML thermal print is for roll labels; use the PDF for Avery sheets",
+        )
+    unique = list({id(label): label for label in work}.values())
+    kind = "bars" if label_type == "test" else label_symbol_kind(unique, layout, label_type)
+    headers = {**LABEL_HEADERS, "X-Label-Symbol": kind, "X-Label-Count": str(len(work))}
+    build = build_label_html if as_html else build_label_pdf
+    content = build(
+        work, layout, label_type,
+        lab_display_name=lab_display_name,
+        pharmacy_display_name=pharmacy_display_name,
+        start_slot=request.start_slot,
+    )
+    if as_html:
+        return Response(content, media_type="text/html; charset=utf-8", headers=headers)
+    headers["Content-Disposition"] = f'inline; filename="{filename}"'
+    return Response(content, media_type="application/pdf", headers=headers)

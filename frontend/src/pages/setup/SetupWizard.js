@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
+import { printPdfFromUrl } from '../../utils/printPdf';
 import {
   AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, Clock3,
   Download, FileSpreadsheet, Loader2, RotateCcw, Settings2, Upload,
@@ -360,20 +361,17 @@ export default function SetupWizard() {
     }
   };
 
-  const previewPrintSettings = async () => {
-    try {
-      const response = await axios.post('/api/hospital/print-settings/preview', {
-        ...printForm,
-        report_type: 'opd_bill',
-        letterhead_gap_mm: Number(printForm.letterhead_gap_mm ?? 35),
-        footer_gap_mm: Number(printForm.footer_gap_mm ?? 0),
-      }, { responseType: 'blob' });
-      window.open(window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' })), '_blank', 'noopener,noreferrer');
-    } catch (err) {
-      const detail = err.response?.data?.detail;
-      setError(typeof detail === 'string' ? detail : 'Could not generate the PDF preview.');
-    }
-  };
+  const previewPrintSettings = () => printPdfFromUrl('/api/hospital/print-settings/preview', {
+    method: 'post',
+    body: {
+      ...printForm,
+      report_type: 'opd_bill',
+      letterhead_gap_mm: Number(printForm.letterhead_gap_mm ?? 35),
+      footer_gap_mm: Number(printForm.footer_gap_mm ?? 0),
+    },
+    title: 'Preview — OPD bill',
+    onError: setError,
+  });
 
   const saveRegistrationFee = async () => {
     setBusy(true);

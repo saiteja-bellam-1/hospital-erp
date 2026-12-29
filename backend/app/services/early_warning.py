@@ -43,7 +43,9 @@ def compute_news2(v: Dict) -> Dict:
     add("spo2", v.get("spo2"), _SPO2)
     add("bp_systolic", v.get("bp_systolic"), _SBP)
     add("heart_rate", v.get("heart_rate"), _HR)
-    add("temperature_c", v.get("temperature_c"), _TEMP)
+    # Bands step by 0.1; a °F reading converts to 38.06, which would fall between two.
+    temp = v.get("temperature_c")
+    add("temperature_c", None if temp is None else round(float(temp), 1), _TEMP)
 
     cons = (v.get("consciousness") or "").strip().lower() or None
     if cons is None:
@@ -78,3 +80,29 @@ ESCALATION = {
 
 def escalation_text(risk: str) -> Optional[str]:
     return ESCALATION.get(risk)
+
+
+# Adult reference ranges. Used for abnormal flagging only — not clinical decisions.
+VITAL_RANGES = {
+    "bp_systolic":      (90, 140),
+    "bp_diastolic":     (60, 90),
+    "heart_rate":       (60, 100),
+    "respiratory_rate": (12, 20),
+    "temperature_c":    (36.1, 37.5),
+    "spo2":             (95, 100),
+    "blood_glucose":    (70, 140),
+    "pain_score":       (0, 3),
+    "gcs_score":        (14, 15),
+}
+
+
+def evaluate_vitals(vitals_dict: dict) -> tuple[bool, list]:
+    """Return (is_abnormal, list_of_flagged_field_names). Skips None values."""
+    flags = []
+    for field, (lo, hi) in VITAL_RANGES.items():
+        val = vitals_dict.get(field)
+        if val is None:
+            continue
+        if val < lo or val > hi:
+            flags.append(field)
+    return (len(flags) > 0, flags)

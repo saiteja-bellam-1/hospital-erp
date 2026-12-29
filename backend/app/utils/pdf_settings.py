@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models.permissions import HospitalSettings
-from app.utils.barcode_draw import DEFAULT_LABEL_DPI, normalize_label_dpi
+from app.utils.barcode_draw import DEFAULT_LABEL_DPI, normalize_label_code_type, normalize_label_dpi
 from app.utils.blank_rx_formats import (
     BLANK_RX_SECTIONS,
     MAX_BLANK_RX_FORMATS,
@@ -46,6 +46,13 @@ PRINT_PATIENT_FILE_LABEL_SETTINGS_KEY = "patient_file_label_settings"
 PRINT_SHOW_PATIENT_BARCODE_KEY = "show_patient_barcode_on_pdfs"
 PRINT_PDF_LAYOUT_KEY = "pdf_layout"
 PRINT_BLANK_RX_FORMATS_KEY = "blank_rx_formats"
+PRINT_BILL_PAPER_KEY = "bill_paper"
+
+# Documents that can print on a receipt roll (see thermal_receipt.py).
+THERMAL_REPORT_KEYS = (
+    "opd_bill", "lab_bill", "inpatient_bill", "deposit_receipt", "refund_receipt", "credit_note",
+    "pharmacy_sale_invoice", "pharmacy_dispense", "canteen_sale_receipt",
+)
 
 # Report types that may draw the patient MRN Code128 barcode in the demographics box.
 PATIENT_BARCODE_REPORT_KEYS = frozenset({"prescription", "lab_report", "opd_bill", "lab_bill"})
@@ -104,8 +111,9 @@ DEFAULT_PATIENT_FILE_LABEL_SETTINGS: dict[str, Any] = {
 }
 
 LABEL_SHEET_MODES = frozenset({"thermal", "avery"})
-MIN_LABEL_DIM_MM = 20.0
-MAX_LABEL_DIM_MM = 120.0
+MIN_LABEL_WIDTH_MM = 15.0
+MIN_LABEL_HEIGHT_MM = 10.0
+MAX_LABEL_DIM_MM = 150.0
 MAX_LABELS_PER_AXIS = 10
 MIN_LETTERHEAD_GAP_MM = 0.0
 MAX_LETTERHEAD_GAP_MM = 80.0
@@ -167,6 +175,7 @@ REPORT_CATALOG: list[dict[str, str]] = [
     {"key": "admission_detail", "label": "Detailed Admission Summary", "module": "inpatient"},
     {"key": "deposit_receipt", "label": "Deposit Receipt", "module": "inpatient"},
     {"key": "gate_pass", "label": "Gate Pass", "module": "inpatient"},
+    {"key": "certificate", "label": "Certificates & Forms (Reception)", "module": "outpatient"},
     {"key": "consent", "label": "Consent Form", "module": "inpatient"},
     {"key": "death_certificate", "label": "Death Certificate", "module": "inpatient"},
     {"key": "dama", "label": "DAMA Form", "module": "inpatient"},
@@ -699,8 +708,8 @@ def apply_thermal_roll_layout(settings: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_label_settings(raw: dict[str, Any] | None, defaults: dict[str, Any]) -> dict[str, Any]:
     merged = {**defaults, **(raw or {})}
-    merged["width_mm"] = max(MIN_LABEL_DIM_MM, min(MAX_LABEL_DIM_MM, float(merged.get("width_mm", defaults["width_mm"]))))
-    merged["height_mm"] = max(MIN_LABEL_DIM_MM, min(MAX_LABEL_DIM_MM, float(merged.get("height_mm", defaults["height_mm"]))))
+    merged["width_mm"] = max(MIN_LABEL_WIDTH_MM, min(MAX_LABEL_DIM_MM, float(merged.get("width_mm", defaults["width_mm"]))))
+    merged["height_mm"] = max(MIN_LABEL_HEIGHT_MM, min(MAX_LABEL_DIM_MM, float(merged.get("height_mm", defaults["height_mm"]))))
     merged["labels_per_row"] = max(1, min(MAX_LABELS_PER_AXIS, int(merged.get("labels_per_row", 1))))
     merged["labels_per_column"] = max(1, min(MAX_LABELS_PER_AXIS, int(merged.get("labels_per_column", 1))))
     merged["margin_top_mm"] = max(0.0, min(40.0, float(merged.get("margin_top_mm", 2))))
@@ -711,6 +720,10 @@ def normalize_label_settings(raw: dict[str, Any] | None, defaults: dict[str, Any
     merged["sheet_width_mm"] = max(50.0, min(500.0, float(merged.get("sheet_width_mm", 210))))
     merged["sheet_height_mm"] = max(50.0, min(500.0, float(merged.get("sheet_height_mm", 297))))
     merged["dpi"] = normalize_label_dpi(merged.get("dpi", defaults.get("dpi", DEFAULT_LABEL_DPI)))
+    merged["roll_width_mm"] = max(0.0, min(300.0, float(merged.get("roll_width_mm") or 0)))
+    merged["offset_x_mm"] = max(-10.0, min(10.0, float(merged.get("offset_x_mm") or 0)))
+    merged["offset_y_mm"] = max(-10.0, min(10.0, float(merged.get("offset_y_mm") or 0)))
+    merged["code_type"] = normalize_label_code_type(merged.get("code_type"))
     merged["show_lab_name"] = bool(merged.get("show_lab_name", defaults.get("show_lab_name", True)))
     override = merged.get("lab_name_override")
     merged["lab_name_override"] = str(override).strip() if override else None
@@ -836,6 +849,40 @@ def set_blank_rx_formats(
     return cleaned
 
 
+def normalize_bill_paper(raw: Any) -> dict[str, Any]:
+    """{"default": paper, "overrides": {report: paper}, "receipt": {...}}"""
+    from app.utils.print_paper import normalize_paper
+    from app.utils.thermal_receipt import normalize_receipt_options
+
+    data = raw if isinstance(raw, dict) else {}
+    overrides = data.get("overrides") if isinstance(data.get("overrides"), dict) else {}
+    return {
+        "default": normalize_paper(data.get("default")),
+        "overrides": {
+            key: paper for key in THERMAL_REPORT_KEYS
+            if (paper := normalize_paper(overrides.get(key), None))
+        },
+        "receipt": normalize_receipt_options(data.get("receipt")),
+    }
+
+
+def get_bill_paper(db: Session, hospital_id: int | None) -> dict[str, Any]:
+    row = _get_setting_row(db, PRINT_BILL_PAPER_KEY)
+    try:
+        return normalize_bill_paper(json.loads(row.setting_value) if row and row.setting_value else {})
+    except (TypeError, json.JSONDecodeError):
+        return normalize_bill_paper({})
+
+
+def bill_paper_kwargs(settings: dict[str, Any], report_type: str) -> dict[str, Any]:
+    if report_type not in THERMAL_REPORT_KEYS:
+        return {}
+    return {
+        "paper": settings["overrides"].get(report_type, settings["default"]),
+        "receipt_options": settings["receipt"],
+    }
+
+
 def get_print_settings_payload(db: Session, hospital_id: int | None) -> dict[str, Any]:
     footer_catalog = [r for r in REPORT_CATALOG if r["key"] in FOOTER_REPORT_KEYS]
     return {
@@ -867,8 +914,10 @@ def get_print_settings_payload(db: Session, hospital_id: int | None) -> dict[str
         "show_patient_barcode_on_pdfs": get_show_patient_barcode_on_pdfs(db, hospital_id),
         "pdf_layout": get_pdf_layout(db, hospital_id).to_dict(),
         "pdf_layout_catalog": PDF_LAYOUT_CATALOG,
+        "bill_paper": get_bill_paper(db, hospital_id),
+        "bill_paper_reports": [r for r in REPORT_CATALOG if r["key"] in THERMAL_REPORT_KEYS],
         "label_sheet_modes": sorted(LABEL_SHEET_MODES),
-        "label_dim_min_mm": MIN_LABEL_DIM_MM,
+        "label_dim_min_mm": MIN_LABEL_HEIGHT_MM,
         "label_dim_max_mm": MAX_LABEL_DIM_MM,
         "label_max_per_axis": MAX_LABELS_PER_AXIS,
     }
@@ -1065,6 +1114,7 @@ def pdf_gen_kwargs(
     if report_type in PATIENT_BARCODE_REPORT_KEYS:
         kw["show_patient_barcode"] = get_show_patient_barcode_on_pdfs(db, hospital_id)
     kw["pdf_layout"] = get_pdf_layout(db, hospital_id)
+    kw.update(bill_paper_kwargs(get_bill_paper(db, hospital_id), report_type))
     return kw
 
 
@@ -1106,6 +1156,7 @@ def update_print_settings(
     show_patient_barcode_on_pdfs: bool | None = None,
     pdf_layout: dict[str, Any] | None = None,
     blank_rx_formats: list[dict[str, Any]] | None = None,
+    bill_paper: dict[str, Any] | None = None,
     created_by: int | None = None,
 ) -> dict[str, Any]:
     if include_header_on_pdfs is not None:
@@ -1170,6 +1221,15 @@ def update_print_settings(
         set_pdf_layout(db, pdf_layout, created_by=created_by)
     if blank_rx_formats is not None:
         set_blank_rx_formats(db, blank_rx_formats, created_by=created_by)
+    if bill_paper is not None:
+        _upsert_setting(
+            db,
+            key=PRINT_BILL_PAPER_KEY,
+            value=json.dumps(normalize_bill_paper(bill_paper)),
+            setting_type="json",
+            description="Bill paper: standard sheet or 80/58 mm receipt roll",
+            created_by=created_by,
+        )
     return get_print_settings_payload(db, hospital_id)
 
 

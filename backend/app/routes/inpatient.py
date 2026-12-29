@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Any
 from datetime import datetime, date, timedelta
 
+from app.utils.temperature import MAX_BODY_C, MIN_BODY_C, stored_c_to_f
 from app.utils.time import format_bill_date, format_system_dt, system_now, to_system_local
 
 
@@ -237,6 +238,7 @@ from app.utils.auth import Modules
 from app.utils.pdf_service import pdf_service
 from app.services.audit_service import log_action
 from app.services.early_warning import compute_news2, escalation_text
+from app.services.early_warning import evaluate_vitals as _evaluate_vitals
 from app.services.admission_clinical_summary_service import build_admission_clinical_summary
 
 router = APIRouter()
@@ -4061,8 +4063,7 @@ def _format_vitals_block(vitals: Optional[VitalSigns]) -> str:
         return ""
     lines = ["General Examination:"]
     if vitals.temperature_c is not None:
-        fahrenheit = vitals.temperature_c * 9 / 5 + 32
-        lines.append(f"Temp: {fahrenheit:.1f}°F")
+        lines.append(f"Temp: {stored_c_to_f(vitals.temperature_c):.1f}°F")
     if vitals.heart_rate is not None:
         lines.append(f"PR: {vitals.heart_rate}/min")
     if vitals.bp_systolic is not None and vitals.bp_diastolic is not None:
@@ -8415,32 +8416,6 @@ def delete_nursing_note(
 # Vital Signs
 # ============================================================
 
-# Adult reference ranges. Used for abnormal flagging only — not clinical decisions.
-VITAL_RANGES = {
-    "bp_systolic":      (90, 140),
-    "bp_diastolic":     (60, 90),
-    "heart_rate":       (60, 100),
-    "respiratory_rate": (12, 20),
-    "temperature_c":    (36.1, 37.5),
-    "spo2":             (95, 100),
-    "blood_glucose":    (70, 140),
-    "pain_score":       (0, 3),
-    "gcs_score":        (14, 15),
-}
-
-
-def _evaluate_vitals(vitals_dict: dict) -> tuple[bool, list]:
-    """Return (is_abnormal, list_of_flagged_field_names). Skips None values."""
-    flags = []
-    for field, (lo, hi) in VITAL_RANGES.items():
-        val = vitals_dict.get(field)
-        if val is None:
-            continue
-        if val < lo or val > hi:
-            flags.append(field)
-    return (len(flags) > 0, flags)
-
-
 class VitalSignsCreate(BaseModel):
     recorded_at: Optional[datetime] = None
     shift: Optional[str] = Field(default=None, pattern="^(morning|afternoon|night)$")
@@ -8448,7 +8423,7 @@ class VitalSignsCreate(BaseModel):
     bp_diastolic: Optional[int] = Field(default=None, ge=20, le=200)
     heart_rate: Optional[int] = Field(default=None, ge=20, le=300)
     respiratory_rate: Optional[int] = Field(default=None, ge=4, le=80)
-    temperature_c: Optional[float] = None
+    temperature_c: Optional[float] = Field(default=None, ge=MIN_BODY_C, le=MAX_BODY_C)
     spo2: Optional[int] = Field(default=None, ge=40, le=100)
     blood_glucose: Optional[float] = Field(default=None, ge=10, le=1000)
     pain_score: Optional[int] = Field(default=None, ge=0, le=10)
@@ -8466,7 +8441,7 @@ class VitalSignsUpdate(BaseModel):
     bp_diastolic: Optional[int] = None
     heart_rate: Optional[int] = None
     respiratory_rate: Optional[int] = None
-    temperature_c: Optional[float] = None
+    temperature_c: Optional[float] = Field(default=None, ge=MIN_BODY_C, le=MAX_BODY_C)
     spo2: Optional[int] = None
     blood_glucose: Optional[float] = None
     pain_score: Optional[int] = None

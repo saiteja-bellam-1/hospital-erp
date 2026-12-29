@@ -313,41 +313,16 @@ def test_build_patient_file_label_pdf_omits_order_when_blank():
     assert pdf[:4] == b"%PDF"
 
 
-def test_merge_label_layout_forces_single_thermal_1up():
+def test_merge_label_layout_keeps_the_loaded_roll():
+    """One sticker on a 3-across roll still needs a page as wide as the roll."""
     from app.utils.label_pdf_service import merge_label_layout, _page_size
-    layout = merge_label_layout(
-        {
-            "width_mm": 38,
-            "height_mm": 25,
-            "labels_per_row": 3,
-            "labels_per_column": 1,
-            "gutter_mm": 2,
-            "sheet_mode": "thermal",
-        },
-        {"width_mm": 50, "height_mm": 30},
-        single_label=True,
-    )
-    assert layout.labels_per_row == 1
-    assert layout.labels_per_column == 1
-    assert layout.width_mm == 50
-    assert layout.height_mm == 30
-    page_w, page_h = _page_size(layout)
-    assert abs(page_w / mm - 50) < 0.01
-    assert abs(page_h / mm - 30) < 0.01
-
-
-def test_merge_label_layout_honors_explicit_across_override():
-    from app.utils.label_pdf_service import merge_label_layout, _page_size
-    layout = merge_label_layout(
-        {"width_mm": 38, "height_mm": 25, "labels_per_row": 1, "sheet_mode": "thermal"},
-        {"width_mm": 38, "height_mm": 25, "labels_per_row": 3, "gutter_mm": 2},
-        single_label=True,
-    )
+    base = {"width_mm": 38, "height_mm": 25, "labels_per_row": 3, "gutter_mm": 2, "sheet_mode": "thermal"}
+    layout = merge_label_layout(base, {"width_mm": 33, "height_mm": 15})
     assert layout.labels_per_row == 3
-    assert layout.labels_per_column == 1
     page_w, page_h = _page_size(layout)
-    assert abs(page_w / mm - (3 * 38 + 2 * 2)) < 0.01
-    assert abs(page_h / mm - 25) < 0.01
+    assert abs(page_w / mm - (3 * 33 + 2 * 2)) < 0.01
+    assert abs(page_h / mm - 15) < 0.01
+    assert merge_label_layout(base, {"labels_per_row": 1}).labels_per_row == 1
 
 
 def test_patient_file_label_endpoint(client, auth_headers, seed_data):
@@ -476,9 +451,8 @@ def test_pharmacy_html_font_and_barcode_follow_sticker():
     assert "font-size: 7pt" not in small
 
     def name_pt(html):
-        marker = ".name { font-size: "
-        start = html.index(marker) + len(marker)
-        return float(html[start:html.index("pt", start)])
+        tag = html[:html.index(">Paracetamol 500mg<")].rsplit("<text", 1)[1]
+        return float(tag.split('font-size="', 1)[1].split('"', 1)[0])
 
     assert name_pt(large) > name_pt(small) * 1.4
 
@@ -507,4 +481,4 @@ def test_build_labels_still_pdf_after_band_fix():
         layout,
         "pharmacy_batch",
     )
-    assert "zone-header" in html and "zone-footer" in html
+    assert ">Paracetamol 500mg<" in html and "BATCH-A" in html

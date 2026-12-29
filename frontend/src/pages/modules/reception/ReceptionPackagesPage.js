@@ -8,9 +8,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../../../components/ui/dialog';
 import { useToast } from '../../../hooks/use-toast';
 import {
-  Package, Search, TestTube, RefreshCw, ShoppingCart, Loader2, Printer, Receipt
+  Package, Search, TestTube, RefreshCw, ShoppingCart, Loader2
 } from 'lucide-react';
 import axios from 'axios';
+import { printPdfFromUrl } from '../../../utils/printPdf';
 import { useAuth } from '../../../contexts/AuthContext';
 import { canSeeLabTestRates, normalizeUserRoles } from '../../../hooks/useNavigationSections';
 import PatientSearchPicker from '../../../components/PatientSearchPicker';
@@ -44,9 +45,6 @@ const ReceptionPackagesPage = () => {
   const [bookingLoading, setBookingLoading] = useState(false);
   const [referralList, setReferralList] = useState([]);
   const [pkgDuplicateWarning, setPkgDuplicateWarning] = useState(null);
-  const [pkgBillPdfUrl, setPkgBillPdfUrl] = useState(null);
-  const [pkgBillOrderIds, setPkgBillOrderIds] = useState([]);
-  const [showPkgBillPreview, setShowPkgBillPreview] = useState(false);
 
   useEffect(() => {
     const fetchRefs = async () => {
@@ -144,12 +142,13 @@ const ReceptionPackagesPage = () => {
 
       const orderIdsHeader = res.headers?.['x-order-ids'] || '';
       const ids = orderIdsHeader ? orderIdsHeader.split(',').map(Number) : [];
-      setPkgBillOrderIds(ids);
-
-      const url = window.URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      if (pkgBillPdfUrl) window.URL.revokeObjectURL(pkgBillPdfUrl);
-      setPkgBillPdfUrl(url);
-      setShowPkgBillPreview(true);
+      printPdfFromUrl('/api/lab/orders/regenerate-bill', {
+        method: 'post',
+        body: { order_ids: ids },
+        title: 'Package bill',
+        filename: 'lab-bill.pdf',
+        onError: (message) => toast({ variant: 'destructive', title: 'Could not show the bill', description: message }),
+      });
 
       toast({ title: 'Success', description: `Package "${selectedPackage.name}" booked successfully!` });
       setShowBookingDialog(false);
@@ -445,46 +444,6 @@ const ReceptionPackagesPage = () => {
         </DialogContent>
       </Dialog>
 
-      {/* Package Bill Preview Dialog */}
-      <Dialog open={showPkgBillPreview} onOpenChange={() => {
-        if (pkgBillPdfUrl) { window.URL.revokeObjectURL(pkgBillPdfUrl); setPkgBillPdfUrl(null); }
-        setShowPkgBillPreview(false);
-      }}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Receipt className="h-5 w-5" /> Package Bill Preview
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex flex-col space-y-4">
-            <div className="flex-1 min-h-[400px] border rounded-lg overflow-hidden">
-              {pkgBillPdfUrl && (
-                <iframe src={pkgBillPdfUrl} className="w-full h-full min-h-[400px] border-0" title="Package Bill Preview" />
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <Button variant="outline" onClick={() => {
-                if (pkgBillPdfUrl) { window.URL.revokeObjectURL(pkgBillPdfUrl); setPkgBillPdfUrl(null); }
-                setShowPkgBillPreview(false);
-              }} className="flex-1">Close</Button>
-              <Button onClick={() => {
-                if (pkgBillPdfUrl) {
-                  const iframe = document.createElement('iframe');
-                  iframe.style.display = 'none';
-                  document.body.appendChild(iframe);
-                  iframe.src = pkgBillPdfUrl;
-                  iframe.onload = () => {
-                    iframe.contentWindow.print();
-                    setTimeout(() => document.body.removeChild(iframe), 1000);
-                  };
-                }
-              }} className="flex-1 bg-blue-600 hover:bg-blue-700">
-                <Printer className="h-4 w-4 mr-2" /> Print Bill
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 };

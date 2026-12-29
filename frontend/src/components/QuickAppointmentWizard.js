@@ -8,10 +8,10 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
-import { Loader2, Receipt, Printer } from 'lucide-react';
+import { Loader2, Receipt } from 'lucide-react';
 import { useToast } from '../hooks/use-toast';
 import { errorDetail } from '../utils/apiErrors';
-import { printPdfFromUrl } from '../utils/printPdf';
+import DocumentPreview from './print/DocumentPreview';
 import { Badge } from './ui/badge';
 import PatientSearchPicker from './PatientSearchPicker';
 import ReferralSelectWithCreate from './ReferralSelectWithCreate';
@@ -84,7 +84,6 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
   const [patientFeeInfo, setPatientFeeInfo] = useState({ is_new_patient: false, registration_fee: 0 });
   const [booking, setBooking] = useState(false);
   const [showBillPreview, setShowBillPreview] = useState(false);
-  const [billPdfUrl, setBillPdfUrl] = useState(null);
   const [currentBill, setCurrentBill] = useState(null);
   const [bookedAppointment, setBookedAppointment] = useState(null);
   const [billLoading, setBillLoading] = useState(false);
@@ -110,10 +109,6 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
     setShowBillPreview(false);
     setCurrentBill(null);
     setBookedAppointment(null);
-    if (billPdfUrl) {
-      window.URL.revokeObjectURL(billPdfUrl);
-      setBillPdfUrl(null);
-    }
   };
 
   useEffect(() => {
@@ -250,13 +245,8 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
     setBillLoading(true);
     setBookedAppointment(appointmentData);
     try {
-      const [billRes, pdfRes] = await Promise.all([
-        axios.get(`/api/appointments/${appointmentData.id}/bill`),
-        axios.get(`/api/appointments/${appointmentData.id}/bill/download`, { responseType: 'blob' }),
-      ]);
+      const billRes = await axios.get(`/api/appointments/${appointmentData.id}/bill`);
       setCurrentBill(billRes.data);
-      if (billPdfUrl) window.URL.revokeObjectURL(billPdfUrl);
-      setBillPdfUrl(window.URL.createObjectURL(new Blob([pdfRes.data], { type: 'application/pdf' })));
       setShowBillPreview(true);
     } catch (e) {
       toast({ variant: 'destructive', title: 'Error', description: errorDetail(e, 'Failed to load bill preview') });
@@ -267,10 +257,6 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
   };
 
   const closeBillPreview = () => {
-    if (billPdfUrl) {
-      window.URL.revokeObjectURL(billPdfUrl);
-      setBillPdfUrl(null);
-    }
     setShowBillPreview(false);
     const apt = bookedAppointment;
     setCurrentBill(null);
@@ -388,21 +374,22 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
                 </div>
               </div>
             )}
-            <p className="text-xs text-muted-foreground">
-              Letterhead follows Administration → Customisations.
-            </p>
-            <div className="flex-1 min-h-[400px] border rounded-lg overflow-hidden">
-              {billPdfUrl && (
-                <iframe src={billPdfUrl} className="w-full h-full min-h-[400px] border-0" title="Bill Preview" />
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <Button variant="outline" onClick={closeBillPreview} className="flex-1">Close</Button>
+            <DocumentPreview
+              source={bookedAppointment ? { path: `/api/appointments/${bookedAppointment.id}/bill/download` } : null}
+              filename="consultation-invoice.pdf"
+              whatsapp={{
+                kind: 'consultation_invoice',
+                phone: selectedPatient?.primary_phone,
+                patientName: currentBill?.patient_name || `${selectedPatient?.first_name || ''} ${selectedPatient?.last_name || ''}`.trim(),
+                patientId: selectedPatient?.patient_id,
+              }}
+              previewClassName="h-[44vh]"
+              onClose={closeBillPreview}
+              autoFocusPrint
+            >
               <WhatsAppPdfButton
-                size="default"
-                className="flex-1 h-10"
                 kind="consultation_confirmation"
-                label="Confirm"
+                label="Send confirmation"
                 phone={selectedPatient?.primary_phone}
                 patientName={currentBill?.patient_name || `${selectedPatient?.first_name || ''} ${selectedPatient?.last_name || ''}`.trim()}
                 patientId={selectedPatient?.patient_id}
@@ -412,25 +399,7 @@ export default function QuickAppointmentWizard({ open, onOpenChange, onBooked })
                   doctor_name: currentBill?.doctor_name,
                 }}
               />
-              <WhatsAppPdfButton
-                size="default"
-                className="flex-1 h-10"
-                kind="consultation_invoice"
-                label="Invoice"
-                phone={selectedPatient?.primary_phone}
-                patientName={currentBill?.patient_name || `${selectedPatient?.first_name || ''} ${selectedPatient?.last_name || ''}`.trim()}
-                patientId={selectedPatient?.patient_id}
-                blobUrl={billPdfUrl}
-                filename="consultation-invoice.pdf"
-              />
-              <Button
-                onClick={() => printPdfFromUrl(billPdfUrl)}
-                className="flex-1 bg-blue-600 hover:bg-blue-700"
-                disabled={!billPdfUrl}
-              >
-                <Printer className="h-4 w-4 mr-2" /> Print Bill
-              </Button>
-            </div>
+            </DocumentPreview>
           </div>
         </DialogContent>
       </Dialog>

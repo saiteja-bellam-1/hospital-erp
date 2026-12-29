@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import WhatsAppPdfButton from '../../components/WhatsAppPdfButton';
+import DocumentPreview from '../../components/print/DocumentPreview';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
@@ -18,6 +18,10 @@ import {
 import { format } from 'date-fns';
 import { useAuth } from '../../contexts/AuthContext';
 import { canSeeLabTestRates, normalizeUserRoles } from '../../hooks/useNavigationSections';
+import { localDateString } from '../../utils/localDate';
+import TemperatureInput from '../../components/vitals/TemperatureInput';
+import VitalNumberInput from '../../components/vitals/VitalNumberInput';
+import { VITAL_LIMITS, vitalSignsError } from '../../utils/vitalLimits';
 import { defaultRateCardId, testPrice } from '../../utils/labPricing';
 import { MEDICINE_QTY_HINT, frequencyScheduleLabel, medicineQuantityOrCalculated, patchMedicineLine } from '../../utils/prescriptionSchedule';
 import MedicineLookupInput from '../../components/inpatient/MedicineLookupInput';
@@ -70,7 +74,8 @@ const ConsultationPage = () => {
   const [consultationHistory, setConsultationHistory] = useState([]);
   const [expandedHistoryItems, setExpandedHistoryItems] = useState({});
   const [savedPrescription, setSavedPrescription] = useState(null);
-  const [rxPdfUrl, setRxPdfUrl] = useState(null);
+  // rev changes on every save so the preview reloads under the same prescription id
+  const [rxPreview, setRxPreview] = useState(null);
   // Lab Order
   const [availableLabTests, setAvailableLabTests] = useState([]);
   const [labCategories, setLabCategories] = useState([]);
@@ -268,8 +273,13 @@ const ConsultationPage = () => {
       }
       if (data.length > 0) {
         // Pre-fill with the most recent vitals
-        const latest = data[0].vital_signs;
+        let latest = data[0].vital_signs;
         if (latest) {
+          // Leaving this tab saves the form, so an earlier visit's readings
+          // would be recorded as today's. Only height and weight carry over.
+          if (localDateString(new Date(data[0].recorded_at)) !== localDateString()) {
+            latest = { height: latest.height, weight: latest.weight, bmi: latest.bmi };
+          }
           const bp = latest.blood_pressure?.split('/') || ['', ''];
           setVitalsForm(prev => ({
             ...prev,
@@ -324,18 +334,7 @@ const ConsultationPage = () => {
     }
   };
 
-  const fetchRxPdf = async (prescriptionId) => {
-    try {
-      const res = await fetch(`/api/prescriptions-simple/${prescriptionId}/download`, { headers });
-      if (res.ok) {
-        const blob = await res.blob();
-        if (rxPdfUrl) window.URL.revokeObjectURL(rxPdfUrl);
-        setRxPdfUrl(window.URL.createObjectURL(blob));
-      }
-    } catch (err) {
-      console.error('Failed to fetch prescription PDF:', err);
-    }
-  };
+  const fetchRxPdf = (prescriptionId) => setRxPreview({ id: prescriptionId, rev: Date.now() });
 
   // ============ Consultation ============
 
@@ -400,12 +399,16 @@ const ConsultationPage = () => {
 
   // ============ Vitals ============
 
+  // False when the form needs correcting first.
   const handleSaveVitals = async () => {
+    const vitalsData = buildVitalSignsPayload(vitalsForm, vitalFields, { recordedBy: 'doctor' });
+    const problem = vitalSignsError(vitalsData);
+    if (problem) {
+      showFeedback(problem, 'error');
+      return false;
+    }
     setSaving(true);
     try {
-      const vitalsData = buildVitalSignsPayload(vitalsForm, vitalFields, {
-        recordedBy: 'doctor',
-      });
       const res = await fetch('/api/patients/vitals', {
         method: 'POST', headers,
         body: JSON.stringify({
@@ -426,6 +429,7 @@ const ConsultationPage = () => {
     } finally {
       setSaving(false);
     }
+    return true;
   };
 
   // ============ Prescription ============
@@ -631,9 +635,7 @@ const ConsultationPage = () => {
       const hasVitals = vitalsForm.blood_pressure_systolic || vitalsForm.heart_rate ||
         vitalsForm.temperature || vitalsForm.weight || vitalsForm.height ||
         vitalsForm.oxygen_saturation || vitalsForm.respiratory_rate;
-      if (hasVitals) {
-        await handleSaveVitals();
-      }
+      if (hasVitals && !(await handleSaveVitals())) return;
     } else if (activeTab === 'consultation') {
       const hasConsultation = consultationForm.chief_complaint || consultationForm.present_history ||
         consultationForm.examination_findings || consultationForm.notes;
@@ -714,12 +716,12 @@ const ConsultationPage = () => {
                   <>
                     <div>
                       <Label>BP Systolic (mmHg)</Label>
-                      <Input type="number" value={vitalsForm.blood_pressure_systolic}
+                      <VitalNumberInput {...VITAL_LIMITS.bp_systolic} value={vitalsForm.blood_pressure_systolic}
                         onChange={(e) => setVitalsForm(prev => ({ ...prev, blood_pressure_systolic: e.target.value }))} placeholder="120" />
                     </div>
                     <div>
                       <Label>BP Diastolic (mmHg)</Label>
-                      <Input type="number" value={vitalsForm.blood_pressure_diastolic}
+                      <VitalNumberInput {...VITAL_LIMITS.bp_diastolic} value={vitalsForm.blood_pressure_diastolic}
                         onChange={(e) => setVitalsForm(prev => ({ ...prev, blood_pressure_diastolic: e.target.value }))} placeholder="80" />
                     </div>
                   </>
@@ -727,49 +729,48 @@ const ConsultationPage = () => {
                 {isEnabled('heart_rate') && (
                   <div>
                     <Label>Heart Rate (bpm)</Label>
-                    <Input type="number" value={vitalsForm.heart_rate}
+                    <VitalNumberInput {...VITAL_LIMITS.heart_rate} value={vitalsForm.heart_rate}
                       onChange={(e) => setVitalsForm(prev => ({ ...prev, heart_rate: e.target.value }))} placeholder="72" />
                   </div>
                 )}
                 {isEnabled('temperature') && (
-                  <div>
-                    <Label>Temperature (F)</Label>
-                    <Input type="number" step="0.1" value={vitalsForm.temperature}
-                      onChange={(e) => setVitalsForm(prev => ({ ...prev, temperature: e.target.value }))} placeholder="98.6" />
-                  </div>
+                  <TemperatureInput
+                    value={vitalsForm.temperature}
+                    onChange={(value) => setVitalsForm(prev => ({ ...prev, temperature: value }))}
+                  />
                 )}
                 {showWeightInput(vitalFields) && (
                   <div>
                     <Label>Weight (kg)</Label>
-                    <Input type="number" step="0.1" value={vitalsForm.weight}
+                    <VitalNumberInput {...VITAL_LIMITS.weight} decimals={2} value={vitalsForm.weight}
                       onChange={(e) => setVitalsForm(prev => ({ ...prev, weight: e.target.value }))} placeholder="70" />
                   </div>
                 )}
                 {showHeightInput(vitalFields) && (
                   <div>
                     <Label>Height (cm)</Label>
-                    <Input type="number" value={vitalsForm.height}
+                    <VitalNumberInput {...VITAL_LIMITS.height} decimals={1} value={vitalsForm.height}
                       onChange={(e) => setVitalsForm(prev => ({ ...prev, height: e.target.value }))} placeholder="170" />
                   </div>
                 )}
                 {isEnabled('spo2') && (
                   <div>
                     <Label>SpO2 (%)</Label>
-                    <Input type="number" value={vitalsForm.oxygen_saturation}
+                    <VitalNumberInput {...VITAL_LIMITS.spo2} value={vitalsForm.oxygen_saturation}
                       onChange={(e) => setVitalsForm(prev => ({ ...prev, oxygen_saturation: e.target.value }))} placeholder="98" />
                   </div>
                 )}
                 {isEnabled('respiratory_rate') && (
                   <div>
                     <Label>Resp. Rate (/min)</Label>
-                    <Input type="number" value={vitalsForm.respiratory_rate}
+                    <VitalNumberInput {...VITAL_LIMITS.respiratory_rate} value={vitalsForm.respiratory_rate}
                       onChange={(e) => setVitalsForm(prev => ({ ...prev, respiratory_rate: e.target.value }))} placeholder="16" />
                   </div>
                 )}
                 {isEnabled('pain_scale') && (
                   <div>
                     <Label>Pain Scale (0-10)</Label>
-                    <Input type="number" min="0" max="10" value={vitalsForm.pain_scale || ''}
+                    <VitalNumberInput {...VITAL_LIMITS.pain} value={vitalsForm.pain_scale || ''}
                       onChange={(e) => setVitalsForm(prev => ({ ...prev, pain_scale: e.target.value }))} placeholder="0" />
                   </div>
                 )}
@@ -974,43 +975,21 @@ const ConsultationPage = () => {
               {/* Saved Prescription Preview */}
               {savedPrescription && (
                 <div className="mt-6 pt-4 border-t space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-semibold text-sm flex items-center gap-2">
-                      <FileText className="h-4 w-4" /> Prescription Preview
-                    </h3>
-                    <div className="flex items-center gap-3">
-                      {rxPdfUrl && (
-                        <>
-                          <Button size="sm" variant="outline" onClick={() => window.open(rxPdfUrl, '_blank')}>
-                            <Eye className="h-3 w-3 mr-1" /> View
-                          </Button>
-                          <WhatsAppPdfButton
-                            kind="prescription"
-                            phone={savedPrescription?.patient_phone}
-                            patientName={savedPrescription?.patient_name}
-                            blobUrl={rxPdfUrl}
-                            filename={`prescription_${savedPrescription?.prescription_id}.pdf`}
-                          />
-                          <Button size="sm" variant="outline" onClick={() => {
-                            const a = document.createElement('a');
-                            a.href = rxPdfUrl;
-                            a.download = `prescription_${savedPrescription.prescription_id}.pdf`;
-                            a.click();
-                          }}>
-                            <Printer className="h-3 w-3 mr-1" /> Download
-                          </Button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {rxPdfUrl ? (
-                    <iframe src={rxPdfUrl} className="w-full h-[500px] border rounded-lg" title="Prescription PDF" />
-                  ) : (
-                    <div className="text-center py-8 text-gray-400">
-                      <p className="text-sm">Loading prescription preview...</p>
-                    </div>
-                  )}
+                  <h3 className="font-semibold text-sm flex items-center gap-2">
+                    <FileText className="h-4 w-4" /> Prescription Preview
+                  </h3>
+                  <DocumentPreview
+                    source={rxPreview ? {
+                      path: `/api/prescriptions-simple/${rxPreview.id}/download`,
+                      params: { rev: rxPreview.rev },
+                    } : null}
+                    filename={`prescription_${savedPrescription.prescription_id}.pdf`}
+                    whatsapp={{
+                      kind: 'prescription',
+                      phone: savedPrescription.patient_phone,
+                      patientName: savedPrescription.patient_name,
+                    }}
+                  />
                 </div>
               )}
 

@@ -33,24 +33,9 @@ from app.services.barcode_service import (
     normalize_scanned_barcode,
     resolve_medicine_barcode,
 )
-from app.utils.label_pdf_service import (
-    LabelLayoutConfig,
-    build_label_html,
-    build_label_pdf,
-    layout_overrides_from_params,
-    merge_label_layout,
-)
+from app.utils.label_pdf_service import LabelPrintRequest, label_print_request, label_response
 from fastapi.responses import HTMLResponse
 
-_LABEL_PDF_HEADERS = {
-    "Cache-Control": "no-store, no-cache, must-revalidate",
-    "Pragma": "no-cache",
-    "X-Label-Layout-Version": "barcode-fit-v5",
-}
-_LABEL_HTML_HEADERS = {
-    **_LABEL_PDF_HEADERS,
-    "Content-Type": "text/html; charset=utf-8",
-}
 from app.models.user import User
 from datetime import date, datetime, timedelta
 
@@ -1025,7 +1010,7 @@ def list_medicines(
         q = q.filter(col == True)  # noqa: E712
     total = q.count()
     response.headers["X-Total-Count"] = str(total)
-    return q.order_by(Medicine.name).offset(offset).limit(limit).all()
+    return q.order_by(Medicine.name, Medicine.id).offset(offset).limit(limit).all()
 
 
 @router.get("/medicines/lookup", response_model=List[MedicineLookupOut])
@@ -1784,78 +1769,52 @@ def _inventory_label_rows(
     return labels
 
 
-def _inventory_label_pdf(
+def _inventory_labels(
     db: Session,
-    hospital_id: int,
-    inventory_ids: List[int],
     user: User,
+    inventory_ids: List[int],
+    label_request: LabelPrintRequest,
     *,
+    as_html: bool,
     reprint: bool = False,
-    layout_overrides: Optional[dict] = None,
-) -> bytes:
-    labels = _inventory_label_rows(db, hospital_id, inventory_ids)
+    quantities: Optional[List[int]] = None,
+    filename: str = "pharmacy_labels.pdf",
+):
+    hospital_id = user.hospital_id
+    if quantities is not None and len(quantities) != len(inventory_ids):
+        raise HTTPException(status_code=400, detail="Give one quantity per batch")
+    labels, counts = [], []
+    for index, inventory_id in enumerate(inventory_ids):
+        # One batch at a time, so quantities stay with their batch when an id
+        # is unknown and gets skipped.
+        rows = _inventory_label_rows(db, hospital_id, [inventory_id])
+        labels.extend(rows)
+        counts.extend([quantities[index] if quantities is not None else 1] * len(rows))
     if not labels:
         raise HTTPException(status_code=400, detail="No inventory batches found for label print")
-    layout = merge_label_layout(
-        get_pharmacy_label_settings(db, hospital_id),
-        layout_overrides,
-        single_label=len(labels) <= 1,
-    )
     pharmacy_info = _pharmacy_hospital_info_for_pdf(db, hospital_id)
-    pdf_bytes = build_label_pdf(
+    response = label_response(
         labels,
-        layout,
+        get_pharmacy_label_settings(db, hospital_id),
+        label_request,
         "pharmacy_batch",
+        as_html=as_html,
+        filename=filename,
+        quantities=counts,
         pharmacy_display_name=pharmacy_info.get("name") or "",
     )
-    _audit(
-        db, user, "pharmacy_label_printed", "pharmacy_inventory", inventory_ids[0],
-        f"Pharmacy labels ({len(labels)} batch/es)",
-        details={"inventory_ids": inventory_ids, "reprint": reprint, "count": len(labels)},
-    )
-    return pdf_bytes
-
-
-def _inventory_label_html(
-    db: Session,
-    hospital_id: int,
-    inventory_ids: List[int],
-    user: User,
-    *,
-    reprint: bool = False,
-    layout_overrides: Optional[dict] = None,
-) -> str:
-    labels = _inventory_label_rows(db, hospital_id, inventory_ids)
-    if not labels:
-        raise HTTPException(status_code=400, detail="No inventory batches found for label print")
-    layout = merge_label_layout(
-        get_pharmacy_label_settings(db, hospital_id),
-        layout_overrides,
-        single_label=len(labels) <= 1,
-    )
-    if str(layout.sheet_mode).lower() == "avery":
-        raise HTTPException(
-            status_code=400,
-            detail="HTML thermal print is for roll labels; use Download PDF for Avery sheets",
+    if not label_request.preview:
+        count = int(response.headers["X-Label-Count"])
+        _audit(
+            db, user, "pharmacy_label_printed", "pharmacy_inventory", inventory_ids[0],
+            f"Pharmacy labels ({count} sticker/s, {len(labels)} batch/es)",
+            details={
+                "inventory_ids": inventory_ids, "reprint": reprint, "count": count,
+                "format": "html" if as_html else "pdf",
+            },
         )
-    pharmacy_info = _pharmacy_hospital_info_for_pdf(db, hospital_id)
-    html_body = build_label_html(
-        labels,
-        layout,
-        "pharmacy_batch",
-        pharmacy_display_name=pharmacy_info.get("name") or "",
-    )
-    _audit(
-        db, user, "pharmacy_label_printed", "pharmacy_inventory", inventory_ids[0],
-        f"Pharmacy labels HTML ({len(labels)} batch/es)",
-        details={
-            "inventory_ids": inventory_ids,
-            "reprint": reprint,
-            "count": len(labels),
-            "format": "html",
-        },
-    )
-    return html_body
+    db.commit()
+    return response
 
 
 def _search_pattern(term: Optional[str]) -> Optional[str]:
@@ -1866,65 +1825,67 @@ def _search_pattern(term: Optional[str]) -> Optional[str]:
     return f"%{text}%"
 
 
-def _dedupe_joined_names(raw: Optional[str]) -> Optional[str]:
-    if not raw:
-        return None
-    seen = []
-    for part in str(raw).split(","):
-        name = part.strip()
-        if name and name not in seen:
-            seen.append(name)
-    return ", ".join(seen) if seen else None
+def _paged(q, response: Response, limit: int, offset: Optional[int]):
+    """One page of a list query, with the full count in X-Total-Count.
+
+    No offset means the caller wants every row (dashboard, older clients).
+    """
+    if offset is None:
+        return q
+    total = q.order_by(None).count()
+    response.headers["X-Total-Count"] = str(total)
+    # Nothing on this page: don't scan the table a second time to find that out.
+    return q.offset(offset).limit(limit if offset < total else 0)
 
 
-@router.get("/inventory", response_model=List[InventoryRowOut])
-def list_inventory(
-    search: Optional[str] = None,
-    low_only: bool = False,
-    store_id: Optional[int] = None,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
-):
-    """Per-medicine stock summary across batches."""
-    sid = resolve_store_id(db, current_user, store_id)
-    inv_filter = (
-        PharmacyInventory.hospital_id == current_user.hospital_id,
-        PharmacyInventory.store_id == sid,
+def _inventory_summary(
+    db: Session,
+    response: Response,
+    *,
+    hospital_id: int,
+    store_id: int,
+    search: Optional[str],
+    low_only: bool,
+    limit: int,
+    offset: Optional[int],
+) -> List[InventoryRowOut]:
+    """Per-medicine stock in one store.
+
+    Picks the medicines first and adds up batches only for those, so a page
+    costs the same however large the catalog is.
+    """
+    in_store = (
+        PharmacyInventory.hospital_id == hospital_id,
+        PharmacyInventory.store_id == store_id,
         PharmacyInventory.is_active == True,  # noqa: E712
     )
-    agg = db.query(
-        PharmacyInventory.medicine_id,
-        sa_func.sum(PharmacyInventory.quantity_in_stock).label("total"),
-        sa_func.sum(PharmacyInventory.free_quantity).label("free_total"),
-        sa_func.count(PharmacyInventory.id).label("batches"),
-    ).filter(*inv_filter).group_by(PharmacyInventory.medicine_id).subquery()
-
-    supplier_agg = db.query(
-        PharmacyInventory.medicine_id,
-        sa_func.group_concat(PharmacySupplier.name).label("supplier_names"),
-    ).outerjoin(
-        PharmacySupplier, PharmacySupplier.id == PharmacyInventory.supplier_id,
-    ).filter(*inv_filter).group_by(PharmacyInventory.medicine_id).subquery()
-
-    rows = db.query(
-        Medicine, agg.c.total, agg.c.free_total, agg.c.batches,
-        PharmacyRack.code, PharmacyUoM.abbreviation, PharmacyCompany.name,
-        supplier_agg.c.supplier_names,
-    ).outerjoin(
-        agg, agg.c.medicine_id == Medicine.id,
-    ).outerjoin(
-        supplier_agg, supplier_agg.c.medicine_id == Medicine.id,
+    q = db.query(
+        Medicine.id, Medicine.medicine_code, Medicine.name, Medicine.manufacturer,
+        Medicine.min_qty, Medicine.strip_conversion_factor,
+        PharmacyRack.code.label("rack_code"),
+        PharmacyUoM.abbreviation.label("uom"),
+        PharmacyCompany.name.label("company_name"),
     ).outerjoin(PharmacyRack, Medicine.rack_id == PharmacyRack.id) \
      .outerjoin(PharmacyUoM, Medicine.uom_id == PharmacyUoM.id) \
      .outerjoin(PharmacyCompany, Medicine.company_id == PharmacyCompany.id) \
      .filter(
-        Medicine.hospital_id == current_user.hospital_id,
+        Medicine.hospital_id == hospital_id,
         Medicine.is_active == True,  # noqa: E712
         Medicine.is_hidden == False,  # noqa: E712
      )
+    if low_only:
+        on_hand = db.query(
+            sa_func.coalesce(sa_func.sum(PharmacyInventory.quantity_in_stock), 0),
+        ).filter(
+            PharmacyInventory.medicine_id == Medicine.id, *in_store,
+        ).correlate(Medicine).scalar_subquery()
+        q = q.filter(Medicine.min_qty > 0, on_hand <= Medicine.min_qty)
     pattern = _search_pattern(search)
     if pattern:
-        rows = rows.filter(or_(
+        from_supplier = db.query(PharmacyInventory.medicine_id).join(
+            PharmacySupplier, PharmacySupplier.id == PharmacyInventory.supplier_id,
+        ).filter(*in_store, PharmacySupplier.name.ilike(pattern))
+        q = q.filter(or_(
             Medicine.name.ilike(pattern),
             Medicine.medicine_code.ilike(pattern),
             Medicine.barcode.ilike(pattern),
@@ -1932,31 +1893,74 @@ def list_inventory(
             PharmacyCompany.name.ilike(pattern),
             PharmacyRack.code.ilike(pattern),
             PharmacyUoM.abbreviation.ilike(pattern),
-            supplier_agg.c.supplier_names.ilike(pattern),
+            Medicine.id.in_(from_supplier),
         ))
+    meds = _paged(q.order_by(Medicine.name, Medicine.id), response, limit, offset).all()
+
+    # A page is small enough for IN (…); a full list just reads the whole store.
+    batch_filter = in_store
+    if offset is not None:
+        batch_filter += (PharmacyInventory.medicine_id.in_([m.id for m in meds]),)
+    stock = {
+        row.medicine_id: row for row in db.query(
+            PharmacyInventory.medicine_id,
+            sa_func.sum(PharmacyInventory.quantity_in_stock).label("total"),
+            sa_func.sum(PharmacyInventory.free_quantity).label("free"),
+            sa_func.count(PharmacyInventory.id).label("batches"),
+        ).filter(*batch_filter).group_by(PharmacyInventory.medicine_id)
+    }
+    suppliers: dict = {}
+    for medicine_id, name in db.query(
+        PharmacyInventory.medicine_id, PharmacySupplier.name,
+    ).join(
+        PharmacySupplier, PharmacySupplier.id == PharmacyInventory.supplier_id,
+    ).filter(*batch_filter).group_by(
+        PharmacyInventory.medicine_id, PharmacySupplier.name,
+    ).order_by(sa_func.min(PharmacyInventory.id)):
+        if name and name.strip():
+            suppliers.setdefault(medicine_id, []).append(name.strip())
 
     out = []
-    for med, total, free_total, batches, rack_code, uom_abbr, company_name, supplier_names in rows.order_by(Medicine.name).all():
-        total = float(total or 0)
-        low = (med.min_qty or 0) > 0 and total <= (med.min_qty or 0)
-        if low_only and not low:
-            continue
+    for med in meds:
+        held = stock.get(med.id)
+        total = float((held.total if held else 0) or 0)
+        min_qty = med.min_qty or 0
         out.append(InventoryRowOut(
             medicine_id=med.id, medicine_code=med.medicine_code, name=med.name,
-            rack_code=rack_code, uom=uom_abbr,
+            rack_code=med.rack_code, uom=med.uom,
             total_stock=total,
-            free_quantity=float(free_total or 0),
+            free_quantity=float((held.free if held else 0) or 0),
             strip_conversion_factor=max(1, int(med.strip_conversion_factor or 1)),
-            manufacturer=(company_name or med.manufacturer or None),
-            supplier_name=_dedupe_joined_names(supplier_names),
-            min_qty=med.min_qty or 0, is_low_stock=low,
-            batch_count=int(batches or 0),
+            manufacturer=(med.company_name or med.manufacturer or None),
+            supplier_name=", ".join(suppliers.get(med.id, [])) or None,
+            min_qty=min_qty, is_low_stock=min_qty > 0 and total <= min_qty,
+            batch_count=int(held.batches if held else 0),
         ))
     return out
 
 
+@router.get("/inventory", response_model=List[InventoryRowOut])
+def list_inventory(
+    response: Response,
+    search: Optional[str] = None,
+    low_only: bool = False,
+    store_id: Optional[int] = None,
+    limit: int = Query(100, ge=1, le=500, description="Page size; used with offset"),
+    offset: Optional[int] = Query(None, ge=0, description="Omit to get every row"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
+):
+    """Per-medicine stock summary across batches."""
+    return _inventory_summary(
+        db, response, hospital_id=current_user.hospital_id,
+        store_id=resolve_store_id(db, current_user, store_id),
+        search=search, low_only=low_only, limit=limit, offset=offset,
+    )
+
+
 @router.get("/inventory/batches", response_model=List[BatchOut])
 def list_batches(
+    response: Response,
     medicine_id: Optional[int] = None,
     supplier_id: Optional[int] = None,
     store_id: Optional[int] = None,
@@ -1964,6 +1968,7 @@ def list_batches(
     active_only: bool = True,
     include_batch_id: Optional[int] = None,
     limit: int = 500,
+    offset: Optional[int] = Query(None, ge=0, description="Send to page; total is in X-Total-Count"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
 ):
@@ -1994,10 +1999,10 @@ def list_batches(
             PharmacyInventory.batch_barcode.ilike(pattern),
             PharmacySupplier.name.ilike(pattern),
         ))
-    rows = q.order_by(
-        PharmacyInventory.expiry_date.asc(),
-        PharmacyInventory.id.asc(),
-    ).limit(limit).all()
+    q = q.order_by(PharmacyInventory.expiry_date.asc(), PharmacyInventory.id.asc())
+    if offset is None:
+        q = q.limit(limit)
+    rows = _paged(q, response, limit, offset).all()
     if include_batch_id and not any(inv.id == include_batch_id for inv, _, _, _ in rows):
         extra = db.query(PharmacyInventory, Medicine, PharmacySupplier, PharmacyCompany).join(
             Medicine, Medicine.id == PharmacyInventory.medicine_id,
@@ -2039,45 +2044,13 @@ def list_batches(
 def download_inventory_label_pdf(
     inventory_id: int,
     reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
+    label_request: LabelPrintRequest = Depends(label_print_request),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
 ):
-    overrides = layout_overrides_from_params(
-        width_mm=width_mm,
-        height_mm=height_mm,
-        labels_per_row=labels_per_row,
-        labels_per_column=labels_per_column,
-        margin_top_mm=margin_top_mm,
-        margin_left_mm=margin_left_mm,
-        gutter_mm=gutter_mm,
-        sheet_mode=sheet_mode,
-        sheet_width_mm=sheet_width_mm,
-        sheet_height_mm=sheet_height_mm,
-        dpi=dpi,
-    )
-    pdf_bytes = _inventory_label_pdf(
-        db, current_user.hospital_id, [inventory_id], current_user,
-        reprint=reprint, layout_overrides=overrides,
-    )
-    db.commit()
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f"inline; filename=batch_label_{inventory_id}.pdf",
-            **_LABEL_PDF_HEADERS,
-        },
+    return _inventory_labels(
+        db, current_user, [inventory_id], label_request, as_html=False, reprint=reprint,
+        filename=f"batch_label_{inventory_id}.pdf",
     )
 
 
@@ -2085,88 +2058,32 @@ def download_inventory_label_pdf(
 def download_inventory_label_html(
     inventory_id: int,
     reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
+    label_request: LabelPrintRequest = Depends(label_print_request),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
 ):
-    overrides = layout_overrides_from_params(
-        width_mm=width_mm,
-        height_mm=height_mm,
-        labels_per_row=labels_per_row,
-        labels_per_column=labels_per_column,
-        margin_top_mm=margin_top_mm,
-        margin_left_mm=margin_left_mm,
-        gutter_mm=gutter_mm,
-        sheet_mode=sheet_mode or "thermal",
-        sheet_width_mm=sheet_width_mm,
-        sheet_height_mm=sheet_height_mm,
-        dpi=dpi,
+    return _inventory_labels(
+        db, current_user, [inventory_id], label_request, as_html=True, reprint=reprint,
     )
-    html_body = _inventory_label_html(
-        db, current_user.hospital_id, [inventory_id], current_user,
-        reprint=reprint, layout_overrides=overrides,
-    )
-    db.commit()
-    return HTMLResponse(content=html_body, headers=_LABEL_HTML_HEADERS)
 
 
 class InventoryLabelsIn(BaseModel):
     inventory_ids: List[int] = Field(..., min_length=1)
+    # Stickers per batch, in the same order as inventory_ids. Default 1 each.
+    quantities: Optional[List[int]] = None
 
 
 @router.post("/inventory/labels.pdf")
 def download_inventory_labels_batch_pdf(
     body: InventoryLabelsIn,
     reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
+    label_request: LabelPrintRequest = Depends(label_print_request),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
 ):
-    overrides = layout_overrides_from_params(
-        width_mm=width_mm,
-        height_mm=height_mm,
-        labels_per_row=labels_per_row,
-        labels_per_column=labels_per_column,
-        margin_top_mm=margin_top_mm,
-        margin_left_mm=margin_left_mm,
-        gutter_mm=gutter_mm,
-        sheet_mode=sheet_mode,
-        sheet_width_mm=sheet_width_mm,
-        sheet_height_mm=sheet_height_mm,
-        dpi=dpi,
-    )
-    pdf_bytes = _inventory_label_pdf(
-        db, current_user.hospital_id, body.inventory_ids, current_user,
-        reprint=reprint, layout_overrides=overrides,
-    )
-    db.commit()
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": "inline; filename=pharmacy_labels.pdf",
-            **_LABEL_PDF_HEADERS,
-        },
+    return _inventory_labels(
+        db, current_user, body.inventory_ids, label_request, as_html=False, reprint=reprint,
+        quantities=body.quantities,
     )
 
 
@@ -2174,50 +2091,32 @@ def download_inventory_labels_batch_pdf(
 def download_inventory_labels_batch_html(
     body: InventoryLabelsIn,
     reprint: bool = False,
-    width_mm: Optional[float] = None,
-    height_mm: Optional[float] = None,
-    labels_per_row: Optional[int] = None,
-    labels_per_column: Optional[int] = None,
-    margin_top_mm: Optional[float] = None,
-    margin_left_mm: Optional[float] = None,
-    gutter_mm: Optional[float] = None,
-    sheet_mode: Optional[str] = None,
-    sheet_width_mm: Optional[float] = None,
-    sheet_height_mm: Optional[float] = None,
-    dpi: Optional[int] = None,
+    label_request: LabelPrintRequest = Depends(label_print_request),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_inventory")),
 ):
-    overrides = layout_overrides_from_params(
-        width_mm=width_mm,
-        height_mm=height_mm,
-        labels_per_row=labels_per_row,
-        labels_per_column=labels_per_column,
-        margin_top_mm=margin_top_mm,
-        margin_left_mm=margin_left_mm,
-        gutter_mm=gutter_mm,
-        sheet_mode=sheet_mode or "thermal",
-        sheet_width_mm=sheet_width_mm,
-        sheet_height_mm=sheet_height_mm,
-        dpi=dpi,
+    return _inventory_labels(
+        db, current_user, body.inventory_ids, label_request, as_html=True, reprint=reprint,
+        quantities=body.quantities,
     )
-    html_body = _inventory_label_html(
-        db, current_user.hospital_id, body.inventory_ids, current_user,
-        reprint=reprint, layout_overrides=overrides,
-    )
-    db.commit()
-    return HTMLResponse(content=html_body, headers=_LABEL_HTML_HEADERS)
 
 
 @router.get("/inventory/low-stock", response_model=List[InventoryRowOut])
 def list_low_stock(
+    response: Response,
     search: Optional[str] = None,
     store_id: Optional[int] = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: Optional[int] = Query(None, ge=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_low_stock")),
 ):
     """All medicines whose total stock ≤ min_qty (and min_qty > 0)."""
-    return list_inventory(search=search, low_only=True, store_id=store_id, db=db, current_user=current_user)
+    return _inventory_summary(
+        db, response, hospital_id=current_user.hospital_id,
+        store_id=resolve_store_id(db, current_user, store_id),
+        search=search, low_only=True, limit=limit, offset=offset,
+    )
 
 
 class StockAdjustIn(BaseModel):
@@ -2423,9 +2322,12 @@ class ExpiringBatchOut(BaseModel):
 
 @router.get("/inventory/expiring", response_model=List[ExpiringBatchOut])
 def list_expiring_batches(
+    response: Response,
     days: int = 90,
     search: Optional[str] = None,
     store_id: Optional[int] = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: Optional[int] = Query(None, ge=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_expiring")),
 ):
@@ -2459,8 +2361,9 @@ def list_expiring_batches(
             Medicine.medicine_code.ilike(pattern),
             PharmacyInventory.batch_number.ilike(pattern),
         ))
-    rows = q.order_by(
-        PharmacyInventory.expiry_date.asc(), PharmacyInventory.id.asc(),
+    rows = _paged(
+        q.order_by(PharmacyInventory.expiry_date.asc(), PharmacyInventory.id.asc()),
+        response, limit, offset,
     ).all()
     out: List[ExpiringBatchOut] = []
     for inv, med in rows:
@@ -2614,6 +2517,7 @@ def _ledger_can_delete(
 
 @router.get("/inventory/ledger", response_model=List[LedgerOut])
 def list_ledger(
+    response: Response,
     medicine_id: Optional[int] = None,
     batch_id: Optional[int] = None,
     txn_type: Optional[str] = None,
@@ -2622,14 +2526,12 @@ def list_ledger(
     date_to: Optional[date] = None,
     search: Optional[str] = None,
     limit: int = 500,
+    offset: Optional[int] = Query(None, ge=0, description="Send to page; total is in X-Total-Count"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_feature_permission(Modules.PHARMACY, "view_stock_ledger")),
 ):
-    q = db.query(PharmacyStockLedger, Medicine, PharmacyInventory, User).join(
-        Medicine, Medicine.id == PharmacyStockLedger.medicine_id,
-    ).outerjoin(
-        PharmacyInventory, PharmacyInventory.id == PharmacyStockLedger.batch_id,
-    ).outerjoin(User, User.id == PharmacyStockLedger.performed_by).filter(
+    # Filter and page on the ledger alone; names are joined for that page only.
+    q = db.query(PharmacyStockLedger.id).filter(
         PharmacyStockLedger.hospital_id == current_user.hospital_id,
     )
     if store_id is not None:
@@ -2648,17 +2550,34 @@ def list_ledger(
     pattern = _search_pattern(search)
     if pattern:
         q = q.filter(or_(
-            Medicine.name.ilike(pattern),
-            Medicine.medicine_code.ilike(pattern),
-            PharmacyInventory.batch_number.ilike(pattern),
+            PharmacyStockLedger.medicine_id.in_(db.query(Medicine.id).filter(or_(
+                Medicine.name.ilike(pattern), Medicine.medicine_code.ilike(pattern),
+            ))),
+            PharmacyStockLedger.batch_id.in_(db.query(PharmacyInventory.id).filter(
+                PharmacyInventory.batch_number.ilike(pattern),
+            )),
+            PharmacyStockLedger.performed_by.in_(db.query(User.id).filter(or_(
+                User.first_name.ilike(pattern), User.last_name.ilike(pattern),
+            ))),
             PharmacyStockLedger.txn_type.ilike(pattern),
             PharmacyStockLedger.notes.ilike(pattern),
             PharmacyStockLedger.reference_type.ilike(pattern),
             cast(PharmacyStockLedger.reference_id, String).ilike(pattern),
-            User.first_name.ilike(pattern),
-            User.last_name.ilike(pattern),
         ))
-    rows = q.order_by(PharmacyStockLedger.created_at.desc()).limit(limit).all()
+    newest_first = (PharmacyStockLedger.created_at.desc(), PharmacyStockLedger.id.desc())
+    q = q.order_by(*newest_first)
+    if offset is None:
+        q = q.limit(limit)
+    page = _paged(q, response, limit, offset).subquery()
+    rows = db.query(PharmacyStockLedger, Medicine, PharmacyInventory, User).join(
+        page, page.c.id == PharmacyStockLedger.id,
+    ).join(
+        Medicine, Medicine.id == PharmacyStockLedger.medicine_id,
+    ).outerjoin(
+        PharmacyInventory, PharmacyInventory.id == PharmacyStockLedger.batch_id,
+    ).outerjoin(
+        User, User.id == PharmacyStockLedger.performed_by,
+    ).order_by(*newest_first).all()
 
     purchase_keys = {
         (led.reference_id, led.batch_id)

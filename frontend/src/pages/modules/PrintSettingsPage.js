@@ -13,7 +13,7 @@ import { Printer, Save, ArrowLeft, Eye, ChevronUp, ChevronDown, Receipt, FileTex
 import { invalidatePdfPrintSettingsCache, resolveIncludeHeaderForReport, resolveIncludeFooterForReport } from '../../hooks/usePdfPrintSettings';
 import PrintSettingsPreviewDialog from '../../components/PrintSettingsPreviewDialog';
 import LabelSettingsFields from '../../components/LabelSettingsFields';
-import { forgetLabelPrintLayout } from '../../utils/labelPrintLayout';
+import BillPaperSettings from '../../components/print/BillPaperSettings';
 import { printPdfFromUrl } from '../../utils/printPdf';
 import BlankRxFormatsCard, { blankRxFormatsError } from '../../components/BlankRxFormatsCard';
 import { errorDetail } from '../../utils/apiErrors';
@@ -468,6 +468,8 @@ const PrintSettingsPage = () => {
   const [includeHeaderOnPdfs, setIncludeHeaderOnPdfs] = useState(true);
   const [includeFooterOnPdfs, setIncludeFooterOnPdfs] = useState(true);
   const [detailedBillingOnPdfs, setDetailedBillingOnPdfs] = useState(true);
+  const [billPaper, setBillPaper] = useState({ default: 'standard', overrides: {}, receipt: {} });
+  const [billPaperReports, setBillPaperReports] = useState([]);
   const [prescriptionVitalsLayout, setPrescriptionVitalsLayout] = useState('show');
   const [prescriptionVitalsPosition, setPrescriptionVitalsPosition] = useState('left');
   const [prescriptionVitalsColumnWidthIn, setPrescriptionVitalsColumnWidthIn] = useState(1.75);
@@ -504,6 +506,7 @@ const PrintSettingsPage = () => {
     includeHeaderOnPdfs,
     includeFooterOnPdfs,
     detailedBillingOnPdfs,
+    billPaper,
     prescriptionIncludeVitals: prescriptionVitalsLayout === 'show',
     prescriptionVitalsLayout,
     prescriptionVitalsPosition,
@@ -528,6 +531,7 @@ const PrintSettingsPage = () => {
     includeHeaderOnPdfs,
     includeFooterOnPdfs,
     detailedBillingOnPdfs,
+    billPaper,
     prescriptionVitalsLayout,
     prescriptionVitalsPosition,
     prescriptionVitalsColumnWidthIn,
@@ -551,6 +555,8 @@ const PrintSettingsPage = () => {
         setIncludeHeaderOnPdfs(res.data.include_header_on_pdfs !== false);
         setIncludeFooterOnPdfs(res.data.include_footer_on_pdfs !== false);
         setDetailedBillingOnPdfs(res.data.detailed_billing_on_pdfs !== false);
+        if (res.data.bill_paper) setBillPaper(res.data.bill_paper);
+        setBillPaperReports(res.data.bill_paper_reports || []);
         const layout = res.data.prescription_vitals_layout
           || (res.data.prescription_include_vitals === false ? 'blank' : 'show');
         setPrescriptionVitalsLayout(['show', 'blank', 'remove'].includes(layout) ? layout : 'show');
@@ -680,7 +686,6 @@ const PrintSettingsPage = () => {
         ...prev,
         [section.key]: mergeLabelSettings(section.defaults, res.data?.[section.key]),
       }));
-      forgetLabelPrintLayout(section.kind);
       invalidatePdfPrintSettingsCache();
       queryClient.invalidateQueries({ queryKey: ['hospital-print-settings'] });
       toast({
@@ -754,6 +759,7 @@ const PrintSettingsPage = () => {
         include_header_on_pdfs: includeHeaderOnPdfs,
         include_footer_on_pdfs: includeFooterOnPdfs,
         detailed_billing_on_pdfs: detailedBillingOnPdfs,
+        bill_paper: billPaper,
         prescription_vitals_layout: prescriptionVitalsLayout,
         prescription_vitals_position: prescriptionVitalsPosition,
         prescription_vitals_column_width_in: Number.isNaN(widthIn) ? 1.75 : widthIn,
@@ -770,7 +776,6 @@ const PrintSettingsPage = () => {
       });
       setPdfLayout(layoutToSave);
       setSavedPdfLayout(layoutToSave);
-      LABEL_SIZE_SECTIONS.forEach((section) => forgetLabelPrintLayout(section.kind));
       invalidatePdfPrintSettingsCache();
       queryClient.invalidateQueries({ queryKey: ['hospital-vitals-config'] });
       queryClient.invalidateQueries({ queryKey: ['hospital-print-settings'] });
@@ -812,35 +817,19 @@ const PrintSettingsPage = () => {
       title: 'Could not open test page',
       description: typeof message === 'string' ? message : 'Failed to generate the alignment test page',
     });
-    try {
-      const res = await axios.post(
-        '/api/hospital/print-settings/calibration',
-        {
-          pdf_layout: mergePdfLayout(pdfLayout),
-          include_header_on_pdfs: includeHeaderOnPdfs,
-          letterhead_gap_mm: clampMm(letterheadGapMm, 0, 80),
-          footer_gap_mm: clampMm(footerGapMm, 0, 80),
-        },
-        { responseType: 'blob' }
-      );
-      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      await printPdfFromUrl(url, { onError });
-      setTimeout(() => {
-        try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
-      }, 60_000);
-    } catch (err) {
-      let message = 'Failed to generate the alignment test page';
-      const data = err.response?.data;
-      if (data instanceof Blob) {
-        try {
-          const parsed = JSON.parse(await data.text());
-          if (typeof parsed.detail === 'string') message = parsed.detail;
-        } catch (_) { /* ignore */ }
-      }
-      onError(message);
-    } finally {
-      setCalibrating(false);
-    }
+    await printPdfFromUrl('/api/hospital/print-settings/calibration', {
+      method: 'post',
+      body: {
+        pdf_layout: mergePdfLayout(pdfLayout),
+        include_header_on_pdfs: includeHeaderOnPdfs,
+        letterhead_gap_mm: clampMm(letterheadGapMm, 0, 80),
+        footer_gap_mm: clampMm(footerGapMm, 0, 80),
+      },
+      title: 'Print alignment test',
+      filename: 'print-alignment-test.pdf',
+      onError,
+    });
+    setCalibrating(false);
   };
 
   const setLayoutSection = (group, key, checked) => {
@@ -1397,7 +1386,13 @@ const PrintSettingsPage = () => {
               </div>
             </TabsContent>
 
-            <TabsContent value="bills" className="mt-4">
+            <TabsContent value="bills" className="mt-4 space-y-4">
+              <BillPaperSettings
+                value={billPaper}
+                reports={billPaperReports}
+                onChange={setBillPaper}
+                onPreview={openPreview}
+              />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-lg">Bill payment summary</CardTitle>
@@ -1704,8 +1699,9 @@ const PrintSettingsPage = () => {
                 </CardHeader>
                 <CardContent className="space-y-3">
                   <p className="text-sm text-muted-foreground">
-                    Each label keeps its own sticker size, DPI, and layout. Saving writes to this
-                    hospital, so every computer on the network prints that size.
+                    Each label keeps its own sticker size. Choose the size and how many stickers sit
+                    side by side on the roll, print test stickers, then save. Every computer on the
+                    network uses the saved size.
                   </p>
                 </CardContent>
               </Card>
@@ -1713,6 +1709,7 @@ const PrintSettingsPage = () => {
                 <div key={section.key} className="space-y-2">
                   <LabelSettingsFields
                     title={section.title}
+                    labelKind={section.kind}
                     settings={labelSettings[section.key]}
                     onChange={(next) => setLabelSettings((prev) => ({ ...prev, [section.key]: next }))}
                     showLabName={!!section.showLabName}
